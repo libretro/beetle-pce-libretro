@@ -42,8 +42,17 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-/* Input samples that are filtered at a time, a multiple of 4 */
+/* Input samples that are taken at a time, a multiple of 4 and of DECIMATE */
 #define BLOCK 1024
+
+/* The input goes down to an eighth of its rate first. That takes a short filter,
+ * as only what would end up in the audible range has to go: it keeps the first
+ * 22 kHz and takes about 95 dB off what is within that of 224 kHz and its
+ * multiples. The long filter then works on far less. */
+#define DECIMATE    8
+#define EARLY_TAPS  64
+#define EARLY_BETA  9.6
+#define LOW_BLOCK   (BLOCK / DECIMATE)
 
 /* Blocks that go in the history before what is used up is dropped */
 #define HISTORY_BLOCKS 4
@@ -54,12 +63,8 @@
 #endif
 
 /* The loops keep four running sums, whatever the instruction set, so they all
- * add up in the same order. This one takes 16 at a time and has 16. */
-#ifdef MIXER_NEON32
-#define TAPS_ALIGN 16
-#else
+ * add up in the same order. Only the one for 32-bit NEON has 16. */
 #define TAPS_ALIGN 4
-#endif
 
 #define FLUSH_CORNER 20.0        /* Hz, of the bias removal */
 #define RATE_ERROR   0.0000009
@@ -71,7 +76,7 @@ typedef struct
    int64_t highpass;
    int64_t bias;                 /* After the resampler */
    int32_t level;
-   float  *history;
+   float  *history;              /* At the lower rate */
 } channel_t;
 
 typedef struct
@@ -95,6 +100,14 @@ typedef struct
    uint32_t  pos;                /* In the history, of the next output */
    uint32_t  fill;
    int64_t   bias_mult;
+
+   /* What the first filter still needs, and a block. ADPCM and CD audio do not
+    * go through the filters of the PSG, so they come apart. */
+   float     early[2][EARLY_TAPS + BLOCK];
+   float     early_extra[2][EARLY_TAPS + BLOCK];
+   float    *early_taps;         /* Aligned */
+   unsigned  early_fill;
+   unsigned  extra_tail;         /* Samples until early_extra is 0 */
 
    int32_t extra[2][BLOCK];      /* ADPCM and CD audio, mixed */
 } state_t;
@@ -132,6 +145,7 @@ static void free_resampler(state_t *s)
    free(s->ch[0].history);
    s->taps_mem      = NULL;
    s->taps          = NULL;
+   s->early_taps    = NULL;
    s->step          = NULL;
    s->ch[0].history = NULL;
    s->ch[1].history = NULL;
@@ -149,7 +163,9 @@ void mixer_free(mixer_t *mixer)
 
 /* Filter design */
 
-static void kaiser_window(double *io, int count, double beta)
+/* start is where the first sample is from the middle: 0.5 for an even size, but
+ * close to it is fine for a long filter. */
+static void kaiser_window(double *io, int count, double beta, double start)
 {
    double i;
    double rescale  = 0;
@@ -157,7 +173,7 @@ static void kaiser_window(double *io, int count, double beta)
    double beta2    = beta * beta * (double)-0.25;
    double to_fract = beta2 / ((double)count * count);
 
-   for (i = 0; io < end; io++, i += 1)
+   for (i = start; io < end; io++, i += 1)
    {
       double x = i * i * to_fract - beta2;
       double u = x;
@@ -171,14 +187,15 @@ static void kaiser_window(double *io, int count, double beta)
          k += u;
       } while (k <= u * (1 << 16));
 
-      if (!i)
+      if (i == start)
          rescale = 1 / k;        /* Otherwise values get large */
       *io *= k * rescale;
    }
 }
 
 /* The size is even */
-static void windowed_sinc(double *out, int size, double cutoff, double beta)
+static void windowed_sinc(double *out, int size, double cutoff, double beta,
+      double start)
 {
    int i;
    double scale;
@@ -192,7 +209,7 @@ static void windowed_sinc(double *out, int size, double cutoff, double beta)
       mid[i]       = sin(angle * cutoff) / angle;
    }
 
-   kaiser_window(mid, half, beta);
+   kaiser_window(mid, half, beta, start);
 
    for (i = 0; i < half; i++)
       out[i] = mid[half - 1 - i];
@@ -239,18 +256,21 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
       { 10.056, 6.40, 0.85 },
       { 10.056, 6.40, 0.90 }
    };
-   double cutoff, bandwidth, transition, obw;
+   double early[EARLY_TAPS];
+   double cutoff, bandwidth, transition, obw, ratio, low_rate;
    uint32_t i, phase, advance;
    uint32_t last    = 0;
    double findo     = 0;
    double *proto    = NULL;
    state_t *s       = (state_t*)mixer;
-   double ratio     = input_rate / output_rate;
-   double low_rate  = min_double(input_rate, output_rate);
 
    if (quality < 0 || quality > 5)
       quality = 3;
-   obw = table[quality].obw;
+   obw         = table[quality].obw;
+
+   input_rate /= DECIMATE;
+   ratio       = input_rate / output_rate;
+   low_rate    = min_double(input_rate, output_rate);
 
    free_resampler(s);
 
@@ -282,11 +302,11 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
 
    /* What is still in use, and up to four outputs that wait for others */
    s->history_size  = s->num_taps + 4 * (uint32_t)ceil(ratio) + 8
-      + HISTORY_BLOCKS * BLOCK;
+      + HISTORY_BLOCKS * LOW_BLOCK;
 
    s->step          = (uint32_t*)malloc(s->num_phases * sizeof(*s->step));
-   s->taps_mem      = malloc((size_t)s->num_taps * s->num_phases
-         * sizeof(float) + 64);
+   s->taps_mem      = malloc(((size_t)s->num_taps * s->num_phases
+            + EARLY_TAPS) * sizeof(float) + 64);
    s->ch[0].history = (float*)calloc(2 * (size_t)s->history_size,
          sizeof(float));
    proto            = (double*)malloc((size_t)s->num_taps * s->num_phases
@@ -298,8 +318,13 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
       return 0;
    }
    s->ch[1].history = s->ch[0].history + s->history_size;
-   s->taps          = (float*)(((uintptr_t)s->taps_mem + 63)
+   s->early_taps    = (float*)(((uintptr_t)s->taps_mem + 63)
          & ~(uintptr_t)63);
+   s->taps          = s->early_taps + EARLY_TAPS;
+
+   windowed_sinc(early, EARLY_TAPS, 1.0 / DECIMATE, EARLY_BETA, 0.5);
+   for (i = 0; i < EARLY_TAPS; i++)
+      s->early_taps[i] = (float)early[i];
 
    for (i = 0; i < s->num_phases; i++)
    {
@@ -310,7 +335,7 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
    s->step[0] = advance - last;
 
    windowed_sinc(proto, (int)(s->num_taps * s->num_phases),
-         cutoff / s->num_phases, table[quality].beta);
+         cutoff / s->num_phases, table[quality].beta, 0);
 
    for (phase = 0; phase < s->num_phases; phase++)
    {
@@ -329,6 +354,9 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
    s->fill       = 0;
    s->ch[0].bias = 0;
    s->ch[1].bias = 0;
+   s->early_fill = 0;
+   s->extra_tail = 0;
+   memset(s->early_extra, 0, sizeof(s->early_extra));
    return 1;
 }
 
@@ -342,13 +370,15 @@ static INLINE int32_t mac(const float *wave, const float *taps, uint32_t count)
    float32x4_t a1 = a0, a2 = a0, a3 = a0;
    float32x2_t sum;
 
-   for (; count; count -= 16, taps += 16, wave += 16)
+   for (; count >= 16; count -= 16, taps += 16, wave += 16)
    {
       a0  = vmlaq_f32(a0, vld1q_f32(taps +  0), vld1q_f32(wave +  0));
       a1  = vmlaq_f32(a1, vld1q_f32(taps +  4), vld1q_f32(wave +  4));
       a2  = vmlaq_f32(a2, vld1q_f32(taps +  8), vld1q_f32(wave +  8));
       a3  = vmlaq_f32(a3, vld1q_f32(taps + 12), vld1q_f32(wave + 12));
    }
+   for (; count; count -= 4, taps += 4, wave += 4)
+      a0  = vmlaq_f32(a0, vld1q_f32(taps), vld1q_f32(wave));
    a0     = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
    sum    = vadd_f32(vget_high_f32(a0), vget_low_f32(a0));
    return vget_lane_s32(vcvt_s32_f32(vpadd_f32(sum, sum)), 0);
@@ -388,12 +418,9 @@ static INLINE int32_t mac(const float *wave, const float *taps, uint32_t count)
 
 /* Four outputs of both channels: both need the same taps, and the additions
  * for one do not wait for those of another. */
-static void mac_group(const state_t *s, const uint32_t *pos,
-      const float *const *taps, int32_t *left, int32_t *right)
+static void mac_group(const float *l, const float *r, const uint32_t *pos,
+      const float *const *taps, uint32_t count, int32_t *left, int32_t *right)
 {
-   const uint32_t count = s->num_taps;
-   const float *l       = s->ch[0].history;
-   const float *r       = s->ch[1].history;
 #if defined(MIXER_WIDE) || defined(MIXER_SSE2)
    const float *t0 = taps[0], *t1 = taps[1], *t2 = taps[2], *t3 = taps[3];
    uint32_t i;
@@ -520,7 +547,8 @@ static size_t resample(state_t *s, int last, int16_t *out, size_t max)
          at[i]   = at[0];
          taps[i] = taps[0];
       }
-      mac_group(s, at, taps, left, right);
+      mac_group(s->ch[0].history, s->ch[1].history, at, taps, s->num_taps,
+            left, right);
 
       for (i = 0; i < n; i++, done++)
       {
@@ -538,12 +566,12 @@ static void drop_used(state_t *s)
    uint32_t used = s->pos < s->fill ? s->pos : s->fill;
    uint32_t kept = s->fill - used;
 
-   if (s->fill + BLOCK <= s->history_size)
+   if (s->fill + LOW_BLOCK <= s->history_size)
       return;
    /* Only if the caller has no room for the output */
-   if (kept + BLOCK > s->history_size)
+   if (kept + LOW_BLOCK > s->history_size)
    {
-      kept   = s->history_size - BLOCK;
+      kept   = s->history_size - LOW_BLOCK;
       used   = s->fill - kept;
       s->pos = used;
    }
@@ -624,163 +652,132 @@ static int mix_cd(state_t *s, unsigned pos, unsigned count)
    return 1;
 }
 
-#ifndef MIXER_SSE2
-static void filter_channel(channel_t *ch, int32_t *in, const int32_t *extra,
-      float *out, unsigned count)
+/* Turns changes of the level into the level, and clears them */
+static int32_t take_levels(int32_t level, int32_t *in, float *out,
+      unsigned count)
 {
-   unsigned i;
-   int32_t level = ch->level;
-   int64_t lp    = ch->lowpass;
-   int64_t hp    = ch->highpass;
-
-#define FILTER(mix) \
-   for (i = 0; i < count; i++) \
-   { \
-      int32_t v; \
-      level   = (int32_t)((uint32_t)level + (uint32_t)in[i]); \
-      in[i]   = 0; \
-      lp     += ((int64_t)(level >> 3) * 65536 - lp) >> 2; \
-      v       = (int32_t)(lp >> 16); \
-      hp     += ((int64_t)v * 65536 - hp) >> 14; \
-      out[i]  = (float)(int32_t)((uint32_t)v - (uint32_t)(hp >> 16) + (mix)); \
-   }
-   if (extra)
-   {
-      FILTER((uint32_t)extra[i])
-   }
-   else
-   {
-      FILTER(0)
-   }
-#undef FILTER
-
-   ch->level    = level;
-   ch->lowpass  = lp;
-   ch->highpass = hp;
-}
-#endif
-
-/* Turns changes of the level into the level, takes off the highest and lowest
- * frequencies, and clears what it has read. */
-static void filter_block(state_t *s, unsigned pos, unsigned count, int extra)
-{
-   int32_t *in0 = s->pub.psg[0] + pos;
-   int32_t *in1 = s->pub.psg[1] + pos;
-   float *out0  = s->ch[0].history + s->fill;
-   float *out1  = s->ch[1].history + s->fill;
-
+   unsigned i = 0;
 #ifdef MIXER_SSE2
-   /* Both channels side by side. There is no arithmetic shift of 64 bits, so
-    * the filters are kept with 2^47 less than their value. The difference with
-    * an input that has 2^47 more is then never below 0, and the shift can be
-    * a logical one, which leaves 2^48 >> n to take off. */
-#define BIAS ((int64_t)1 << 47)
-#define PAIR(a, b) _mm_set_epi32((int)((uint64_t)(b) >> 32), (int)(uint32_t)(b), \
-      (int)((uint64_t)(a) >> 32), (int)(uint32_t)(a))
-#define SAME(a)    PAIR(a, a)
-#define STEP(x, v) do { \
-   lp = _mm_add_epi64(_mm_sub_epi64(lp, lp_off), \
-         _mm_srli_epi64(_mm_sub_epi64(x, lp), 2)); \
-   hp = _mm_add_epi64(_mm_sub_epi64(hp, hp_off), \
-         _mm_srli_epi64(_mm_sub_epi64(_mm_and_si128(lp, whole), hp), 14)); \
-   v  = _mm_sub_epi32(_mm_srli_epi64(lp, 16), _mm_srli_epi64(hp, 16)); \
-} while (0)
-   unsigned i;
-   const __m128i zero   = _mm_setzero_si128();
-   const __m128i sign   = _mm_set1_epi32((int)0x80000000u);
-   const __m128i whole  = SAME((int64_t)0x0000ffffffff0000);
-   const __m128i lp_off = SAME((int64_t)1 << 46);
-   const __m128i hp_off = SAME((int64_t)1 << 34);
-   __m128i level        = _mm_set_epi32(s->ch[1].level, s->ch[0].level,
-         s->ch[1].level, s->ch[0].level);
-   __m128i lp           = PAIR(s->ch[0].lowpass - BIAS,
-         s->ch[1].lowpass - BIAS);
-   __m128i hp           = PAIR(s->ch[0].highpass - BIAS,
-         s->ch[1].highpass - BIAS);
-   int64_t end[2];
+   __m128i sum = _mm_set1_epi32(level);
 
-   for (i = 0; i + 4 <= count; i += 4)
+   for (; i + 4 <= count; i += 4)
    {
-      __m128i a, b, x0, x1, x2, x3, v0, v1, v2, v3, l, r;
-      __m128i d0 = _mm_loadu_si128((const __m128i*)(in0 + i));
-      __m128i d1 = _mm_loadu_si128((const __m128i*)(in1 + i));
-      _mm_storeu_si128((__m128i*)(in0 + i), zero);
-      _mm_storeu_si128((__m128i*)(in1 + i), zero);
-
-      /* L0 R0 L1 R1, L2 R2 L3 R3 */
-      a     = _mm_unpacklo_epi32(d0, d1);
-      b     = _mm_unpackhi_epi32(d0, d1);
-      a     = _mm_add_epi32(a, _mm_slli_si128(a, 8));
-      b     = _mm_add_epi32(b, _mm_slli_si128(b, 8));
-      a     = _mm_add_epi32(a, level);
-      b     = _mm_add_epi32(b, _mm_shuffle_epi32(a, _MM_SHUFFLE(3, 2, 3, 2)));
-      level = _mm_shuffle_epi32(b, _MM_SHUFFLE(3, 2, 3, 2));
-
-      /* Without a sign, that is with 2^31 more, and times 65536 */
-      a     = _mm_xor_si128(_mm_srai_epi32(a, 3), sign);
-      b     = _mm_xor_si128(_mm_srai_epi32(b, 3), sign);
-      x0    = _mm_slli_epi64(_mm_unpacklo_epi32(a, zero), 16);
-      x1    = _mm_slli_epi64(_mm_unpackhi_epi32(a, zero), 16);
-      x2    = _mm_slli_epi64(_mm_unpacklo_epi32(b, zero), 16);
-      x3    = _mm_slli_epi64(_mm_unpackhi_epi32(b, zero), 16);
-
-      STEP(x0, v0);
-      STEP(x1, v1);
-      STEP(x2, v2);
-      STEP(x3, v3);
-
-      a     = _mm_unpacklo_epi32(v0, v1);          /* L0 L1 -- -- */
-      b     = _mm_unpacklo_epi32(v2, v3);
-      l     = _mm_unpacklo_epi64(a, b);
-      a     = _mm_unpackhi_epi32(v0, v1);
-      b     = _mm_unpackhi_epi32(v2, v3);
-      r     = _mm_unpacklo_epi64(a, b);
-      if (extra)
-      {
-         l  = _mm_add_epi32(l, _mm_loadu_si128(
-                  (const __m128i*)(s->extra[0] + i)));
-         r  = _mm_add_epi32(r, _mm_loadu_si128(
-                  (const __m128i*)(s->extra[1] + i)));
-      }
-      _mm_storeu_ps(out0 + i, _mm_cvtepi32_ps(l));
-      _mm_storeu_ps(out1 + i, _mm_cvtepi32_ps(r));
+      __m128i d = _mm_loadu_si128((const __m128i*)(in + i));
+      _mm_storeu_si128((__m128i*)(in + i), _mm_setzero_si128());
+      d         = _mm_add_epi32(d, _mm_slli_si128(d, 4));
+      d         = _mm_add_epi32(d, _mm_slli_si128(d, 8));
+      d         = _mm_add_epi32(d, sum);
+      sum       = _mm_shuffle_epi32(d, _MM_SHUFFLE(3, 3, 3, 3));
+      _mm_storeu_ps(out + i, _mm_cvtepi32_ps(_mm_srai_epi32(d, 3)));
    }
-
-   /* At the end of a frame */
+   level = _mm_cvtsi128_si32(sum);
+#endif
    for (; i < count; i++)
    {
-      __m128i x, v;
-      level   = _mm_add_epi32(level, _mm_unpacklo_epi32(
-               _mm_cvtsi32_si128(in0[i]), _mm_cvtsi32_si128(in1[i])));
-      in0[i]  = 0;
-      in1[i]  = 0;
-      x       = _mm_xor_si128(_mm_srai_epi32(level, 3), sign);
-      x       = _mm_slli_epi64(_mm_unpacklo_epi32(x, zero), 16);
-      STEP(x, v);
-      if (extra)
-         v    = _mm_add_epi32(v, _mm_unpacklo_epi64(
-                  _mm_cvtsi32_si128(s->extra[0][i]),
-                  _mm_cvtsi32_si128(s->extra[1][i])));
-      out0[i] = (float)_mm_cvtsi128_si32(v);
-      out1[i] = (float)_mm_cvtsi128_si32(_mm_unpackhi_epi64(v, v));
+      level  = (int32_t)((uint32_t)level + (uint32_t)in[i]);
+      in[i]  = 0;
+      out[i] = (float)(level >> 3);
+   }
+   return level;
+}
+
+/* The first filter. Both outputs have room for a multiple of four. */
+static void decimate(const state_t *s, float early[2][EARLY_TAPS + BLOCK],
+      int32_t out[2][LOW_BLOCK], unsigned count)
+{
+   unsigned i, n;
+   uint32_t at[4];
+   const float *taps[4];
+
+   for (n = 0; n < 4; n++)
+      taps[n] = s->early_taps;
+
+   for (i = 0; i < count; i += 4)
+   {
+      /* Any place will do for the ones that are not used */
+      for (n = 0; n < 4; n++)
+         at[n] = (i + n < count) ? (i + n) * DECIMATE : 0;
+      mac_group(early[0], early[1], at, taps, EARLY_TAPS,
+            out[0] + i, out[1] + i);
+   }
+}
+
+static void drop_early(float early[2][EARLY_TAPS + BLOCK], unsigned used,
+      unsigned kept)
+{
+   memmove(early[0], early[0] + used, kept * sizeof(float));
+   memmove(early[1], early[1] + used, kept * sizeof(float));
+}
+
+/* Brings a block down to the lower rate, and takes the highest and lowest
+ * frequencies off the PSG */
+static void filter_block(state_t *s, unsigned pos, unsigned count,
+      int extra)
+{
+   int32_t psg[2][LOW_BLOCK];
+   int32_t cd[2][LOW_BLOCK];
+   unsigned i, ch, low, used;
+   const unsigned fill = s->early_fill;
+
+   if (extra)
+      s->extra_tail = EARLY_TAPS;
+   else if (s->extra_tail)
+   {
+      s->extra_tail = (s->extra_tail > count) ? s->extra_tail - count : 0;
+      memset(s->extra, 0, sizeof(s->extra));
+      extra         = 1;
    }
 
-   s->ch[0].level    = _mm_cvtsi128_si32(level);
-   s->ch[1].level    = _mm_cvtsi128_si32(_mm_srli_si128(level, 4));
-   _mm_storeu_si128((__m128i*)end, lp);
-   s->ch[0].lowpass  = end[0] + BIAS;
-   s->ch[1].lowpass  = end[1] + BIAS;
-   _mm_storeu_si128((__m128i*)end, hp);
-   s->ch[0].highpass = end[0] + BIAS;
-   s->ch[1].highpass = end[1] + BIAS;
-#undef BIAS
-#undef PAIR
-#undef SAME
-#undef STEP
-#else
-   filter_channel(&s->ch[0], in0, extra ? s->extra[0] : NULL, out0, count);
-   filter_channel(&s->ch[1], in1, extra ? s->extra[1] : NULL, out1, count);
-#endif
+   for (ch = 0; ch < 2; ch++)
+   {
+      s->ch[ch].level = take_levels(s->ch[ch].level, s->pub.psg[ch] + pos,
+            s->early[ch] + fill, count);
+      if (extra)
+         for (i = 0; i < count; i++)
+            s->early_extra[ch][fill + i] = (float)s->extra[ch][i];
+   }
+
+   s->early_fill += count;
+   low            = (s->early_fill < EARLY_TAPS) ? 0
+      : (s->early_fill - EARLY_TAPS) / DECIMATE + 1;
+   used           = low * DECIMATE;
+   s->early_fill -= used;
+
+   decimate(s, s->early, psg, low);
+   drop_early(s->early, used, s->early_fill);
+   if (extra)
+   {
+      decimate(s, s->early_extra, cd, low);
+      if (s->extra_tail)
+         drop_early(s->early_extra, used, s->early_fill);
+      else
+         memset(s->early_extra, 0, sizeof(s->early_extra));
+   }
+
+   for (ch = 0; ch < 2; ch++)
+   {
+      float *out = s->ch[ch].history + s->fill;
+      int64_t lp = s->ch[ch].lowpass;
+      int64_t hp = s->ch[ch].highpass;
+
+      for (i = 0; i < low; i++)
+      {
+         /* In the audible range, this is a quarter of the difference for each
+          * sample of the input. */
+         const int64_t d = (int64_t)psg[ch][i] * 65536 - lp;
+         int32_t v;
+
+         lp    += d - (d >> 3) - (d >> 6);
+         hp    += (lp - hp) >> 11;
+         v      = (int32_t)((lp - hp) >> 16);
+         out[i] = (float)(extra ? v + cd[ch][i] : v);
+      }
+
+      s->ch[ch].lowpass  = lp;
+      s->ch[ch].highpass = hp;
+   }
+
+   s->fill += low;
 }
 
 /* Everything before the end is clear, and what is past it comes first in the
@@ -826,7 +823,6 @@ size_t mixer_run(mixer_t *mixer, unsigned count, int16_t *out, size_t max)
       n        = count - pos < BLOCK ? count - pos : BLOCK;
       drop_used(s);
       filter_block(s, pos, n, mix_cd(s, pos, n));
-      s->fill += n;
       done    += resample(s, pos + n == count, out + done * 2, max - done);
    }
 
