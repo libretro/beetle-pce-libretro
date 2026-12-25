@@ -122,11 +122,11 @@ ifneq ($(HAVE_GRIFFIN), 1)
 		$(MEDNAFEN_DIR)/MemoryStream.cpp \
 		$(MEDNAFEN_DIR)/Stream.cpp \
 		$(MEDNAFEN_DIR)/state.cpp \
-		$(MEDNAFEN_DIR)/mempatcher.cpp \
 		$(MEDNAFEN_DIR)/sound/okiadpcm.cpp \
 		$(MEDNAFEN_DIR)/sound/OwlResampler.cpp
 
 	SOURCES_C += \
+		$(CORE_EMU_DIR)/cheats.c \
 		$(MEDNAFEN_DIR)/file.c \
 		$(MEDNAFEN_DIR)/mednafen-endian.c
 endif

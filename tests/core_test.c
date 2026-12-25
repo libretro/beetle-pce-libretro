@@ -59,6 +59,10 @@ typedef struct
    size_t (*serialize_size)(void);
    bool (*serialize)(void*, size_t);
    bool (*unserialize)(const void*, size_t);
+   void (*cheat_reset)(void);
+   void (*cheat_set)(unsigned index, bool enabled, const char *code);
+   void *(*get_memory_data)(unsigned id);
+   size_t (*get_memory_size)(unsigned id);
 } core_t;
 
 struct retro_vfs_file_handle
@@ -92,6 +96,8 @@ static unsigned width_max;
 static size_t audio_frames;
 static char sys_dir[512];
 static uint8_t rom[ROM_SIZE];
+static struct retro_memory_descriptor map_descs[8];
+static unsigned map_count;
 static unsigned pc;
 static uint32_t rng_state;
 
@@ -254,6 +260,16 @@ static bool RETRO_CALLCONV environment(unsigned cmd, void *data)
             vfs_iface.flush                  = vfs_flush;
             info->required_interface_version = 2;
             info->iface                      = &vfs_iface;
+            return true;
+         }
+      case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
+         {
+            const struct retro_memory_map *map
+               = (const struct retro_memory_map*)data;
+            map_count = map->num_descriptors;
+            if (map_count > sizeof(map_descs) / sizeof(map_descs[0]))
+               return false;
+            memcpy(map_descs, map->descriptors, map_count * sizeof(*map_descs));
             return true;
          }
       default:
@@ -784,6 +800,10 @@ static void open_core(const char *path)
    SYM(serialize_size);
    SYM(serialize);
    SYM(unserialize);
+   SYM(cheat_reset);
+   SYM(cheat_set);
+   SYM(get_memory_data);
+   SYM(get_memory_size);
 #undef SYM
 }
 

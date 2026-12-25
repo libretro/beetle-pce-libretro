@@ -23,6 +23,11 @@ extern void PCE_Power(void);
 
 extern MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool persistent, const char *ext);
 extern MDFN_COLD int PCE_LoadCD(std::vector<CDIF *> *CDInterfaces);
+
+bool PCE_IsSGX(void);
+
+// Call when cheats were set or cleared
+void PCE_CheatsChanged(void);
 extern MDFN_COLD void PCE_CloseGame(void);
 
 extern void Emulate(EmulateSpecStruct *espec);

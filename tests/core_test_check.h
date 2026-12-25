@@ -187,6 +187,237 @@ static int check_dot_clock_writes(void)
    return ok;
 }
 
+/* A program for one bank, that runs from its start with RAM at $2000 */
+static uint8_t tiny[2 * BANK];
+static size_t tiny_pos;
+
+static void tiny_begin(void)
+{
+   static const uint8_t init[] = {
+      0x78,             /* sei */
+      0xa9, 0xf8,       /* lda #$f8 */
+      0x53, 0x02        /* tam #$02 */
+   };
+   memset(tiny, 0, sizeof(tiny));
+   memcpy(tiny, init, sizeof(init));
+   tiny[0x1fff] = 0xe0;
+   tiny_pos     = sizeof(init);
+}
+
+static void tiny_op(unsigned op, unsigned arg)
+{
+   tiny[tiny_pos++] = (uint8_t)op;
+   tiny[tiny_pos++] = (uint8_t)arg;
+   if (op == 0xad || op == 0x8d)
+      tiny[tiny_pos++] = (uint8_t)(arg >> 8);
+}
+
+/* Goes back to a position for ever */
+static void tiny_loop(size_t to)
+{
+   tiny_op(0x80, (unsigned)(to - (tiny_pos + 2)) & 0xff);
+}
+
+static int check_cheats(void)
+{
+   uint8_t *ram;
+   size_t loop;
+   int ok;
+
+   tiny_begin();
+   loop          = tiny_pos;
+   tiny_op(0xad, 0xe100);  /* lda $e100 */
+   tiny_op(0x8d, 0x2005);  /* sta $2005 */
+   tiny_loop(loop);
+   tiny[0x100]   = 0x11;
+
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   ram = (uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   core.run();
+   ok  = ram[5] == 0x11 && ram[6] == 0 && ram[7] == 0 && ram[8] == 0;
+
+   core.cheat_reset();
+   core.cheat_set(0, true, "1f0006:5a+1F0007:a5");
+   core.cheat_set(1, true, "000100:77");
+   core.cheat_set(2, true, "f82008:33");
+   core.cheat_set(3, true, "");
+   core.cheat_set(4, true, "1f0009:12+oops");
+   core.cheat_set(5, false, "1f000a:12");
+   core.run();
+   ok  = ok && ram[5] == 0x77 && ram[6] == 0x5a && ram[7] == 0xa5
+      && ram[8] == 0x33 && ram[9] == 0 && ram[10] == 0;
+
+   /* Held while it is on, and no longer */
+   ram[6] = ram[7] = 0;
+   core.cheat_set(1, false, "000100:77");
+   core.run();
+   ok     = ok && ram[5] == 0x11 && ram[6] == 0x5a;
+   core.cheat_reset();
+   ram[6] = 0;
+   core.run();
+   ok     = ok && ram[6] == 0;
+
+   /* A cheat does not outlive the game */
+   core.cheat_set(0, true, "1f0006:5a");
+   stop();
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   ram = (uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   core.run();
+   ok  = ok && ram[6] == 0;
+   stop();
+   return ok;
+}
+
+static uint32_t crc_step(uint32_t crc)
+{
+   unsigned i;
+   for (i = 0; i < 8; i++)
+      crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
+   return crc;
+}
+
+/* Sets the last four bytes so that the CRC-32 of the data is a given one */
+static void force_crc(uint8_t *data, size_t size, uint32_t want)
+{
+   uint32_t table[256];
+   uint32_t crc = 0xffffffffu;
+   uint32_t rev = ~want;
+   size_t i;
+   unsigned j;
+
+   for (i = 0; i < 256; i++)
+      table[i] = crc_step((uint32_t)i);
+   for (i = 0; i < size - 4; i++)
+      crc = (crc >> 8) ^ table[(crc ^ data[i]) & 0xff];
+   for (i = 0; i < 4; i++)
+   {
+      for (j = 0; (table[j] >> 24) != (rev >> 24); j++);
+      rev = ((rev ^ table[j]) << 8) | j;
+   }
+   rev ^= crc;
+   for (i = 0; i < 4; i++)
+      data[size - 4 + i] = (uint8_t)(rev >> (i * 8));
+}
+
+/* The program writes 3c to the first byte of a bank */
+static void tiny_writer(unsigned bank, unsigned offset)
+{
+   tiny_begin();
+   tiny_op(0xa9, bank);
+   tiny_op(0x53, 0x04);             /* tam #$04 */
+   tiny_op(0xa9, 0x3c);
+   tiny_op(0x8d, 0x4000 + offset);  /* sta */
+   tiny_loop(tiny_pos);
+}
+
+/* The Tsushin Booster keeps 32KB, and is known by its CRC */
+static int check_battery_ram(void)
+{
+   const uint8_t *ram;
+   int ok;
+
+   tiny_writer(0x88, 0);
+   force_crc(tiny, sizeof(tiny), 0x34dc65c4u);
+   if (!start("tiny.pce", tiny, sizeof(tiny), "pce"))
+      return 0;
+   core.run();
+   ram = (const uint8_t*)core.get_memory_data(RETRO_MEMORY_SAVE_RAM);
+   ok  = core.get_memory_size(RETRO_MEMORY_SAVE_RAM) == 32768
+      && ram && ram[0] == 0x3c && ram[1] == 0xff;
+   stop();
+   return ok;
+}
+
+/* A cartridge with two chips of 8KB, each with a battery */
+static int check_mcgenjin(void)
+{
+   uint8_t *ram, *buf;
+   size_t size;
+   int pass;
+   int ok = 1;
+
+   tiny_writer(0x40, 7);
+   memcpy(tiny + 0x1fd0, "MCGENJIN", 8);
+   tiny[0x1fdb] = 0x20;
+   tiny[0x1fdc] = 0x20;
+
+   for (pass = 0; pass < 2; pass++)
+   {
+      /* Lent by the frontend, and not */
+      frontend_persistent = pass;
+      dirty_heap(0xa5);
+      if (!start("tiny.pce", tiny, sizeof(tiny), "pce"))
+         return 0;
+      core.run();
+      ram  = (uint8_t*)core.get_memory_data(RETRO_MEMORY_SAVE_RAM);
+      ok   = ok && core.get_memory_size(RETRO_MEMORY_SAVE_RAM) == 16384
+         && ram && ram[7] == 0x3c && ram[8192 + 7] == 0;
+      if (ok)
+      {
+         size       = core.serialize_size();
+         buf        = (uint8_t*)malloc(size);
+         ram[100]   = 0x99;
+         ok         = core.serialize(buf, size) ? 1 : 0;
+         ram[100]   = 0;
+         ok         = ok && core.unserialize(buf, size) && ram[100] == 0x99;
+         free(buf);
+      }
+      stop();
+   }
+   frontend_persistent = 0;
+   return ok;
+}
+
+static const struct retro_memory_descriptor *find_map(size_t start)
+{
+   unsigned i;
+   for (i = 0; i < map_count; i++)
+      if (map_descs[i].start == start)
+         return &map_descs[i];
+   return NULL;
+}
+
+/* By the extension alone, whoever reads the file */
+static int check_supergrafx(void)
+{
+   const struct retro_memory_descriptor *ram;
+   int ok;
+
+   tiny_begin();
+   tiny_loop(tiny_pos);
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   ram = find_map(0x1f0000);
+   ok  = ram && ram->len == 0x2000;
+   stop();
+   if (!start("tiny.sgx", tiny, BANK, "sgx"))
+      return 0;
+   ram = find_map(0x1f0000);
+   ok  = ok && ram && ram->len == 0x8000;
+   stop();
+   return ok;
+}
+
+static int check_cd_map(void)
+{
+   const struct retro_memory_descriptor *cd, *card, *save;
+   int ok;
+
+   map_count = 0;
+   if (!start(disc_cue, NULL, 0, "cue"))
+      return 0;
+   cd   = find_map(0x100000);
+   card = find_map(0x0d0000);
+   save = find_map(0x1ee000);
+   ok   = cd && cd->len == 0x10000 && card && card->len == 0x30000
+      && save && save->len == 0x800
+      && save->ptr == core.get_memory_data(RETRO_MEMORY_SAVE_RAM);
+   stop();
+   return ok;
+}
+
 static int check_missing(const char *path, const char *ext)
 {
    if (!start(path, NULL, 0, ext))
@@ -243,6 +474,12 @@ static int run_checks(void)
    failed += report("header without content is refused",
          !start("rom.pce", rom, 512, "pce"));
 
+   failed += report("SuperGrafx by extension", check_supergrafx());
+   failed += report("cheats", check_cheats());
+   failed += report("battery RAM of the Tsushin Booster",
+         check_battery_ram());
+   failed += report("McGenjin cartridge", check_mcgenjin());
+
    build_bios(1);
    write_disc(1);
    failed += report("missing system card is refused",
@@ -250,6 +487,7 @@ static int run_checks(void)
    write_bios();
    failed += report("CD state replay", check_replay(disc_cue, "cue"));
    failed += report("hidden CD frames", check_hidden_frames(disc_cue, "cue"));
+   failed += report("CD memory map", check_cd_map());
    ok      = session(&a, disc_cue, "cue", 400);
    failed += report("cue/bin", ok);
    ok      = session(&b, disc_m3u, "m3u", 400);

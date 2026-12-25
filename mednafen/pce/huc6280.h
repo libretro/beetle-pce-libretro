@@ -147,8 +147,22 @@ public:
 			timestamp_frac = 0;
 	}
 
-private:
+	uint8 INLINE *GetFastRead(unsigned int i)
+	{
+		assert(i < 0x100);
+		return(FastMap[i]);
+	}
+
+	uint8 INLINE *GetFastWrite(unsigned int i)
+	{
+		assert(i < 0x100);
+		return(FastMapW[i]);
+	}
+
+	// After changing how a bank that may be mapped is read or written.
 	void FlushMPRCache(void);
+
+private:
 
 	void INLINE SetMPR(int i, int v)
 	{

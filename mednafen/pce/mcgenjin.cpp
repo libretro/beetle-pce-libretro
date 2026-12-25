@@ -59,31 +59,14 @@ void MCGenjin_CS_Device::Write(int32 timestamp, uint32 A, uint8 V)
 
 }
 
-uint32 MCGenjin_CS_Device::GetNVSize(void) const
-{
-	return 0;
-}
-
-const uint8* MCGenjin_CS_Device::ReadNV(void) const
-{
-	return NULL;
-}
-
-void MCGenjin_CS_Device::WriteNV(const uint8 *buffer, uint32 offset, uint32 count)
-{
-
-}
-
 class MCGenjin_CS_Device_RAM : public MCGenjin_CS_Device
 {
 public:
 
-	MCGenjin_CS_Device_RAM(uint32 size, bool nv)
+	// "size" must be a power of 2
+	MCGenjin_CS_Device_RAM(uint8 *ram_, uint32 size_, bool nv) : ram(ram_), size(size_), nonvolatile(nv), bank_select(0)
 	{
-		assert(round_up_pow2(size) == size);
 
-		ram.resize(size);
-		nonvolatile = nv;
 	}
 
 	virtual ~MCGenjin_CS_Device_RAM()
@@ -94,7 +77,7 @@ public:
 	virtual void Power(void)
 	{
 		if(!nonvolatile)
-			ram.assign(ram.size(), 0xFF);
+			memset(ram, 0xFF, size);
 
 		bank_select = 0;
 	}
@@ -103,7 +86,7 @@ public:
 	{
 		SFORMAT StateRegs[] = 
 		{
-			SFARRAY(&ram[0], ram.size()),
+			SFARRAY(ram, size),
 			SFVAR(bank_select),
 			SFEND
 		};
@@ -117,7 +100,7 @@ public:
 
 	virtual uint8 Read(int32 timestamp, uint32 A)
 	{
-		return ram[(A | (bank_select << 18)) & (ram.size() - 1)];
+		return ram[(A | (bank_select << 18)) & (size - 1)];
 	}
 
 	virtual void Write(int32 timestamp, uint32 A, uint8 V)
@@ -125,32 +108,12 @@ public:
 		if(!A)
 			bank_select = V;
 
-		ram[(A | (bank_select << 18)) & (ram.size() - 1)] = V;
-	}
-
-	virtual uint32 GetNVSize(void) const
-	{
-		return nonvolatile ? ram.size() : 0;
-	}
-
-	virtual const uint8* ReadNV(void) const
-	{
-		return &ram[0];
-	}
-
-	virtual void WriteNV(const uint8 *buffer, uint32 offset, uint32 count)
-	{
-		while(count)
-		{
-			ram[offset % ram.size()] = *buffer;
-			buffer++;
-			offset++;
-			count--;
-		}
+		ram[(A | (bank_select << 18)) & (size - 1)] = V;
 	}
 
 private:
-	std::vector<uint8> ram;
+	uint8 *ram;
+	uint32 size;
 	bool nonvolatile;
 	uint8 bank_select;
 };
@@ -178,72 +141,71 @@ void MCGenjin::ResetTS(int32 ts_base)
 		cs[i]->ResetTS(ts_base);
 }
 
-uint32 MCGenjin::GetNVSize(const unsigned di) const
+uint8 *MCGenjin::GetNV(size_t *size)
 {
-	return cs[di]->GetNVSize();
+	*size = nv_size;
+	return nv_size ? &ram[0] : NULL;
 }
 
-const uint8* MCGenjin::ReadNV(const unsigned di) const
+MCGenjin::MCGenjin(const uint8_t *data, size_t size, bool lend) : rom(data), rom_mask(round_up_pow2(size) - 1), nv_size(0),
+	bank_select(0), dlr(0), addr_write_mask(0), stmode_control(0)
 {
-	return cs[di]->ReadNV();
-}
+	uint32 cs_size[2];
+	uint32 volatile_size = 0;
+	bool cs_nv[2];
 
-void MCGenjin::WriteNV(const unsigned di, const uint8 *buffer, uint32 offset, uint32 count)
-{
-	cs[di]->WriteNV(buffer, offset, count);
-}
-
-MCGenjin::MCGenjin(const uint8_t *data, size_t size)
-{
-	const uint64 rr_size = size;
-	uint8 revision, cs_di[2];
-
-	if(rr_size > 1024 * 1024 * 128)
-		return;
-
-	if(rr_size < 8192)
-		return;
-
-	rom.resize(round_up_pow2(rr_size));
-	memcpy(&rom[0], data, rr_size);
-
-	if(memcmp(&rom[0x1FD0], "MCGENJIN", 8))
-		return;
-
-	revision = rom[0x1FD8];
-	cs_di[0] = rom[0x1FDB];
-	cs_di[1] = rom[0x1FDC];
+	if(!lend)
+	{
+		rom_copy.resize((size_t)rom_mask + 1);
+		memcpy(&rom_copy[0], data, size);
+		rom = &rom_copy[0];
+	}
 
 	// Don't set addr_write_mask to larger than 0xF unless code in mcgenjin.h is adjusted as well.
-	if(revision >= 0x80)
+	if(rom[0x1FD8] >= 0x80)
 		addr_write_mask = 0xF;
 	else
 		addr_write_mask = 0x3;
 
+	memset(avl, 0, sizeof(avl));
+	memset(avl_mask, 0, sizeof(avl_mask));
+	memset(shadow_avl, 0, sizeof(shadow_avl));
+
 	for(unsigned i = 0; i < 2; i++)
 	{
-		if((cs_di[i] >= 0x10 && cs_di[i] <= 0x18) || (cs_di[i] >= 0x20 && cs_di[i] <= 0x28))
-		{
-			if(cs[i]) delete cs[i];
-			cs[i] = new MCGenjin_CS_Device_RAM(8192 << (cs_di[i] & 0xF), (bool)(cs_di[i] & 0x20));
-		}
-		else switch(cs_di[i])
-		{
-		default:
-			break;
+		const uint8 di = rom[0x1FDB + i];
 
-		case 0x00:
-			if(cs[i]) delete cs[i];
+		cs_size[i] = 0;
+		cs_nv[i] = (di & 0x20) != 0;
+
+		if((di >= 0x10 && di <= 0x18) || (di >= 0x20 && di <= 0x28))
+			cs_size[i] = 8192 << (di & 0xF);
+
+		if(cs_nv[i])
+			nv_size += cs_size[i];
+		else
+			volatile_size += cs_size[i];
+	}
+
+	ram.resize(nv_size + volatile_size);
+
+	for(unsigned i = 0, nv_pos = 0, pos = nv_size; i < 2; i++)
+	{
+		unsigned &from = cs_nv[i] ? nv_pos : pos;
+
+		if(cs_size[i])
+			cs[i] = new MCGenjin_CS_Device_RAM(&ram[from], cs_size[i], cs_nv[i]);
+		else
 			cs[i] = new MCGenjin_CS_Device();
-			break;
-		}
+
+		from += cs_size[i];
 	}
 }
 
 MCGenjin::~MCGenjin()
 {
-	if(cs[0]) delete cs[0];
-	if(cs[1]) delete cs[1];
+	delete cs[0];
+	delete cs[1];
 }
 
 int MCGenjin::StateAction(StateMem *sm, int load, int data_only)
@@ -252,13 +214,14 @@ int MCGenjin::StateAction(StateMem *sm, int load, int data_only)
 	{
 		SFVAR(bank_select),
 		SFVAR(dlr),
+		SFVAR(stmode_control),
 		SFEND
 	};
 
 	int ret = MDFNSS_StateAction(sm, load, data_only, StateRegs, "MCGENJIN", false);
 
 	for(unsigned i = 0; i < 2; i++)
-		ret &= MDFNSS_StateAction(sm, load, data_only, StateRegs, i ? "MCGENJIN_CS1" : "MCGENJIN_CS0", false);
+		ret &= cs[i]->StateAction(sm, load, data_only, i ? "MCGENJIN_CS1" : "MCGENJIN_CS0");
 
 	return ret;
 }

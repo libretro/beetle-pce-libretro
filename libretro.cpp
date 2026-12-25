@@ -17,7 +17,7 @@
 #include "mednafen/pce/input.h"
 #include "mednafen/pce/huc.h"
 #include "mednafen/pce/vce.h"
-#include "mednafen/mempatcher.h"
+#include "mednafen/pce/cheats.h"
 #include "mednafen/cdrom/cdromif.h"
 #include "mednafen/cdrom/CDUtility.h"
 
@@ -763,13 +763,9 @@ static bool MDFNI_LoadCD(const char *path, const char *ext)
    if(!(PCE_LoadCD(&CDInterfaces)))
    {
       PCE_CloseGame();
-      MDFNMP_Kill();
       CloseCDInterfaces();
       return false;
    }
-
-   MDFN_LoadGameCheats(NULL);
-   MDFNMP_InstallReadPatches();
 
    return true;
 }
@@ -817,9 +813,6 @@ static bool MDFNI_LoadGame(const char *path, const char *ext,
    /* Takes over GameFile */
    if(PCE_Load(content_data, content_size, GameFile, persistent, ext) <= 0)
       goto error;
-
-   MDFN_LoadGameCheats(NULL);
-   MDFNMP_InstallReadPatches();
 
    return true;
 
@@ -1372,6 +1365,51 @@ static void check_variables(bool loaded)
       SettingsChanged();
 }
 
+/* RAM by its physical address, as achievements refer to it */
+static void set_memory_map(void)
+{
+   struct retro_memory_descriptor descs[5];
+   struct retro_memory_map map;
+   unsigned i      = 0;
+   size_t battery  = 0;
+   uint8_t *save   = HuC_GetBatteryRAM(&battery);
+
+   memset(descs, 0, sizeof(descs));
+
+   descs[i].flags  = RETRO_MEMDESC_SYSTEM_RAM;
+   descs[i].ptr    = BaseRAM;
+   descs[i].start  = 0x1F0000;
+   descs[i++].len  = PCE_IsSGX() ? 0x8000 : 0x2000;
+
+   if (CDRAM)
+   {
+      descs[i].flags = RETRO_MEMDESC_SYSTEM_RAM;
+      descs[i].ptr   = CDRAM;
+      descs[i].start = 0x100000;
+      descs[i++].len = 0x10000;
+   }
+
+   if (SysCardRAM)
+   {
+      descs[i].flags = RETRO_MEMDESC_SYSTEM_RAM;
+      descs[i].ptr   = SysCardRAM;
+      descs[i].start = 0x0D0000;
+      descs[i++].len = 0x30000;
+   }
+
+   if (save == SaveRAM)
+   {
+      descs[i].flags = RETRO_MEMDESC_SAVE_RAM;
+      descs[i].ptr   = SaveRAM;
+      descs[i].start = 0x1EE000;
+      descs[i++].len = battery;
+   }
+
+   map.descriptors     = descs;
+   map.num_descriptors = i;
+   environ_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map);
+}
+
 bool retro_load_game(const struct retro_game_info *info)
 {
    struct retro_input_descriptor desc[] = {
@@ -1420,9 +1458,10 @@ bool retro_load_game(const struct retro_game_info *info)
       /* Content path information is only required
        * if we do not have a valid data buffer */
       if (!content_data)
-      {
          content_path = info_ext->full_path;
 
+      if (info_ext->ext)
+      {
          strncpy(content_ext, info_ext->ext, sizeof(content_ext));
          content_ext[sizeof(content_ext) - 1] = '\0';
       }
@@ -1476,6 +1515,8 @@ bool retro_load_game(const struct retro_game_info *info)
    for (unsigned i = 0; i < MAX_PLAYERS; i++)
       PCEINPUT_SetInput(i, "gamepad", &input_buf[i][0]);
 
+   set_memory_map();
+
    pce_led_state[RETRO_LED_POWER] = 1;
    palette_valid = false;
 
@@ -1484,11 +1525,9 @@ bool retro_load_game(const struct retro_game_info *info)
 
 void retro_unload_game(void)
 {
-   MDFN_FlushGameCheats(0);
+   cheats_clear();
 
    PCE_CloseGame();
-
-   MDFNMP_Kill();
 
    CloseCDInterfaces();
 }
@@ -2064,13 +2103,12 @@ bool retro_unserialize(const void *data, size_t size)
 
 void *retro_get_memory_data(unsigned type)
 {
+   size_t size;
+
    switch (type)
    {
       case RETRO_MEMORY_SAVE_RAM:
-         if (IsPopulous)
-            return (uint8_t*)PopRAM;
-
-         return (uint8_t*)SaveRAM;
+         return HuC_GetBatteryRAM(&size);
 
       case RETRO_MEMORY_SYSTEM_RAM:
          return BaseRAM;
@@ -2084,13 +2122,13 @@ void *retro_get_memory_data(unsigned type)
 
 size_t retro_get_memory_size(unsigned type)
 {
+   size_t size;
+
    switch (type)
    {
    case RETRO_MEMORY_SAVE_RAM:
-      if (IsPopulous)
-         return 32768;
-
-      return 2048;
+      HuC_GetBatteryRAM(&size);
+      return size;
 
    case RETRO_MEMORY_SYSTEM_RAM:
       return sizeof(BaseRAM) - 8192;
@@ -2103,10 +2141,22 @@ size_t retro_get_memory_size(unsigned type)
 }
 
 void retro_cheat_reset(void)
-{}
+{
+   cheats_clear();
+   PCE_CheatsChanged();
+}
 
-void retro_cheat_set(unsigned, bool, const char *)
-{}
+void retro_cheat_set(unsigned index, bool enabled, const char *code)
+{
+   /* Entries without a code are common */
+   if (code && !*code)
+      code = NULL;
+
+   if (!cheats_set(index, enabled ? code : NULL))
+      log_cb(RETRO_LOG_WARN, "Cheat %u is not understood: %s\n", index, code);
+
+   PCE_CheatsChanged();
+}
 
 void MDFN_DispMessage(const char *format, ...)
 {

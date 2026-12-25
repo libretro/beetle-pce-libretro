@@ -22,7 +22,6 @@
 #include <mednafen/hw_misc/arcade_card/arcade_card.h>
 #include <mednafen/file.h>
 #include <mednafen/cdrom/cdromif.h>
-#include <mednafen/mempatcher.h>
 #include <mednafen/FileStream.h>
 
 #include "mcgenjin.h"
@@ -47,7 +46,7 @@ uint8 *PopRAM = NULL; // 0x8000
 uint8 SaveRAM[2048];
 uint8 *CDRAM = NULL; //262144;
 
-static uint8 *SysCardRAM = NULL;
+uint8 *SysCardRAM = NULL;
 
 static void Cleanup(void)
 {
@@ -211,7 +210,7 @@ uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool pe
 	}
 	m_len = (len + 8191) &~ 8191;
 
-	if(size >= 8192 && !memcmp(data + 0x1FD0, "MCGENJIN", 8))
+	if(size >= 8192 && size <= 128 * 1024 * 1024 && !memcmp(data + 0x1FD0, "MCGENJIN", 8))
 		mcg_mapper = true;
 
 	if(!syscard && m_len >= sf2_threshold && !mcg_mapper)
@@ -244,14 +243,21 @@ uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool pe
 			HuCPU.SetWriteHandler(x, CDRAMWrite);
 			HuCPU.SetFastWrite(x, ROMMap[x] + x * 8192);
 		}
-		MDFNMP_AddRAM(8 * 8192, 0x80 * 8192, CDRAM);
 
 		UseBRAM = true;
 	}
 
 	if(mcg_mapper)
 	{
-		mcg = new MCGenjin(data, size);
+		// It runs from where the ROM already is, if nothing has to be added to that
+		const bool lend = (file || persistent) && round_up_pow2(size) == size;
+
+		mcg = new MCGenjin(data, size, lend);
+		if(lend)
+		{
+			HuCROMFile = file;
+			file = NULL;
+		}
 
 		for(unsigned i = 0; i < 128; i++)
 		{
@@ -260,21 +266,6 @@ uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool pe
 			HuCPU.SetWriteHandler(i, MCG_WriteHandler);
 		}
 
-		for(unsigned i = 0; i < mcg->GetNVPDC(); i++)
-		{
-			uint32 nvs = mcg->GetNVSize(i);
-
-			if(nvs)
-			{
-				char buf[32];
-				std::vector<uint8> tmp_buf;
-
-				tmp_buf.resize(nvs);
-
-				mcg->WriteNV(i, &tmp_buf[0], 0, tmp_buf.size());
-			}
-		}
-   
 		goto BRAM_Init; // SO EVIL YES EVVIIIIIL(FIXME)
 	}
 
@@ -359,7 +350,6 @@ uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool pe
 				HuCPU.SetWriteHandler(x, SysCardRAMWrite);
 				HuCPU.SetFastWrite(x, ROMMap[x] + x * 8192);
 			} 
-			MDFNMP_AddRAM(24 * 8192, 0x68 * 8192, SysCardRAM); 
 		}
 
 		if(syscard == SYSCARD_ARCADE)
@@ -393,7 +383,6 @@ uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool pe
 				HuCPU.SetWriteHandler(x, HuCRAMWrite);
 				HuCPU.SetFastWrite(x, ROMMap[x] + x * 8192);
 			}
-			MDFNMP_AddRAM(32768, 0x40 * 8192, PopRAM);
 		}
 		else if(crc == 0x34dc65c4) // Tsushin Booster
 		{
@@ -410,7 +399,6 @@ uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool pe
 				HuCPU.SetWriteHandler(x, HuCRAMWrite);
 				HuCPU.SetFastWrite(x, ROMMap[x] + x * 8192);
 			}
-			MDFNMP_AddRAM(32768, 0x88 * 8192, TsushinRAM);
 		}
 		else
 			UseBRAM = true;
@@ -449,7 +437,6 @@ BRAM_Init:
 
 		HuCPU.SetWriteHandler(0xF7, SaveRAMWrite);
 		HuCPU.SetReadHandler(0xF7, SaveRAMRead);
-		MDFNMP_AddRAM(2048, 0xF7 * 8192, SaveRAM);
 	}
 
 	return crc;
@@ -486,6 +473,26 @@ int HuC_StateAction(StateMem *sm, const unsigned load, const bool data_only)
 		ret &= mcg->StateAction(sm, load, data_only);
 	
 	return ret;
+}
+
+uint8 *HuC_GetBatteryRAM(size_t *size)
+{
+	if(mcg)
+	{
+		uint8 *ram = mcg->GetNV(size);
+
+		if(*size)
+			return ram;
+	}
+
+	if(IsPopulous || IsTsushin)
+	{
+		*size = 32768;
+		return IsPopulous ? PopRAM : TsushinRAM;
+	}
+
+	*size = sizeof(SaveRAM);
+	return SaveRAM;
 }
 
 void HuC_Kill(void)

@@ -25,7 +25,7 @@
 #include "../cdrom/scsicd.h"
 #include "tsushin.h"
 #include "../hw_misc/arcade_card/arcade_card.h"
-#include "../mempatcher.h"
+#include "cheats.h"
 #include "../cdrom/cdromif.h"
 #include "../FileStream.h"
 #include "../sound/OwlResampler.h"
@@ -56,9 +56,17 @@ uint64 PCE_TimestampBase;	// Only used with the debugger for the time being.
 
 static bool IsSGX;
 
+bool PCE_IsSGX(void)
+{
+	return(IsSGX);
+}
+
 uint8 BaseRAM[32768]; // 8KB for PCE, 32KB for Super Grafx
 
-HuC6280::readfunc NonCheatPCERead[0x100];
+// How the banks that cheats override reads of are read otherwise
+static HuC6280::readfunc NonCheatPCERead[0x100];
+static uint8 *NonCheatFastRead[0x100];
+static bool CheatBank[0x100];
 
 static DECLFR(PCEBusRead)
 {
@@ -287,7 +295,7 @@ MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, 
 
 	crc = HuC_Load(data, size, file, persistent);
 
-	if(!strcmp(ext, "sgx"))
+	if(ext && !strcasecmp(ext, "sgx"))
 		IsSGX = true;
 	else
 	{
@@ -324,7 +332,7 @@ static MDFN_COLD void LoadCommonPre(void)
 		HuCPU.SetWriteHandler(x, PCENullWrite);
 	}
 
-	MDFNMP_Init(1024, (1 << 21) / 1024);
+	memset(CheatBank, 0, sizeof(CheatBank));
 }
 
 static MDFN_COLD int LoadCommon(void)
@@ -343,8 +351,6 @@ static MDFN_COLD int LoadCommon(void)
 		HuCPU.SetFastRead(i, BaseRAM + (IsSGX ? (i & 0x3) * 8192 : 0));
 		HuCPU.SetFastWrite(i, BaseRAM + (IsSGX ? (i & 0x3) * 8192 : 0));
 	}
-
-	MDFNMP_AddRAM(IsSGX ? 32768 : 8192, 0xf8 * 8192, BaseRAM);
 
 	HuCPU.SetReadHandler(0xFF, IORead);
 	HuCPU.SetWriteHandler(0xFF, IOWrite);
@@ -369,8 +375,7 @@ static MDFN_COLD int LoadCommon(void)
 
 	PCE_Power();
 
-	for(unsigned int i = 0; i < 0x100; i++)
-		NonCheatPCERead[i] = HuCPU.GetReadHandler(i);
+	PCE_CheatsChanged();
 
 	vce->SetShowHorizOS(setting_pce_h_overscan); 
 
@@ -535,6 +540,71 @@ MDFN_COLD void PCE_CloseGame(void)
 	Cleanup();
 }
 
+// RAM takes the value itself, every frame. Anything else is overridden where it is read, by the last cheat for it.
+static DECLFR(CheatReadFunc)
+{
+	size_t i;
+	const cheat_patch_t *patches = cheats_get(&i);
+
+	while(i--)
+	{
+		if(patches[i].addr == A)
+			return(patches[i].value);
+	}
+
+	return(NonCheatPCERead[A >> 13](A));
+}
+
+static void ApplyRAMCheats(void)
+{
+	size_t i, count;
+	const cheat_patch_t *patches = cheats_get(&count);
+
+	for(i = 0; i < count; i++)
+	{
+		uint8 *ram = HuCPU.GetFastWrite(patches[i].addr >> 13);
+
+		if(ram)
+			ram[patches[i].addr & 0x1FFF] = patches[i].value;
+	}
+}
+
+void PCE_CheatsChanged(void)
+{
+	size_t i, count;
+	const cheat_patch_t *patches = cheats_get(&count);
+
+	// No game
+	if(!vce)
+		return;
+
+	for(i = 0; i < 0x100; i++)
+	{
+		if(CheatBank[i])
+		{
+			HuCPU.SetReadHandler(i, NonCheatPCERead[i]);
+			HuCPU.SetFastRead(i, NonCheatFastRead[i]);
+			CheatBank[i] = false;
+		}
+	}
+
+	for(i = 0; i < count; i++)
+	{
+		const unsigned bank = patches[i].addr >> 13;
+
+		if(CheatBank[bank] || HuCPU.GetFastWrite(bank))
+			continue;
+
+		NonCheatPCERead[bank] = HuCPU.GetReadHandler(bank);
+		NonCheatFastRead[bank] = HuCPU.GetFastRead(bank);
+		HuCPU.SetReadHandler(bank, CheatReadFunc);
+		HuCPU.SetFastRead(bank, NULL);
+		CheatBank[bank] = true;
+	}
+
+	HuCPU.FlushMPRCache();
+}
+
 static EmulateSpecStruct *es;
 void Emulate(EmulateSpecStruct *espec)
 {
@@ -542,7 +612,7 @@ void Emulate(EmulateSpecStruct *espec)
 
 	espec->SoundBufSize = 0;
 
-	MDFNMP_ApplyPeriodicCheats();
+	ApplyRAMCheats();
 
 	if(espec->VideoFormatChanged)
 		vce->SetPixelFormat(espec->CustomPalette, espec->CustomPaletteNumEntries);
@@ -688,42 +758,6 @@ void DoSimpleCommand(int cmd)
 		case MDFN_MSC_RESET: PCE_Power(); break;
 		case MDFN_MSC_POWER: PCE_Power(); break;
 	}
-}
-
-static DECLFR(CheatReadFunc)
-{
-	std::vector<SUBCHEAT>::iterator chit;
-	uint8 retval = NonCheatPCERead[(A / 8192) & 0xFF](A);
-
-	for(chit = SubCheats[A & 0x7].begin(); chit != SubCheats[A & 0x7].end(); chit++)
-	{
-		if(A == chit->addr)
-		{
-			if(chit->compare == -1 || chit->compare == retval)
-			{
-				retval = chit->value;
-				break;
-			}
-		}
-	}
-	return(retval);
-}
-
-uint8 MemRead(uint32 addr)
-{
-	return(NonCheatPCERead[(addr / 8192) & 0xFF](addr));
-}
-
-static void InstallReadPatch(uint32 address, uint8 value, int compare)
-{
-	HuCPU.SetFastRead(address >> 13, NULL);
-	HuCPU.SetReadHandler(address >> 13, CheatReadFunc);
-}
-
-static void RemoveReadPatches(void)
-{
-	for(int x = 0; x < 0x100; x++)
-		HuCPU.SetReadHandler(x, NonCheatPCERead[x]);
 }
 
 static void SetLayerEnableMask(uint64 mask)

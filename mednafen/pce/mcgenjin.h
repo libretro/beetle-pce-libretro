@@ -35,17 +35,14 @@ class MCGenjin_CS_Device
 
 	virtual uint8 Read(int32 timestamp, uint32 A);
 	virtual void Write(int32 timestamp, uint32 A, uint8 V) ;
-
-	virtual uint32 GetNVSize(void) const;
-	virtual const uint8* ReadNV(void) const;
-	virtual void WriteNV(const uint8 *buffer, uint32 offset, uint32 count);
 };
 
 class MCGenjin
 {
 	public:
 
-	MCGenjin(const uint8_t *data, size_t size);
+	// "lend" says that the data outlives this, and is a power of 2 in size
+	MCGenjin(const uint8_t *data, size_t size, bool lend);
 	~MCGenjin();
 
 	void Power(void);
@@ -53,10 +50,8 @@ class MCGenjin
 	void ResetTS(int32 ts_base);
 	int StateAction(StateMem *sm, int load, int data_only);
 
-	unsigned INLINE GetNVPDC(void) { return 2; }
-	uint32 GetNVSize(const unsigned di) const;
-	const uint8* ReadNV(const unsigned di) const;
-	void WriteNV(const unsigned di, const uint8 *buffer, uint32 offset, uint32 count);
+	// The nonvolatile RAM of both chips
+	uint8 *GetNV(size_t *size);
 
 	uint8 INLINE combobble(uint8 v)
 	{
@@ -73,13 +68,13 @@ class MCGenjin
 
 		switch(ar)
 		{
-			case 0:	ret = combobble(rom[A & 0x3FFFF & (rom.size() - 1)]); break;
+			case 0:	ret = combobble(rom[A & 0x3FFFF & rom_mask]); break;
 
 			case 1:
 			{
 				const uint32 rom_addr_or = bank_select << 18;
 				const uint32 rom_addr_xor = ((stmode_control & 0x7E) << 6) | (stmode_control & STMODEC_MASK_ENABLE);
-				uint32 rom_addr_and = (rom.size() - 1);
+				uint32 rom_addr_and = rom_mask;
 
 				if((stmode_control & 0x80) && !(A & 0x1))
 					rom_addr_and &= ~0x1FFC;
@@ -157,16 +152,21 @@ class MCGenjin
 	{
 		switch((A >> 18) & 0x3)
 		{
-			case 0: WriteTP<0>(timestamp, A, V);
-			case 1: WriteTP<1>(timestamp, A, V);
-			case 2: WriteTP<2>(timestamp, A, V);
-			case 3: WriteTP<3>(timestamp, A, V);
+			case 0: WriteTP<0>(timestamp, A, V); break;
+			case 1: WriteTP<1>(timestamp, A, V); break;
+			case 2: WriteTP<2>(timestamp, A, V); break;
+			case 3: WriteTP<3>(timestamp, A, V); break;
 		}
 	}
 
 private:
 
-	std::vector<uint8> rom;
+	const uint8 *rom;
+	uint32 rom_mask;
+	std::vector<uint8> rom_copy;
+
+	std::vector<uint8> ram;		// Of both chips, the nonvolatile first
+	uint32 nv_size;
 
 	MCGenjin_CS_Device* cs[2];
 

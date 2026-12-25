@@ -26,6 +26,9 @@ int HuC_StateAction(StateMem *sm, const unsigned load, const bool data_only);
 
 void HuC_Power(void);
 
+// What the game keeps when it is switched off
+uint8 *HuC_GetBatteryRAM(size_t *size);
+
 DECLFR(PCE_ACRead);
 DECLFW(PCE_ACWrite);
 
@@ -36,6 +39,7 @@ extern bool IsTsushin;
 extern uint8 *TsushinRAM;
 extern uint8 *PopRAM;
 extern uint8 SaveRAM[2048];
-extern uint8 *CDRAM;
+extern uint8 *CDRAM;		// 64KB, NULL without a CD
+extern uint8 *SysCardRAM;	// 192KB, NULL if the system card has none
 
 #endif
