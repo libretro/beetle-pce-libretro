@@ -87,7 +87,9 @@ static void set_fine_event(HuC6280_t *cpu)
 
 static void calc_next_event(HuC6280_t *cpu)
 {
-   int32_t next_event      = cpu->timer_div;
+   /* The timer counts from when it was last looked at. */
+   int32_t next_event      = cpu->timer_div
+      - (int32_t)(cpu->timestamp - cpu->timer_lastts);
    const int32_t next_user = cpu->next_user_event_ts - cpu->timestamp;
 
    if (next_event > next_user)

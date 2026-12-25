@@ -264,7 +264,7 @@ static void tiny_op(unsigned op, unsigned arg)
 {
    tiny[tiny_pos++] = (uint8_t)op;
    tiny[tiny_pos++] = (uint8_t)arg;
-   if (op == 0xad || op == 0x8d)
+   if (op == 0xad || op == 0x8d || op == 0x6d)
       tiny[tiny_pos++] = (uint8_t)(arg >> 8);
 }
 
@@ -779,6 +779,63 @@ static int check_branch_below_0(void)
    return ok;
 }
 
+/* The timer is on time while the program keeps reading the VDC. */
+static int check_timer(void)
+{
+   const uint8_t *ram;
+   size_t round, loop;
+   unsigned loops;
+
+   tiny_begin();
+   tiny_op(0xa9, 0xff);
+   tiny_op(0x53, 0x08);             /* tam #$08 */
+   tiny[tiny_pos++] = 0xd4;         /* csh */
+   tiny_op(0xa9, 0x00);
+   tiny_op(0x8d, 0x6c00);
+   tiny_op(0x8d, 0x2006);
+   tiny_op(0x8d, 0x2007);
+   tiny_op(0x03, 0x0b);             /* st0, st1: lines without any change */
+   tiny_op(0x13, 0x7f);
+   tiny_op(0xa0, 0x80);
+
+   round            = tiny_pos;
+   tiny_op(0xa2, 0x00);
+   tiny_op(0xa9, 0x00);
+   tiny_op(0x8d, 0x6c01);
+   tiny_op(0x8d, 0x7403);
+   tiny_op(0xa9, 0x01);
+   tiny_op(0x8d, 0x6c01);
+
+   loop             = tiny_pos;     /* It takes 19 cycles, or 20 as an I/O page is slower. */
+   tiny[tiny_pos++] = 0xe8;         /* inx */
+   tiny_op(0xad, 0x6000);
+   tiny_op(0xad, 0x7403);
+   tiny_op(0x29, 0x04);
+   tiny_op(0xf0, 0x100 + loop - tiny_pos - 2);
+
+   tiny[tiny_pos++] = 0x18;         /* clc */
+   tiny[tiny_pos++] = 0x8a;         /* txa */
+   tiny_op(0x6d, 0x2006);
+   tiny_op(0x8d, 0x2006);
+   tiny_op(0xad, 0x2007);
+   tiny_op(0x69, 0x00);
+   tiny_op(0x8d, 0x2007);
+   tiny[tiny_pos++] = 0x88;         /* dey */
+   tiny_op(0xd0, 0x100 + round - tiny_pos - 2);
+   tiny_loop(tiny_pos);
+
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   ram   = (const uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   for (loops = 0; loops < 20; loops++)
+      core.run();
+   loops = ram[6] | (ram[7] << 8);
+   stop();
+
+   /* 128 times 1024 cycles, and up to one loop more */
+   return loops > 128 * (1024 / 20) && loops <= 128 * (1024 / 19 + 2);
+}
+
 static void put_32(uint8_t *out, uint32_t v)
 {
    out[0] = (uint8_t)v;
@@ -909,6 +966,7 @@ static int run_checks(void)
          check_dot_clock());
    failed += report("interrupt after a branch below address 0",
          check_branch_below_0());
+   failed += report("timer while the VDC is read", check_timer());
    failed += report("battery RAM of the Tsushin Booster",
          check_battery_ram());
    failed += report("McGenjin cartridge", check_mcgenjin());
