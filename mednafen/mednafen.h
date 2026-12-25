@@ -40,8 +40,6 @@ extern unsigned int pce_led_state[2];
 
 void MDFN_DispMessage(const char *format, ...);
 
-void MDFN_MidSync(EmulateSpecStruct *espec);
-
 #ifdef __cplusplus
 }
 #endif

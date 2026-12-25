@@ -25,7 +25,6 @@
 #include "pcecd.h"
 #include "../hw_sound/pce_psg/pce_psg.h"
 #include "../cdrom/scsicd.h"
-#include "tsushin.h"
 #include "../hw_misc/arcade_card/arcade_card.h"
 #include "cheats.h"
 #include "../sound/mixer.h"
@@ -37,8 +36,6 @@ HuC6280 HuCPU;
 VCE *vce = NULL;
 
 static PCE_PSG *psg = NULL;
-
-extern ArcadeCard *arcade_card;	// Bah, lousy globals.
 
 static mixer_t *mixer = NULL;
 static int resamp_quality;
@@ -124,7 +121,7 @@ static DECLFR(IORead)
 			if(HuCPU.InBlockMove())
 				return(0);
 			{
-				uint8 ret = INPUT_Read(HuCPU.Timestamp(), A);
+				uint8 ret = INPUT_Read() | (PCE_IsCD ? 0 : 0x80);
 				HuCPU.SetIODataBuffer(ret);
 				return(ret);
 			}
@@ -139,17 +136,16 @@ static DECLFR(IORead)
 			}
 
 		case 0x1800:
+			/* The Tsushin Booster writes to these registers, and then expects
+			 * %10xxxxxx from $1822, 16 times. */
 			if(IsTsushin)
-				return(PCE_TsushinRead(A));
+				return(0x80);
 	
 			if(!PCE_IsCD)
 				break;
 			if((A & 0x1E00) == 0x1A00)
 			{
-				if(arcade_card)
-					return(arcade_card->Read(A, 0));
-				else
-					return(0);
+				return(ACRAM ? ArcadeCard_Read(A) : 0);
 			}
 			else
 			{
@@ -196,7 +192,7 @@ static DECLFW(IOWrite)
 
 		case 0x1000:
 			HuCPU.SetIODataBuffer(V);
-			INPUT_Write(HuCPU.Timestamp(), A & 0x1FFF, V);
+			INPUT_Write(HuCPU.Timestamp(), V);
 			break;
 
 		case 0x1400:
@@ -205,16 +201,13 @@ static DECLFW(IOWrite)
 			break;
 
 		case 0x1800:
-			if(IsTsushin)
-					PCE_TsushinWrite(A & 0x1FFF, V);
-	
 			if(!PCE_IsCD)
 				break;
 
 			if((A & 0x1E00) == 0x1A00)
 			{
-				if(arcade_card)
-					arcade_card->Write(A& 0x1FFF, V);
+				if(ACRAM)
+					ArcadeCard_Write(A & 0x1FFF, V);
 			}
 			else
 			{
@@ -294,7 +287,8 @@ MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, 
 		return 0;
 	}
 
-	crc = HuC_Load(data, size, file, persistent);
+	if(!HuC_Load(data, size, file, persistent, SYSCARD_NONE, &crc))
+		return 0;
 
 	if(ext && !strcasecmp(ext, "sgx"))
 		IsSGX = true;
@@ -373,8 +367,6 @@ static MDFN_COLD int LoadCommon(void)
 
 	if(PCE_IsCD)
 		SetCDSettings();
-
-	PCEINPUT_Init();
 
 	PCE_Power();
 
@@ -463,7 +455,8 @@ MDFN_COLD int PCE_LoadCD(cd_image_t *cd)
 		return 0;
 	}
 
-	HuC_Load(fp->data, fp->size, fp, false, false, PCE_ACEnabled ? SYSCARD_ARCADE : SYSCARD_3);
+	if(!HuC_Load(fp->data, fp->size, fp, false, PCE_ACEnabled ? SYSCARD_ARCADE : SYSCARD_3, NULL))
+		return 0;
 
 	PCE_IsCD = 1;
 	PCECD_Init(NULL, PCECDIRQCB, PCE_MASTER_CLOCK, mixer);
@@ -574,7 +567,6 @@ static void SetClockBase(uint32 base)
 {
 	INPUT_AdjustTS((int32)base - (int32)HuCPU.Timestamp());	// Careful with this!
 	psg->ResetTS(base / 3);
-	HuC_ResetTS(base);
 
 	if(PCE_IsCD)
 		PCECD_ResetTS(base);
@@ -613,7 +605,6 @@ void Emulate(EmulateSpecStruct *espec)
 		const uint32 end_timestamp_mod12 = end_timestamp % 12;
 
 		psg->Update(end_timestamp / 3);
-		HuC_Update(end_timestamp);
 
 		const unsigned rsc = min_T<unsigned>(65536, end_timestamp_div12);
 
@@ -626,10 +617,6 @@ void Emulate(EmulateSpecStruct *espec)
 
 		PCE_TimestampBase += end_timestamp - end_timestamp_mod12;
 
-		if(!rp_rv)
-			MDFN_MidSync(espec);
-		
-		
 		start_frame = false;
 	} while(!rp_rv);
 
@@ -653,7 +640,7 @@ int StateAction(StateMem *sm, int load, int data_only)
 	ret &= HuCPU.StateAction(sm, load, data_only);
 	ret &= vce->StateAction(sm, load, data_only);
 	ret &= psg->StateAction(sm, load, data_only);
-	ret &= INPUT_StateAction(sm, load, data_only);
+	ret &= INPUT_StateAction(sm, HuCPU.Timestamp(), load, data_only);
 	ret &= HuC_StateAction(sm, load, data_only);
 
 	if(load)
@@ -675,7 +662,7 @@ void PCE_Power(void)
 
 	HuC_Power();
 
-	PCEINPUT_Power(timestamp);
+	PCEINPUT_Power();
 
 	if(PCE_IsCD)
 		vce->SetCDEvent(PCECD_Power(timestamp));
@@ -705,8 +692,6 @@ void SettingsChanged(void)
 
 	if(PCE_IsCD)
 		SetCDSettings();
-
-	PCEINPUT_SettingChanged("input");
 
 	HuCPU.SetOverclock(setting_pce_overclocked);
 

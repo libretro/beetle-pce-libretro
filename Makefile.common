@@ -29,15 +29,8 @@ ifneq ($(HAVE_GRIFFIN), 1)
 		$(CORE_DIR)/libretro.cpp \
 		$(CORE_EMU_DIR)/huc6280.cpp \
 		$(CORE_EMU_DIR)/huc.cpp \
-		$(CORE_EMU_DIR)/input.cpp \
-		$(CORE_EMU_DIR)/mcgenjin.cpp \
 		$(CORE_EMU_DIR)/pce.cpp \
-		$(CORE_EMU_DIR)/tsushin.cpp \
 		$(CORE_EMU_DIR)/vce.cpp \
-		$(CORE_EMU_DIR)/input/gamepad.cpp \
-		$(CORE_EMU_DIR)/input/mouse.cpp \
-		$(CORE_EMU_DIR)/input/tsushinkb.cpp \
-		$(MEDNAFEN_DIR)/hw_misc/arcade_card/arcade_card.cpp \
 		$(MEDNAFEN_DIR)/hw_sound/pce_psg/pce_psg.cpp \
 		$(MEDNAFEN_DIR)/hw_video/huc6270/vdc.cpp
 endif
@@ -111,7 +104,10 @@ SOURCES_C += \
 ifneq ($(HAVE_GRIFFIN), 1)
 	SOURCES_C += \
 		$(CORE_EMU_DIR)/cheats.c \
+		$(CORE_EMU_DIR)/input.c \
+		$(CORE_EMU_DIR)/mcgenjin.c \
 		$(CORE_EMU_DIR)/pcecd.c \
+		$(MEDNAFEN_DIR)/hw_misc/arcade_card/arcade_card.c \
 		$(MEDNAFEN_DIR)/settings.c \
 		$(MEDNAFEN_DIR)/state.c \
 		$(MEDNAFEN_DIR)/sound/okiadpcm.c \

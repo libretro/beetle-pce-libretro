@@ -838,7 +838,10 @@ static bool MDFNI_LoadGame(const char *path, const char *ext,
 
    /* Takes over GameFile */
    if(PCE_Load(content_data, content_size, GameFile, persistent, ext) <= 0)
+   {
+      PCE_CloseGame();
       goto error;
+   }
 
    return true;
 
@@ -2181,9 +2184,4 @@ void MDFN_DispMessage(const char *format, ...)
    msg.msg    = str;
 
    environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
-}
-
-void MDFN_MidSync(EmulateSpecStruct *espec)
-{
-   PCEINPUT_TransformInput();
 }

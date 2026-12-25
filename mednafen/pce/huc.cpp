@@ -25,11 +25,8 @@
 #include "mcgenjin.h"
 
 static const uint8 BRAM_Init_String[8] = { 'H', 'U', 'B', 'M', 0x00, 0x88, 0x10, 0x80 }; //"HUBM\x00\x88\x10\x80";
-static bool BRAM_Disabled;       // Cached at game load, don't remove this caching behavior or save game loss may result(if we ever get a GUI).
 
-ArcadeCard *arcade_card = NULL;
-
-static MCGenjin *mcg = NULL;
+static bool IsMCG;
 static uint8 *HuCROM = NULL;			// Never written to
 static uint8 *HuCROMAlloc = NULL;		// The copy HuCROM points to, if one had to be made
 static struct MDFNFILE *HuCROMFile = NULL;	// The loaded file it points into otherwise, or NULL if the frontend lends it
@@ -86,28 +83,9 @@ static void Cleanup(void)
 		SysCardRAM = NULL;
 	}
 
-	if(arcade_card)
-	{
-		delete arcade_card;
-		arcade_card = NULL;
-	}
-
-	if(mcg)
-	{
-		delete mcg;
-		mcg = NULL;
-	}
-}
-
-
-static DECLFR(AC_PhysRead)
-{
-	return(arcade_card->PhysRead(A, 0));
-}
-
-static DECLFW(AC_PhysWrite)
-{
-	return(arcade_card->PhysWrite(A, V));
+	ArcadeCard_Free();
+	MCGenjin_Free();
+	IsMCG = false;
 }
 
 static DECLFW(SysCardRAMWrite)
@@ -132,9 +110,6 @@ static DECLFR(CDRAMRead)
 
 static DECLFR(SaveRAMRead)
 {
-	if(BRAM_Disabled)
-		return(0xFF);
-
 	if((!PCE_IsCD || PCECD_IsBRAMEnabled()) && (A & 8191) < 2048)
 		return(SaveRAM[A & 2047]);
 	else
@@ -143,9 +118,6 @@ static DECLFR(SaveRAMRead)
 
 static DECLFW(SaveRAMWrite)
 {
-	if(BRAM_Disabled)
-		return;
-
 	if((!PCE_IsCD || PCECD_IsBRAMEnabled()) && (A & 8191) < 2048)
 		SaveRAM[A & 2047] = V;
 }
@@ -179,17 +151,7 @@ static DECLFW(HuCSF2Write)
 		HuCSF2Latch = A & 0xF;
 }
 
-static DECLFR(MCG_ReadHandler)
-{
-	return mcg->Read(HuCPU.Timestamp(), A);
-}
-
-static DECLFW(MCG_WriteHandler)
-{
-	mcg->Write(HuCPU.Timestamp(), A, V);
-}
-
-uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool persistent, bool DisableBRAM, SysCardType syscard)
+bool HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool persistent, SysCardType syscard, uint32 *crc_out)
 {
 	uint32 crc = 0;
 	const uint32 sf2_threshold = 2048 * 1024;
@@ -250,18 +212,25 @@ uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool pe
 		// It runs from where the ROM already is, if nothing has to be added to that
 		const bool lend = (file || persistent) && round_up_pow2(size) == size;
 
-		mcg = new MCGenjin(data, size, lend);
+		IsMCG = true;
 		if(lend)
 		{
 			HuCROMFile = file;
 			file = NULL;
 		}
 
+		if(!MCGenjin_Load(data, size, lend))
+		{
+			if(file)
+				file_close(file);
+			return false;
+		}
+
 		for(unsigned i = 0; i < 128; i++)
 		{
 			HuCPU.SetFastRead(i, NULL);
-			HuCPU.SetReadHandler(i, MCG_ReadHandler);
-			HuCPU.SetWriteHandler(i, MCG_WriteHandler);
+			HuCPU.SetReadHandler(i, MCGenjin_Read);
+			HuCPU.SetWriteHandler(i, MCGenjin_Write);
 		}
 
 		goto BRAM_Init; // SO EVIL YES EVVIIIIIL(FIXME)
@@ -350,17 +319,17 @@ uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool pe
 			} 
 		}
 
-		if(syscard == SYSCARD_ARCADE)
+		// Without the memory for it, the game gets to see a Super System Card
+		if(syscard == SYSCARD_ARCADE && ArcadeCard_Init())
 		{
-			arcade_card = new ArcadeCard();
 
 			for(int x = 0x40; x < 0x44; x++)
 			{
 				ROMMap[x] = NULL;
 				HuCPU.SetFastRead(x, NULL);
 
-				HuCPU.SetReadHandler(x, AC_PhysRead);
-				HuCPU.SetWriteHandler(x, AC_PhysWrite);
+				HuCPU.SetReadHandler(x, ArcadeCard_PhysRead);
+				HuCPU.SetWriteHandler(x, ArcadeCard_PhysWrite);
 			}
 		}
 	}
@@ -422,10 +391,6 @@ BRAM_Init:
 	if(file)
 		file_close(file);
 
-	BRAM_Disabled = DisableBRAM;
-	if(BRAM_Disabled)
-		UseBRAM = false;
-
 	if(UseBRAM)
 	{
 		// Initialize BRAM here so users don't have to manually intialize the file cabinet
@@ -437,7 +402,10 @@ BRAM_Init:
 		HuCPU.SetReadHandler(0xF7, SaveRAMRead);
 	}
 
-	return crc;
+	if(crc_out)
+		*crc_out = crc;
+
+	return true;
 }
 
 
@@ -447,7 +415,7 @@ int HuC_StateAction(StateMem *sm, const unsigned load, const bool data_only)
 	{
 		SFARRAY(PopRAM, IsPopulous ? 32768 : 0),
 		SFARRAY(TsushinRAM, IsTsushin ? 32768 : 0),
-		SFARRAY(SaveRAM, (IsPopulous || IsTsushin || BRAM_Disabled) ? 0 : 2048),
+		SFARRAY(SaveRAM, (IsPopulous || IsTsushin) ? 0 : 2048),
 		SFARRAY(CDRAM, CDRAM ? (8192 * 8) : 0),
 		SFARRAY(SysCardRAM, SysCardRAM ? (8192 * 24) : 0),
 		SFVAR(HuCSF2Latch),
@@ -461,28 +429,28 @@ int HuC_StateAction(StateMem *sm, const unsigned load, const bool data_only)
 
 	if(PCE_IsCD)
 	{
-		if(arcade_card)
-			ret &= arcade_card->StateAction(sm, load, data_only);
+		if(ACRAM)
+			ret &= ArcadeCard_StateAction(sm, load, data_only);
 
 		ret &= PCECD_StateAction(sm, load, data_only);
 	}
 
-	if(mcg)
-		ret &= mcg->StateAction(sm, load, data_only);
+	if(IsMCG)
+		ret &= MCGenjin_StateAction(sm, load, data_only);
 	
 	return ret;
 }
 
 size_t HuC_StateGrowth(void)
 {
-	return arcade_card ? arcade_card->StateGrowth() : 0;
+	return ACRAM ? ArcadeCard_StateGrowth() : 0;
 }
 
 uint8 *HuC_GetBatteryRAM(size_t *size)
 {
-	if(mcg)
+	if(IsMCG)
 	{
-		uint8 *ram = mcg->GetNV(size);
+		uint8 *ram = MCGenjin_GetNV(size);
 
 		if(*size)
 			return ram;
@@ -503,18 +471,6 @@ void HuC_Kill(void)
 	Cleanup();
 }
 
-void HuC_Update(int32 timestamp)
-{
-	if(mcg)
-		mcg->Update(timestamp);
-}
-
-void HuC_ResetTS(int32 ts_base)
-{
-	if(mcg)
-		mcg->ResetTS(ts_base);
-}
-
 void HuC_Power(void)
 {
 	if(CDRAM) 
@@ -523,11 +479,11 @@ void HuC_Power(void)
 	if(SysCardRAM)
 		memset(SysCardRAM, 0x00, 24 * 8192);
 
-	if(arcade_card)
-		arcade_card->Power();
+	if(ACRAM)
+		ArcadeCard_Power();
 
 	HuCSF2Latch = 0;
 
-	if(mcg)
-		mcg->Power();
+	if(IsMCG)
+		MCGenjin_Power();
 }

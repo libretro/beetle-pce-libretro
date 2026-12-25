@@ -1,30 +1,29 @@
 #ifndef __MDFN_PCE_INPUT_H
 #define __MDFN_PCE_INPUT_H
 
-class PCE_Input_Device
-{
-	public:
-	// PCE_Input_Device(int which);	// "which" is advisory and only should be used in status messages.
-	virtual ~PCE_Input_Device();
-	virtual void TransformInput(uint8* data, const bool DisableSR);
-	virtual void AdjustTS(int32 delta);
-	virtual void Write(int32 timestamp, bool old_SEL, bool new_SEL, bool old_CLR, bool new_CLR);
-	virtual uint8 Read(int32 timestamp);
-	virtual void Power(int32 timestamp);
-	virtual void Update(const uint8 *data, bool start_frame);
-	virtual int StateAction(StateMem *sm, int load, int data_only, const char *section_name);
-};
+#include "../mednafen-types.h"
+#include "../state.h"
 
-void PCEINPUT_Power(int32 timestamp);
-void PCEINPUT_Init(void) MDFN_COLD;
-void PCEINPUT_SettingChanged(const char *name);
-void PCEINPUT_TransformInput(void);
-void PCEINPUT_SetInput(unsigned port, const char *type, uint8 *ptr);
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-uint8 INPUT_Read(int32 timestamp, unsigned int A);
-void INPUT_Write(int32 timestamp, unsigned int A, uint8 V);
+/* type is "gamepad", "mouse", "tsushinkb", or anything else for none. ptr is
+ * where the driver code keeps what it holds down:
+ * gamepad:   16 bits, little endian
+ * mouse:     how far it moved, twice 16 bits, and a byte of buttons
+ * tsushinkb: 16 bytes of keys */
+void PCEINPUT_SetInput(unsigned port, const char *type, const uint8_t *ptr);
+void PCEINPUT_Power(void);
+
+uint8_t INPUT_Read(void);
+void INPUT_Write(int32_t timestamp, uint8_t V);
 void INPUT_Frame(bool start_frame);
-int INPUT_StateAction(StateMem *sm, int load, int data_only);
-void INPUT_AdjustTS(int32 delta_timestamp);
+void INPUT_AdjustTS(int32_t delta_timestamp);
+int INPUT_StateAction(StateMem *sm, int32_t timestamp, int load, int data_only);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

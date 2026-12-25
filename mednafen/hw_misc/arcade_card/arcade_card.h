@@ -1,54 +1,38 @@
 #ifndef __MDFN_PCE_ARCADE_CARD_H
 #define __MDFN_PCE_ARCADE_CARD_H
 
-typedef struct
-{
- uint32 base;           // 24 bits
- uint16 offset;         // 16 bits
- uint16 increment;      // 16 bits
- uint8 control;         //  7 bits
-} ACPort_t;
+#include <stddef.h>
 
-typedef struct
-{
- ACPort_t ports[4];
- uint32 shift_latch;    // 32 bits
- uint8 shift_bits;      // signed 4-bit value
- uint8 rotate_bits;	// same
-} ArcadeCard_t;
+#include "../../mednafen-types.h"
+#include "../../state.h"
 
-class ArcadeCard
-{
- public:
+#ifdef __cplusplus
+extern "C" {
+#endif
 
- ArcadeCard(void);
- ~ArcadeCard();
+/* 2 MiB, NULL without the card */
+extern uint8_t *ACRAM;
 
- void Power(void);
- int StateAction(StateMem *sm, int load, int data_only);
+/* Returns 0 if out of memory */
+int ArcadeCard_Init(void);
+void ArcadeCard_Free(void);
 
- // How much larger the state gets when the RAM is first used
- size_t StateGrowth(void);
+void ArcadeCard_Power(void);
+int ArcadeCard_StateAction(StateMem *sm, int load, int data_only);
 
- uint8 Read(uint32 A, bool peek = false);	// Pass peek as true if you don't want side-effects from this read(IE in a debugger).
- void Write(uint32 A, uint8 V);
+/* How much larger the state gets when the RAM is first used */
+size_t ArcadeCard_StateGrowth(void);
 
- INLINE void PhysWrite(uint32 A, uint8 V)
- {
-  Write(0x1a00 | ((A >> 9) & 0x30), V);
- }
+/* $1A00 to $1BFF of the I/O page */
+uint8_t ArcadeCard_Read(uint32_t A);
+void ArcadeCard_Write(uint32_t A, uint8_t V);
 
- INLINE uint8 PhysRead(uint32 A, bool peek = false)
- {
-  return(Read(0x1a00 | ((A >> 9) & 0x30), peek));
- }
+/* Banks $40 to $43, which are the data of a port each */
+uint8_t MDFN_FASTCALL ArcadeCard_PhysRead(uint32_t A);
+void MDFN_FASTCALL ArcadeCard_PhysWrite(uint32_t A, uint8_t V);
 
- private:
-
- ArcadeCard_t AC;
-
- bool ACRAMUsed;
- uint8 ACRAM[0x200000];
-};
+#ifdef __cplusplus
+}
+#endif
 
 #endif
