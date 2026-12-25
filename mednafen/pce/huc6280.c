@@ -34,6 +34,15 @@
 
 #define TIMER_PERIOD (1024 * 3)
 
+/* In IRQlow while the CPU runs, for what is in IRQSample and IFlagSample */
+#define NOTED_IRQS 0x200
+#define NOTED_FLAG 0x400
+
+/* As above, for when IRQLook has to be worked out again */
+#define LOOK_AGAIN 0x800
+
+#define IRQ_NOTES (NOTED_IRQS | NOTED_FLAG | LOOK_AGAIN)
+
 enum
 {
    IBM_TIA = 1,
@@ -206,10 +215,53 @@ static NO_INLINE void write_slow(HuC6280_t *cpu, uint32_t address, uint8_t V)
    time_to_cpu(cpu);
 }
 
+/* The interrupts that count for an instruction are those before its last cycle.
+ * Nothing but these functions changes them, so they are only noted here, by what
+ * comes in that cycle or after it. */
+static void note_irqs(HuC6280_t *cpu)
+{
+   if (!(cpu->IRQlow & NOTED_IRQS))
+   {
+      cpu->IRQSample = cpu->IRQlow & cpu->IRQMask;
+      cpu->IRQlow   |= NOTED_IRQS;
+   }
+}
+
+static NO_INLINE void last_events(HuC6280_t *cpu)
+{
+   note_irqs(cpu);
+   events_slow(cpu);
+}
+
+/* Some cycles and the last one, for when an event is due in any of them */
+static NO_INLINE void last_cycles(HuC6280_t *cpu, uint32_t cycles)
+{
+   cpu->fine_ts += cycles * cpu->cycle_cost;
+   if ((int32_t)(cpu->fine_event_ts - cpu->fine_ts) <= 0)
+      events_slow(cpu);
+
+   cpu->fine_ts += cpu->cycle_cost;
+   if ((int32_t)(cpu->fine_event_ts - cpu->fine_ts) <= 0)
+      last_events(cpu);
+}
+
+static NO_INLINE uint8_t last_read(HuC6280_t *cpu, uint32_t address)
+{
+   note_irqs(cpu);
+   return read_slow(cpu, address);
+}
+
+static NO_INLINE void last_write(HuC6280_t *cpu, uint32_t address, uint8_t V)
+{
+   note_irqs(cpu);
+   write_slow(cpu, address, V);
+}
+
 /* The bank is always that of the I/O page. Bit 31 tells these from a write by
  * the program. */
 static NO_INLINE void write_vdc(HuC6280_t *cpu, uint32_t port, uint8_t V)
 {
+   note_irqs(cpu);
    time_from_cpu(cpu);
    cpu->WriteMap[0xFF](0x80000000U | (0xFF << 13) | port, V);
    time_to_cpu(cpu);
@@ -251,8 +303,9 @@ static NO_INLINE uint32_t sbc_decimal(uint32_t a, uint32_t x, uint32_t carry)
  * zn has the N and Z flags: Z is set if the lower 8 bits are 0, and N if bit 7
  * or 15 is set. Those of P mean nothing while it runs.
  *
- * The interrupts are sampled as they are, along with P, and only if there is
- * anything are they masked by its I flag. */
+ * Before each instruction, IRQlow and IRQLook tell if there is anything to do.
+ * What counts then is as it was before the last cycle of the one that went
+ * before. If that is not how it is now, it was noted. */
 
 #define HAND_OVER(call) do { \
    cpu->fine_ts = ts; \
@@ -266,29 +319,52 @@ static NO_INLINE uint32_t sbc_decimal(uint32_t a, uint32_t x, uint32_t carry)
       HAND_OVER(events_slow(cpu)); \
 } while (0)
 
+/* RD_LAST(), WR_LAST() and NOTE_P() are for what comes after these two. */
 #define LASTCYC() do { \
-   low_sample = cpu->IRQlow & cpu->IRQMask; \
-   p_sample   = P; \
-   ADDCYC(1); \
+   ts += cpu->cycle_cost; \
+   if (MDFN_UNLIKELY((int32_t)(cpu->fine_event_ts - ts) <= 0)) \
+      HAND_OVER(last_events(cpu)); \
 } while (0)
 
-#define RD(target, address) do { \
+/* ADDCYC(n) and LASTCYC() */
+#define ENDCYC(n) do { \
+   const uint32_t end_ = ts + ((n) + 1) * cpu->cycle_cost; \
+   if (MDFN_LIKELY((int32_t)(cpu->fine_event_ts - end_) > 0)) \
+      ts = end_; \
+   else \
+      HAND_OVER(last_cycles(cpu, n)); \
+} while (0)
+
+/* Goes before another last cycle */
+#define NOT_LAST() cpu->IRQlow &= ~NOTED_IRQS
+
+/* Before a change of the I flag */
+#define NOTE_P() do { \
+   cpu->IFlagSample = P; \
+   cpu->IRQlow     |= NOTED_FLAG; \
+} while (0)
+
+#define RD_BY(target, address, slow) do { \
    const uint32_t ra_    = (address); \
    const uintptr_t page_ = cpu->FastPageR[ra_ >> 13]; \
    if (MDFN_LIKELY(page_)) \
       target = *(const uint8_t*)(page_ + ra_); \
    else \
-      HAND_OVER(target = read_slow(cpu, ra_)); \
+      HAND_OVER(target = slow(cpu, ra_)); \
 } while (0)
+#define RD(target, address)      RD_BY(target, address, read_slow)
+#define RD_LAST(target, address) RD_BY(target, address, last_read)
 
-#define WR(address, value) do { \
+#define WR_BY(address, value, slow) do { \
    const uint32_t wa_    = (address); \
    const uintptr_t page_ = cpu->FastPageW[wa_ >> 13]; \
    if (MDFN_LIKELY(page_)) \
       *(uint8_t*)(page_ + wa_) = (uint8_t)(value); \
    else \
-      HAND_OVER(write_slow(cpu, wa_, (uint8_t)(value))); \
+      HAND_OVER(slow(cpu, wa_, (uint8_t)(value))); \
 } while (0)
+#define WR(address, value)       WR_BY(address, value, write_slow)
+#define WR_LAST(address, value)  WR_BY(address, value, last_write)
 
 /* The address takes 16 bits, but may go over them by an index */
 #define RD16(target, first, second) do { \
@@ -300,6 +376,8 @@ static NO_INLINE uint32_t sbc_decimal(uint32_t a, uint32_t x, uint32_t carry)
 
 #define PUSH(value) do { WR(0x2100 | S, value); S--; } while (0)
 #define POP(target) do { S++; RD(target, 0x2100 | S); } while (0)
+#define PUSH_LAST(value) do { WR_LAST(0x2100 | S, value); S--; } while (0)
+#define POP_LAST(target) do { S++; RD_LAST(target, 0x2100 | S); } while (0)
 #define FETCH(target) do { RD(target, PC); PC++; } while (0)
 
 #define ZN(value) zn = (uint8_t)(value)
@@ -318,18 +396,17 @@ static NO_INLINE uint32_t sbc_decimal(uint32_t a, uint32_t x, uint32_t carry)
    { \
       int8_t disp; \
       FETCH(disp); \
-      ADDCYC(3); \
+      ENDCYC(3); \
       PC += disp; \
    } \
    else \
    { \
-      ADDCYC(1); \
+      ENDCYC(1); \
       PC++; \
    } \
-   LASTCYC(); \
 }
 
-#define IMP(cycles, op) { ADDCYC(cycles); LASTCYC(); op; break; }
+#define IMP(cycles, op) { ENDCYC(cycles); op; break; }
 #define SWAP(a, b) { const uint8_t tmp = a; a = b; b = tmp; }
 
 /* After SET, these are on the byte at $2000 + X instead of A. That is rare, so
@@ -351,6 +428,7 @@ set_##name: \
       op; \
       ADDCYC(1); \
       WR(0x2000 + X, A); \
+      NOT_LAST(); \
       LASTCYC(); \
       A  = saved_A; \
       P &= ~T_FLAG; \
@@ -368,6 +446,7 @@ set_##name: \
    { \
       t = adc_decimal(A, x, P & C_FLAG); \
       P = (P & ~C_FLAG) | (t >> 8); \
+      NOT_LAST(); \
       LASTCYC(); \
    } \
    else \
@@ -391,6 +470,7 @@ set_##name: \
    { \
       t = sbc_decimal(A, x, P & C_FLAG); \
       P = (P & ~C_FLAG) | (t >> 8); \
+      NOT_LAST(); \
       LASTCYC(); \
    } \
    else \
@@ -454,7 +534,7 @@ set_##name: \
    EA += after; \
 }
 
-#define RMW_A(op) { uint8_t x = A; op; A = x; ADDCYC(1); LASTCYC(); break; }
+#define RMW_A(op) { uint8_t x = A; op; A = x; ENDCYC(1); break; }
 #define RMW(mode, cycles, op) { \
    uint32_t EA; \
    uint8_t x; \
@@ -463,7 +543,7 @@ set_##name: \
    RD(x, EA); \
    op; \
    LASTCYC(); \
-   WR(EA, x); \
+   WR_LAST(EA, x); \
    break; \
 }
 #define RMW_AB(op)  RMW(EA_AB(0), 6, op)
@@ -472,14 +552,13 @@ set_##name: \
 #define RMW_ZPX(op) RMW(EA_ZP(X), 5, op)
 #define RMW_ZP_B(op) RMW(EA_ZP(0), 5, ADDCYC(1); op)
 
-#define LD_IM(op) { uint8_t x; FETCH(x); ADDCYC(1); LASTCYC(); op; break; }
+#define LD_IM(op) { uint8_t x; FETCH(x); ENDCYC(1); op; break; }
 #define LD(mode, cycles, op) { \
    uint32_t EA; \
    uint8_t x; \
    mode; \
-   ADDCYC(cycles); \
-   LASTCYC(); \
-   RD(x, EA); \
+   ENDCYC(cycles); \
+   RD_LAST(x, EA); \
    op; \
    break; \
 }
@@ -496,9 +575,8 @@ set_##name: \
 #define ST(mode, cycles, reg) { \
    uint32_t EA; \
    mode; \
-   ADDCYC(cycles); \
-   LASTCYC(); \
-   WR(EA, reg); \
+   ENDCYC(cycles); \
+   WR_LAST(EA, reg); \
    break; \
 }
 #define ST_ZP(reg)  ST(EA_ZP(0), 3, reg)
@@ -517,8 +595,7 @@ set_##name: \
 #define ST_VDC(port) { \
    uint8_t x; \
    FETCH(x); \
-   ADDCYC(3); \
-   LASTCYC(); \
+   ENDCYC(3); \
    HAND_OVER(write_vdc(cpu, port, x)); \
    break; \
 }
@@ -543,7 +620,12 @@ set_##name: \
       WR(to, x); \
       advance; \
       if (cpu->IRQlow & HUC6280_EXIT) \
+      { \
+         /* It samples them when it is done. */ \
+         cpu->IRQSample   = 0; \
+         cpu->IFlagSample = P & I_FLAG; \
          goto leave; \
+      } \
       continue_the_##kind: \
       bmt_length--; \
    } while (bmt_length); \
@@ -551,8 +633,7 @@ set_##name: \
    POP(X); \
    POP(A); \
    POP(Y); \
-   ADDCYC(2); \
-   LASTCYC(); \
+   ENDCYC(2); \
    break; \
 }
 
@@ -561,8 +642,6 @@ void HuC6280_Run(void)
    HuC6280_t *const cpu   = &HuCPU;
    uint32_t ts;
    uint32_t PC            = cpu->PC;
-   uint32_t low_sample    = cpu->IRQSample;
-   uint32_t p_sample      = cpu->IFlagSample;
    uint32_t zn;
    uint32_t bmt_alternate = cpu->bmt_alternate;
    uint16_t bmt_src       = cpu->bmt_src;
@@ -577,11 +656,14 @@ void HuC6280_Run(void)
    time_to_cpu(cpu);
    ts                     = cpu->fine_ts;
    UNPACK_P();
-   cpu->IRQlow           &= ~HUC6280_EXIT;
+   cpu->IRQlow            = (cpu->IRQlow & ~HUC6280_EXIT) | LOOK_AGAIN;
+   cpu->IRQLook           = LOOK_AGAIN;
 
    switch (cpu->in_block_move)
    {
-      case 0:       break;
+      case 0:
+         cpu->IRQlow     |= NOTED_IRQS | NOTED_FLAG;
+         break;
       case IBM_TAI: goto continue_the_TAI;
       case IBM_TDD: goto continue_the_TDD;
       case IBM_TII: goto continue_the_TII;
@@ -593,23 +675,40 @@ void HuC6280_Run(void)
    {
       uint8_t opcode, operand;
 
-      if (low_sample | cpu->IRQlow)
+      if (MDFN_UNLIKELY(cpu->IRQlow & cpu->IRQLook))
       {
-         uint32_t vector = 0;
+         uint32_t vector         = 0;
+         const uint32_t irqs     = (cpu->IRQlow & NOTED_IRQS)
+            ? cpu->IRQSample : (cpu->IRQlow & cpu->IRQMask);
+         const uint32_t p_sample = (cpu->IRQlow & NOTED_FLAG)
+            ? cpu->IFlagSample : P;
+
+         cpu->IRQlow &= ~IRQ_NOTES;
+
+         /* One that is held back can be there for long. */
+         cpu->IRQLook = HUC6280_EXIT | IRQ_NOTES
+            | ((P & I_FLAG) ? 0 : cpu->IRQMask);
 
          if (cpu->IRQlow & HUC6280_EXIT)
-            goto leave;
-
-         if (low_sample & HUC6280_RESET)
          {
-            cpu->speed      = 0;
-            cpu->cycle_cost = 12;
-            cpu->IRQMask    = 7;
-            cpu->IRQlow    &= ~HUC6280_RESET;
-            low_sample     &= ~HUC6280_RESET;
+            cpu->IRQSample   = (p_sample & I_FLAG)
+               ? (irqs & HUC6280_RESET) : irqs;
+            cpu->IFlagSample = p_sample & I_FLAG;
+            goto leave;
+         }
+
+         if (irqs & HUC6280_RESET)
+         {
+            cpu->speed       = 0;
+            cpu->cycle_cost  = 12;
+            cpu->IRQMask     = 7;
+            cpu->IRQSample   = irqs & ~HUC6280_RESET;
+            cpu->IFlagSample = p_sample;
+            cpu->IRQlow      = (cpu->IRQlow & ~HUC6280_RESET)
+               | IRQ_NOTES;
             set_mpr(cpu, 7, 0);
             RD16(PC, 0xFFFE, 0xFFFF);
-            P               = I_FLAG;
+            P                = I_FLAG;
             UNPACK_P();
             continue;
          }
@@ -619,9 +718,9 @@ void HuC6280_Run(void)
             /* The timer's is the one that counts as it is now. */
             if (cpu->IRQlow & cpu->IRQMask & HUC6280_TIMER)
                vector = 0xFFFA;
-            else if (low_sample & HUC6280_IRQ1)
+            else if (irqs & HUC6280_IRQ1)
                vector = 0xFFF8;
-            else if (low_sample & HUC6280_IRQ2)
+            else if (irqs & HUC6280_IRQ2)
                vector = 0xFFF6;
          }
 
@@ -643,6 +742,7 @@ void HuC6280_Run(void)
             ADDCYC(1);
             PUSH(PACK_P() & ~B_FLAG);
             P = (P | I_FLAG) & ~(T_FLAG | D_FLAG);
+            cpu->IRQLook = HUC6280_EXIT | IRQ_NOTES;
             ADDCYC(1);
             RD(lo, vector);
             ADDCYC(1);
@@ -665,9 +765,9 @@ void HuC6280_Run(void)
             PUSH(PC);
             PUSH(PACK_P() | B_FLAG);
             P  = (P | I_FLAG) & ~D_FLAG;
+            cpu->IRQlow |= LOOK_AGAIN;
             RD16(PC, 0xFFF6, 0xFFF7);
-            ADDCYC(7);
-            LASTCYC();
+            ENDCYC(7);
             break;
 
          case 0x40: /* RTI */
@@ -675,11 +775,11 @@ void HuC6280_Run(void)
                uint8_t lo, hi;
                POP(P);
                UNPACK_P();
+               cpu->IRQlow |= LOOK_AGAIN;
                POP(lo);
                POP(hi);
                PC = lo | (hi << 8);
-               ADDCYC(6);
-               LASTCYC();
+               ENDCYC(6);
             }
             continue; /* Keeps the T flag */
 
@@ -689,23 +789,22 @@ void HuC6280_Run(void)
                POP(lo);
                POP(hi);
                PC = (lo | (hi << 8)) + 1;
-               ADDCYC(6);
-               LASTCYC();
+               ENDCYC(6);
             }
             break;
 
-         case 0x48: IMP(2, PUSH(A));
-         case 0xDA: IMP(2, PUSH(X));
-         case 0x5A: IMP(2, PUSH(Y));
-         case 0x08: IMP(2, P &= ~T_FLAG; PUSH(PACK_P() | B_FLAG));
-         case 0x68: IMP(3, POP(A); ZN(A));
-         case 0xFA: IMP(3, POP(X); ZN(X));
-         case 0x7A: IMP(3, POP(Y); ZN(Y));
+         case 0x48: IMP(2, PUSH_LAST(A));
+         case 0xDA: IMP(2, PUSH_LAST(X));
+         case 0x5A: IMP(2, PUSH_LAST(Y));
+         case 0x08: IMP(2, P &= ~T_FLAG; PUSH_LAST(PACK_P() | B_FLAG));
+         case 0x68: IMP(3, POP_LAST(A); ZN(A));
+         case 0xFA: IMP(3, POP_LAST(X); ZN(X));
+         case 0x7A: IMP(3, POP_LAST(Y); ZN(Y));
 
          case 0x28: /* PLP */
-            ADDCYC(3);
-            LASTCYC();
-            POP(P);
+            ENDCYC(3);
+            NOTE_P();
+            POP_LAST(P);
             UNPACK_P();
             continue; /* Keeps the T flag */
 
@@ -713,8 +812,7 @@ void HuC6280_Run(void)
             {
                const uint32_t at = PC;
                RD16(PC, at, (at + 1) & 0xFFFF);
-               ADDCYC(3);
-               LASTCYC();
+               ENDCYC(3);
             }
             break;
 
@@ -723,8 +821,7 @@ void HuC6280_Run(void)
                uint32_t EA;
                EA_AB(0);
                RD16(PC, EA, EA + 1);
-               ADDCYC(6);
-               LASTCYC();
+               ENDCYC(6);
             }
             break;
 
@@ -733,8 +830,7 @@ void HuC6280_Run(void)
                uint32_t EA;
                EA_AB(X);
                RD16(PC, EA, EA + 1);
-               ADDCYC(6);
-               LASTCYC();
+               ENDCYC(6);
             }
             break;
 
@@ -746,8 +842,7 @@ void HuC6280_Run(void)
                PUSH(PC);
                RD(hi, PC);
                PC = lo | (hi << 8);
-               ADDCYC(6);
-               LASTCYC();
+               ENDCYC(6);
             }
             break;
 
@@ -772,15 +867,14 @@ void HuC6280_Run(void)
 
          case 0x18: IMP(1, P &= ~C_FLAG);
          case 0xD8: IMP(1, P &= ~D_FLAG);
-         case 0x58: IMP(1, P &= ~I_FLAG);
+         case 0x58: IMP(1, NOTE_P(); P &= ~I_FLAG);
          case 0xB8: IMP(1, P &= ~V_FLAG);
          case 0x38: IMP(1, P |= C_FLAG);
          case 0xF8: IMP(1, P |= D_FLAG);
-         case 0x78: IMP(1, P |= I_FLAG);
+         case 0x78: IMP(1, NOTE_P(); P |= I_FLAG);
 
          case 0xF4: /* SET */
-            ADDCYC(1);
-            LASTCYC();
+            ENDCYC(1);
             P |= T_FLAG;
             continue;
 
@@ -949,24 +1043,24 @@ void HuC6280_Run(void)
          case 0x8C: ST_AB(Y);
 
          /* BBRi */
-         case 0x0F: LD_ZP(JR(!(x & 0x01)));
-         case 0x1F: LD_ZP(JR(!(x & 0x02)));
-         case 0x2F: LD_ZP(JR(!(x & 0x04)));
-         case 0x3F: LD_ZP(JR(!(x & 0x08)));
-         case 0x4F: LD_ZP(JR(!(x & 0x10)));
-         case 0x5F: LD_ZP(JR(!(x & 0x20)));
-         case 0x6F: LD_ZP(JR(!(x & 0x40)));
-         case 0x7F: LD_ZP(JR(!(x & 0x80)));
+         case 0x0F: LD_ZP(NOT_LAST(); JR(!(x & 0x01)));
+         case 0x1F: LD_ZP(NOT_LAST(); JR(!(x & 0x02)));
+         case 0x2F: LD_ZP(NOT_LAST(); JR(!(x & 0x04)));
+         case 0x3F: LD_ZP(NOT_LAST(); JR(!(x & 0x08)));
+         case 0x4F: LD_ZP(NOT_LAST(); JR(!(x & 0x10)));
+         case 0x5F: LD_ZP(NOT_LAST(); JR(!(x & 0x20)));
+         case 0x6F: LD_ZP(NOT_LAST(); JR(!(x & 0x40)));
+         case 0x7F: LD_ZP(NOT_LAST(); JR(!(x & 0x80)));
 
          /* BBSi */
-         case 0x8F: LD_ZP(JR((x & 0x01)));
-         case 0x9F: LD_ZP(JR((x & 0x02)));
-         case 0xAF: LD_ZP(JR((x & 0x04)));
-         case 0xBF: LD_ZP(JR((x & 0x08)));
-         case 0xCF: LD_ZP(JR((x & 0x10)));
-         case 0xDF: LD_ZP(JR((x & 0x20)));
-         case 0xEF: LD_ZP(JR((x & 0x40)));
-         case 0xFF: LD_ZP(JR((x & 0x80)));
+         case 0x8F: LD_ZP(NOT_LAST(); JR((x & 0x01)));
+         case 0x9F: LD_ZP(NOT_LAST(); JR((x & 0x02)));
+         case 0xAF: LD_ZP(NOT_LAST(); JR((x & 0x04)));
+         case 0xBF: LD_ZP(NOT_LAST(); JR((x & 0x08)));
+         case 0xCF: LD_ZP(NOT_LAST(); JR((x & 0x10)));
+         case 0xDF: LD_ZP(NOT_LAST(); JR((x & 0x20)));
+         case 0xEF: LD_ZP(NOT_LAST(); JR((x & 0x40)));
+         case 0xFF: LD_ZP(NOT_LAST(); JR((x & 0x80)));
 
          case 0x80: JR(1);              break; /* BRA */
          case 0x90: JR(!(P & C_FLAG));  break; /* BCC */
@@ -1040,8 +1134,7 @@ void HuC6280_Run(void)
                for (i = 0; i < 8; i++)
                   if (x & (1 << i))
                      A = cpu->MPR[i];
-               ADDCYC(3);
-               LASTCYC();
+               ENDCYC(3);
             }
             break;
 
@@ -1054,15 +1147,13 @@ void HuC6280_Run(void)
                   if (x & (1 << i))
                      set_mpr(cpu, i, A);
                set_mpr(cpu, 8, cpu->MPR[0]);
-               ADDCYC(4);
-               LASTCYC();
+               ENDCYC(4);
             }
             break;
 
          case 0xEA:
          default:
-            ADDCYC(1);
-            LASTCYC();
+            ENDCYC(1);
             break;
       }
 
@@ -1082,9 +1173,7 @@ leave:
       timer_sync(cpu);
 
    cpu->PC             = PC;
-   cpu->IRQlow        &= ~HUC6280_EXIT;
-   cpu->IRQSample      = (p_sample & I_FLAG) ? (low_sample & HUC6280_RESET) : low_sample;
-   cpu->IFlagSample    = p_sample & I_FLAG;
+   cpu->IRQlow        &= ~(HUC6280_EXIT | IRQ_NOTES);
    cpu->bmt_alternate  = bmt_alternate;
    cpu->bmt_src        = bmt_src;
    cpu->bmt_dest       = bmt_dest;
@@ -1186,6 +1275,7 @@ void HuC6280_IRQStatusWrite(uint32_t A, uint8_t V)
    {
       case 2:
          HuCPU.IRQMask = (V & 0x7) ^ 0x7;
+         HuCPU.IRQlow |= LOOK_AGAIN;
          break;
 
       case 3:

@@ -25,6 +25,7 @@ typedef struct
    uint32_t fine_event_ts;      /* As above, next_event_ts */
    uint32_t cycle_cost;         /* As above, 3 or 12 */
    uint32_t IRQlow;
+   uint32_t IRQLook;            /* What there is to look at in IRQlow */
    uint32_t IRQMask;
 
    uint32_t timestamp;          /* In master clocks */
