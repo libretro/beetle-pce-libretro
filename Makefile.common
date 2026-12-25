@@ -113,10 +113,9 @@ ifeq ($(HAVE_CHD), 1)
 	SOURCES_CXX += $(CDROM_DIR)/CDAccess_CHD.cpp
 endif
 
-ifeq ($(NEED_TREMOR), 1)
-    SOURCES_C += $(sort $(filter-out %ivorbisfile_example.c, $(wildcard $(MEDNAFEN_DIR)/tremor/*.c)))
-    FLAGS += -DNEED_TREMOR
-endif
+SOURCES_C += \
+	$(CDROM_DIR)/vorbis_file.c \
+	$(LIBRETRO_COMM_DIR)/formats/vorbis/rvorbis.c
 
 ifneq ($(HAVE_GRIFFIN), 1)
 	SOURCES_CXX += \

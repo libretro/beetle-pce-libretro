@@ -11,6 +11,9 @@ static char disc_bin[600];
 static char disc_m3u[600];
 static char disc_chd[600];
 static char disc_bios[600];
+static char disc_ogg[600];
+static char disc_ogg_cue[600];
+static char disc_ogg_bin[600];
 
 static int make_work_dir(void)
 {
@@ -32,6 +35,9 @@ static int make_work_dir(void)
    sprintf(disc_m3u,  "%s%sdisc.m3u",     sys_dir, DIR_SEP);
    sprintf(disc_chd,  "%s%sdisc.chd",     sys_dir, DIR_SEP);
    sprintf(disc_bios, "%s%ssyscard3.pce", sys_dir, DIR_SEP);
+   sprintf(disc_ogg,  "%s%saudio.ogg",    sys_dir, DIR_SEP);
+   sprintf(disc_ogg_cue, "%s%sogg.cue",   sys_dir, DIR_SEP);
+   sprintf(disc_ogg_bin, "%s%sogg.bin",   sys_dir, DIR_SEP);
    return 1;
 }
 
@@ -47,6 +53,9 @@ static void remove_work_dir(void)
    remove(disc_m3u);
    remove(disc_chd);
    remove(disc_bios);
+   remove(disc_ogg);
+   remove(disc_ogg_cue);
+   remove(disc_ogg_bin);
 #ifdef _WIN32
    _rmdir(sys_dir);
 #else
@@ -363,6 +372,37 @@ static void write_chd(const uint8_t *bin)
    free(chd);
 }
 
+/* The same disc with track 3 in Ogg Vorbis, as three streams in a row */
+static void write_ogg_cue(const uint8_t *bin, size_t bin_size)
+{
+   static const char cue[] =
+      "FILE \"ogg.bin\" BINARY\n"
+      "  TRACK 01 AUDIO\n"
+      "    INDEX 01 00:00:00\n"
+      "  TRACK 02 MODE1/2048\n"
+      "    INDEX 01 00:02:00\n"
+      "FILE \"audio.ogg\" OGG\n"
+      "  TRACK 03 AUDIO\n"
+      "    INDEX 01 00:00:00\n";
+   size_t size  = sizeof(ogg_audio);
+   uint8_t *ogg = (uint8_t*)malloc(size * 3);
+   size_t i, j;
+
+   for (i = 0; i < 3; i++)
+   {
+      uint8_t *link = ogg + size * i;
+      memcpy(link, ogg_audio, size);
+      /* Each has a serial number of its own */
+      for (j = 0; j + 27 < size; j++)
+         if (!memcmp(link + j, "OggS", 4))
+            link[j + 14] = (uint8_t)(link[j + 14] + i);
+   }
+   write_file(disc_ogg_bin, bin, bin_size);
+   write_file(disc_ogg, ogg, size * 3);
+   write_file(disc_ogg_cue, cue, sizeof(cue) - 1);
+   free(ogg);
+}
+
 static void write_disc(unsigned seed)
 {
    static const char cue[] =
@@ -400,5 +440,6 @@ static void write_disc(unsigned seed)
    write_file(disc_cue, cue, sizeof(cue) - 1);
    write_file(disc_m3u, "disc.cue\n", 9);
    write_chd(bin);
+   write_ogg_cue(bin, audio1 + data);
    free(bin);
 }

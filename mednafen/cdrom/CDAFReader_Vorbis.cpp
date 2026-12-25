@@ -23,107 +23,30 @@
 #include "CDAFReader.h"
 #include "CDAFReader_Vorbis.h"
 
-#include <mednafen/tremor/ivorbisfile.h>
+#include "vorbis_file.h"
 
 class CDAFReader_Vorbis : public CDAFReader
 {
    public:
-      CDAFReader_Vorbis(Stream *fp);
-      ~CDAFReader_Vorbis();
+      CDAFReader_Vorbis(vorbis_file_t *file) : vf(file) { }
+      ~CDAFReader_Vorbis() { vorbis_file_close(vf); }
 
-      uint64_t Read_(int16_t *buffer, uint64_t frames);
-      bool Seek_(uint64_t frame_offset);
-      uint64_t FrameCount(void);
+      uint64_t Read_(int16_t *buffer, uint64_t frames) { return vorbis_file_read(vf, buffer, frames); }
+      bool Seek_(uint64_t frame_offset) { return vorbis_file_seek(vf, frame_offset) != 0; }
+      uint64_t FrameCount(void) { return vorbis_file_frames(vf); }
 
    private:
-      OggVorbis_File ovfile;
-      Stream *fw;
+      vorbis_file_t *vf;
 };
 
-
-static size_t iov_read_func(void *ptr, size_t size, size_t nmemb, void *user_data)
+static size_t vorbis_read_at(void *ud, void *data, size_t len, int64_t offset)
 {
-   Stream *fw = (Stream*)user_data;
-
-   if(!size)
-      return(0);
-
-   return fw->read(ptr, size * nmemb) / size;
-}
-
-static int iov_seek_func(void *user_data, int64_t offset, int whence)
-{
-   Stream *fw = (Stream*)user_data;
-
-   fw->seek(offset, whence);
-   return(0);
-}
-
-static int iov_close_func(void *user_data)
-{
-   Stream *fw = (Stream*)user_data;
-
-   fw->close();
-   return(0);
-}
-
-static long iov_tell_func(void *user_data)
-{
-   Stream *fw = (Stream*)user_data;
-   return fw->tell();
-}
-
-CDAFReader_Vorbis::CDAFReader_Vorbis(Stream *fp) : fw(fp)
-{
-   ov_callbacks cb;
-
-   memset(&cb, 0, sizeof(cb));
-   cb.read_func = iov_read_func;
-   cb.seek_func = iov_seek_func;
-   cb.close_func = iov_close_func;
-   cb.tell_func = iov_tell_func;
-
-   if(ov_open_callbacks(fp, &ovfile, NULL, 0, cb))
-      throw(0);
-}
-
-CDAFReader_Vorbis::~CDAFReader_Vorbis()
-{
-   ov_clear(&ovfile);
-}
-
-uint64_t CDAFReader_Vorbis::Read_(int16_t *buffer, uint64_t frames)
-{
-   uint8 *tw_buf = (uint8 *)buffer;
-   int cursection = 0;
-   long toread = frames * sizeof(int16_t) * 2;
-
-   while(toread > 0)
-   {
-      long didread = ov_read(&ovfile, (char*)tw_buf, toread, &cursection);
-
-      if(didread == 0)
-         break;
-
-      tw_buf = (uint8 *)tw_buf + didread;
-      toread -= didread;
-   }
-
-   return(frames - toread / sizeof(int16_t) / 2);
-}
-
-bool CDAFReader_Vorbis::Seek_(uint64_t frame_offset)
-{
-   ov_pcm_seek(&ovfile, frame_offset);
-   return(true);
-}
-
-uint64_t CDAFReader_Vorbis::FrameCount(void)
-{
-   return(ov_pcm_total(&ovfile, -1));
+   return ((Stream*)ud)->read_at(data, len, offset);
 }
 
 CDAFReader* CDAFR_Vorbis_Open(Stream* fp)
 {
-   return new CDAFReader_Vorbis(fp);
+   vorbis_file_t *vf = vorbis_file_open(vorbis_read_at, fp, fp->map(), fp->size());
+
+   return vf ? new CDAFReader_Vorbis(vf) : NULL;
 }

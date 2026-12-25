@@ -52,3 +52,8 @@ uint64 Stream::read_at(void *data, uint64 count, int64 offset)
  seek(offset, SEEK_SET);
  return read(data, count);
 }
+
+uint8 *Stream::map(void)
+{
+ return NULL;
+}

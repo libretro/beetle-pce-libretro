@@ -264,7 +264,16 @@ static int run_checks(void)
    failed   += report("CHD opened through the frontend file system",
          ok && vfs_opens >= 2);
 
+   ok      = session(&b, disc_ogg_cue, "cue", 400);
+   failed += report("Ogg Vorbis track",
+         ok && a.video == b.video && b.audio && a.audio != b.audio);
+   failed += report("CD state replay, Ogg Vorbis",
+         check_replay(disc_ogg_cue, "cue"));
    ok      = 1;
+   remove(disc_ogg);
+   ok      = ok && check_missing(disc_ogg_cue, "cue");
+   write_file(disc_ogg, disc_bin, sizeof(disc_bin));
+   ok      = ok && check_missing(disc_ogg_cue, "cue");
    remove(disc_bin);
    ok      = ok && check_missing(disc_cue, "cue");
    ok      = ok && check_missing(disc_m3u, "m3u");

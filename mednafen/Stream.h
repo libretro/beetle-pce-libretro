@@ -31,6 +31,10 @@ class Stream
  // afterwards.
  virtual uint64 read_at(void *data, uint64 count, int64 offset);
 
+ // Lends the contents if they are in memory, until the next write or the
+ // stream is destroyed. NULL if they are not.
+ virtual uint8 *map(void);
+
  virtual int64 size(void) = 0;
  virtual void close(void) = 0;	// Flushes(in the case of writeable streams) and closes the stream.
 				// Necessary since this operation can fail(running out of disk space, for instance),

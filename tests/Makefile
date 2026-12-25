@@ -19,7 +19,7 @@ TARGET := core_test$(EXE)
 
 all: $(TARGET)
 
-$(TARGET): core_test.c core_test_disc.h core_test_check.h
+$(TARGET): core_test.c core_test_disc.h core_test_check.h core_test_ogg.h
 	$(CC) -std=gnu89 $(CFLAGS) -I../libretro-common/include -o $@ core_test.c $(LIBS)
 
 check: $(TARGET)
