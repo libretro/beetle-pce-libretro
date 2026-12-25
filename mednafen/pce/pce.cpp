@@ -588,7 +588,7 @@ void Emulate(EmulateSpecStruct *espec)
 				// These filter parameters cause much less of a lowpass and much much less of a highpass filter effect than what I've tested on my Turbo Duo,
 				// but I think it's probably broken(in need of capacitor replacements).
 				// 
-				HRBufs[ch]->Integrate(rsc, 2 /* lp shift, lower = less lp effect */, 14 /* hp shift, higher = less hp effect*/, ADPCMBuf, CDDABufs[ch]);
+				HRBufs[ch]->Integrate(rsc, ADPCMBuf, CDDABufs[ch]);
 			}
 
 			if(espec->SoundBuf && HRRes)

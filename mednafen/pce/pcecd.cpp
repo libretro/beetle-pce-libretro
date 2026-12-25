@@ -981,18 +981,32 @@ static void INLINE ADPCM_PB_Run(int32 basetime, int32 run_time)
 
 void PCECD_ProcessADPCMBuffer(const uint32 rsc)
 {
-	for(uint32 i = 0; i < rsc; i++)
+	int32 *buf = ADPCMBuf;
+	int32 accum = ADPCM.integrate_accum;
+	int64 lp1 = ADPCM.lp1p_fstate;
+	int64 lp2_a = ADPCM.lp2p_fstate[0];
+	int64 lp2_b = ADPCM.lp2p_fstate[1];
+	int64 lp2_c = ADPCM.lp2p_fstate[2];
+	uint32 i;
+
+	for(i = 0; i < rsc; i++)
 	{
-		ADPCM.integrate_accum += ADPCMBuf[i];
+		accum += buf[i];
 
-		ADPCM.lp2p_fstate[0] = ADPCM.lp2p_fstate[1];
-		ADPCM.lp2p_fstate[1] = ADPCM.lp2p_fstate[2]; 
-		ADPCM.lp2p_fstate[2] = (ADPCM.integrate_accum + (((int64)-62671 * ADPCM.lp2p_fstate[0]) >> 16) + (((int64)128143 * ADPCM.lp2p_fstate[1]) >> 16));
+		lp2_a = lp2_b;
+		lp2_b = lp2_c;
+		lp2_c = accum + (((int64)-62671 * lp2_a) >> 16) + (((int64)128143 * lp2_b) >> 16);
 
-		ADPCM.lp1p_fstate += (ADPCM.lp2p_fstate[2] - ADPCM.lp1p_fstate) >> 2;
+		lp1 += (lp2_c - lp1) >> 2;
 
-		ADPCMBuf[i] = ADPCM.lp1p_fstate >> 10;
+		buf[i] = lp1 >> 10;
 	}
+
+	ADPCM.integrate_accum = accum;
+	ADPCM.lp1p_fstate = lp1;
+	ADPCM.lp2p_fstate[0] = lp2_a;
+	ADPCM.lp2p_fstate[1] = lp2_b;
+	ADPCM.lp2p_fstate[2] = lp2_c;
 }
 
 static void INLINE ADPCM_Run(const int32 clocks, const int32 timestamp)

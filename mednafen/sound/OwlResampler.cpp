@@ -21,26 +21,24 @@
 #include <mednafen/mednafen.h>
 #include <mednafen/state.h>
 #include "OwlResampler.h"
-#include "../cputest/cputest.h"
 #include <compat/msvc.h>
 
 #define _USE_MATH_DEFINES
 #include <math.h>
 
-#if defined(ARCH_POWERPC_ALTIVEC) && defined(HAVE_ALTIVEC_H)
- #include <altivec.h>
-#endif
-
-#ifdef __ARM_NEON__
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+ #define OWL_SSE2
+ #include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+ #define OWL_NEON64
+ #include <arm_neon.h>
+#elif defined(__ARM_NEON__)
  #include <arm_neon.h>
 #endif
 
 #ifdef __FAST_MATH__
  #error "OwlResampler.cpp not compatible with unsafe math optimizations!"
 #endif
-
-#define MIN(a,x,y) \
- ((a)(x) < (a)(y) ? (a)(x) : (a)(y))
 
 OwlBuffer::OwlBuffer()
 {
@@ -118,7 +116,7 @@ void OwlBuffer::StateAction(StateMem* sm, const unsigned load, const bool data_o
 }
 
 template<unsigned DoExMix, bool Integrate, unsigned IntegrateShift, bool Lowpass, bool Highpass, bool FloatOutput>
-static int32 ProcessLoop(unsigned count, int32 a, int32* b, int32* exmix0 = NULL, int32* exmix1 = NULL, unsigned lp_shift = 0, unsigned hp_shift = 0, int64* f_in = NULL)
+static INLINE int32 ProcessLoop(unsigned count, int32 a, int32* b, int32* exmix0 = NULL, int32* exmix1 = NULL, unsigned lp_shift = 0, unsigned hp_shift = 0, int64* f_in = NULL)
 {
  int64 lp_f;
  int64 hp_f;
@@ -192,27 +190,18 @@ void OwlBuffer::ResampleSkipped(unsigned count)
  memset(&HRBuf[HRBUF_OVERFLOW_PADDING], 0, count * sizeof(HRBuf[0]));
 }
 
-void OwlBuffer::Integrate(unsigned count, unsigned lp_shift, unsigned hp_shift, RavenBuffer* mixin0, RavenBuffer* mixin1)
+void OwlBuffer::Integrate(unsigned count, RavenBuffer* mixin0, RavenBuffer* mixin1)
 {
- //lp_shift = hp_shift = 0;
- if(lp_shift != 0 || hp_shift != 0)
- {
-  if(mixin0 && mixin1)
-   accum = ProcessLoop<2, true, 3, true, true, true>(count, accum, Buf(), mixin0->Buf(), mixin1->Buf(),	lp_shift, hp_shift, filter_state);
-  else if(mixin0)
-   accum = ProcessLoop<1, true, 3, true, true, true>(count, accum, Buf(), mixin0->Buf(), NULL,		lp_shift, hp_shift, filter_state);
-  else
-   accum = ProcessLoop<0, true, 3, true, true, true>(count, accum, Buf(), NULL, 	 NULL,		lp_shift, hp_shift, filter_state);
- }
+ // Lower lp_shift = less lowpass effect, higher hp_shift = less highpass effect.
+ const unsigned lp_shift = 2;
+ const unsigned hp_shift = 14;
+
+ if(mixin0 && mixin1)
+  accum = ProcessLoop<2, true, 3, true, true, true>(count, accum, Buf(), mixin0->Buf(), mixin1->Buf(),	lp_shift, hp_shift, filter_state);
+ else if(mixin0)
+  accum = ProcessLoop<1, true, 3, true, true, true>(count, accum, Buf(), mixin0->Buf(), NULL,		lp_shift, hp_shift, filter_state);
  else
- {
-  if(mixin0 && mixin1)
-   accum = ProcessLoop<2, true, 3, false, false, true>(count, accum, Buf(), mixin0->Buf(), mixin1->Buf());
-  else if(mixin0)
-   accum = ProcessLoop<1, true, 3, false, false, true>(count, accum, Buf(), mixin0->Buf());
-  else
-   accum = ProcessLoop<0, true, 3, false, false, true>(count, accum, Buf());
- }
+  accum = ProcessLoop<0, true, 3, true, true, true>(count, accum, Buf(), NULL, 	 NULL,		lp_shift, hp_shift, filter_state);
 }
 
 //
@@ -238,24 +227,6 @@ RavenBuffer::~RavenBuffer()
 }
 
 
-
-void RavenBuffer::Process(unsigned count, bool integrate, uint32 lp_shift)
-{
- if(integrate)
- {
-  if(lp_shift != 0)
-   accum = ProcessLoop<0, true, 3, true,  false, false>(count, accum, Buf(), NULL, NULL, lp_shift, 0, filter_state);
-  else
-   accum = ProcessLoop<0, true, 3, false, false, false>(count, accum, Buf(), NULL, NULL, lp_shift, 0);
- }
- else
- {
-  if(lp_shift != 0)
-   accum = ProcessLoop<0, false, 0, true,  false, false>(count, accum, Buf(), NULL, NULL, lp_shift, 0, filter_state);
-  else
-   accum = ProcessLoop<0, false, 0, false, false, false>(count, accum, Buf(), NULL, NULL, lp_shift, 0);
- }
-}
 
 void RavenBuffer::Finish(unsigned count)
 {
@@ -331,8 +302,40 @@ static void normalize( double* io, int size, double gain = 1.0 )
 }
 
 
-static INLINE void DoMAC(float *wave, float *coeffs, int32 count, int32 *accum_output)
+#if defined(__ARM_NEON__) && !defined(OWL_NEON64)
+ #include "OwlResampler_neon.inc"
+
+ // The NEON loop does 16 MACs per iteration.
+ #define OWL_MAC_GRANULARITY 16
+#else
+ // The other loops keep four running sums, whatever the instruction set, so
+ // they all add up in the same order.
+ #define OWL_MAC_GRANULARITY 4
+#endif
+
+static INLINE void DoMAC(const float *wave, const float *coeffs, int32 count, int32 *accum_output)
 {
+#if defined(OWL_SSE2)
+ __m128 acc = _mm_setzero_ps();
+
+ for(int c = 0; c < count; c += 4)
+  acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(wave + c), _mm_load_ps(coeffs + c)));
+
+ acc = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+ acc = _mm_add_ss(acc, _mm_shuffle_ps(acc, acc, 1));
+ *accum_output = _mm_cvttss_si32(acc);
+#elif defined(OWL_NEON64)
+ float32x4_t acc = vdupq_n_f32(0);
+ float32x2_t sum;
+
+ for(int c = 0; c < count; c += 4)
+  acc = vfmaq_f32(acc, vld1q_f32(wave + c), vld1q_f32(coeffs + c));
+
+ sum = vadd_f32(vget_low_f32(acc), vget_high_f32(acc));
+ *accum_output = (int32)vget_lane_f32(vpadd_f32(sum, sum), 0);
+#elif defined(__ARM_NEON__)
+ DoMAC_NEON((float*)wave, (float*)coeffs, count, accum_output);
+#else
  float acc[4] = { 0, 0, 0, 0 };
 
  for(int c = 0; MDFN_LIKELY(c < count); c += 4)
@@ -344,21 +347,62 @@ static INLINE void DoMAC(float *wave, float *coeffs, int32 count, int32 *accum_o
  }
 
  *accum_output = (acc[0] + acc[2]) + (acc[1] + acc[3]);
+#endif
 }
 
+// Four samples side by side, so that the additions of one do not wait for each
+// other. Every sample comes out as DoMAC() would give it.
+static INLINE void DoMAC4(const float *const *wave, const float *const *coeffs, int32 count, int32 *accum_output)
+{
+#if defined(OWL_SSE2)
+ const float *w0 = wave[0], *w1 = wave[1], *w2 = wave[2], *w3 = wave[3];
+ const float *c0 = coeffs[0], *c1 = coeffs[1], *c2 = coeffs[2], *c3 = coeffs[3];
+ __m128 a0 = _mm_setzero_ps();
+ __m128 a1 = a0, a2 = a0, a3 = a0;
+ __m128 t0, t1, t2, t3;
 
+ for(int c = 0; c < count; c += 4)
+ {
+  a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(w0 + c), _mm_load_ps(c0 + c)));
+  a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(w1 + c), _mm_load_ps(c1 + c)));
+  a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(w2 + c), _mm_load_ps(c2 + c)));
+  a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(w3 + c), _mm_load_ps(c3 + c)));
+ }
 
-#ifdef ARCH_X86
- #include "OwlResampler_x86.inc"
+ // (lane 0 + lane 2) + (lane 1 + lane 3), for all four at once
+ t0 = _mm_unpacklo_ps(a0, a1);
+ t1 = _mm_unpackhi_ps(a0, a1);
+ t2 = _mm_unpacklo_ps(a2, a3);
+ t3 = _mm_unpackhi_ps(a2, a3);
+ t0 = _mm_add_ps(t0, t1);
+ t2 = _mm_add_ps(t2, t3);
+ _mm_storeu_si128((__m128i*)accum_output, _mm_cvttps_epi32(
+    _mm_add_ps(_mm_movelh_ps(t0, t2), _mm_movehl_ps(t2, t0))));
+#elif defined(OWL_NEON64)
+ const float *w0 = wave[0], *w1 = wave[1], *w2 = wave[2], *w3 = wave[3];
+ const float *c0 = coeffs[0], *c1 = coeffs[1], *c2 = coeffs[2], *c3 = coeffs[3];
+ float32x4_t a0 = vdupq_n_f32(0);
+ float32x4_t a1 = a0, a2 = a0, a3 = a0;
+ float32x4_t t0, t2;
+
+ for(int c = 0; c < count; c += 4)
+ {
+  a0 = vfmaq_f32(a0, vld1q_f32(w0 + c), vld1q_f32(c0 + c));
+  a1 = vfmaq_f32(a1, vld1q_f32(w1 + c), vld1q_f32(c1 + c));
+  a2 = vfmaq_f32(a2, vld1q_f32(w2 + c), vld1q_f32(c2 + c));
+  a3 = vfmaq_f32(a3, vld1q_f32(w3 + c), vld1q_f32(c3 + c));
+ }
+
+ t0 = vaddq_f32(vzip1q_f32(a0, a1), vzip2q_f32(a0, a1));
+ t2 = vaddq_f32(vzip1q_f32(a2, a3), vzip2q_f32(a2, a3));
+ vst1q_s32(accum_output, vcvtq_s32_f32(vaddq_f32(
+    vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)),
+    vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)))));
+#else
+ for(int i = 0; i < 4; i++)
+  DoMAC(wave[i], coeffs[i], count, &accum_output[i]);
 #endif
-
-#ifdef ARCH_POWERPC_ALTIVEC
- #include "OwlResampler_altivec.inc"
-#endif
-
-#ifdef __ARM_NEON__
- #include "OwlResampler_neon.inc"
-#endif
+}
 
 
 template<typename T, unsigned sa>
@@ -371,28 +415,7 @@ static T SDP2(T v)
  return ((v + tmp) >> sa);
 }
 
-enum
-{
- SIMD_NONE = 0,
-
-#ifdef ARCH_X86
- SIMD_SSE_16X,
-
-#ifdef HAVE_INLINEASM_AVX
- SIMD_AVX_32X,
- SIMD_AVX_32X_P16,
-#else
- #warning "Compiling without AVX inline assembly."
-#endif
-#elif defined(ARCH_POWERPC_ALTIVEC)
- SIMD_ALTIVEC,
-#elif defined __ARM_NEON__
- SIMD_NEON
-#endif
-};
-
-template<unsigned TA_SIMD_Type>
-NO_INLINE int32 OwlResampler::T_Resample(OwlBuffer* in, const uint32 in_count, int16* out, const uint32 max_out_count, const bool reverse)
+int32 OwlResampler::Resample(OwlBuffer* in, const uint32 in_count, int16* out, const uint32 max_out_count, const bool reverse)
 {
 	if(reverse)
 	{
@@ -411,12 +434,15 @@ NO_INLINE int32 OwlResampler::T_Resample(OwlBuffer* in, const uint32 in_count, i
 	//
 	//
 	uint32 count = 0;
-	int32* I32Out = &IntermediateBuffer[0];
 	const uint32 in_count_WLO = in->leftover + in_count;
 	const uint32 max = max_T<int64>(0, (int64)in_count_WLO - NumCoeffs);
+	const PhaseInfo* phases = &PInfos[0];
+	const float* InSamps = &(in->BufPudding() - in->leftover)->f;
+	const int32 coeff_count = NumCoeffs;
+	const int64 debias_mult = debias_multiplier;
         uint32 InputPhase = in->InputPhase;
         uint32 InputIndex = in->InputIndex;
-	OwlBuffer::I32_F_Pudding* InSamps = in->BufPudding() - in->leftover;
+	int64 debias = in->debias;
 	int32 leftover;
 
 	if(MDFN_UNLIKELY(InputPhase >= NumPhases))
@@ -424,62 +450,46 @@ NO_INLINE int32 OwlResampler::T_Resample(OwlBuffer* in, const uint32 in_count, i
 
         while(InputIndex < max)
         {
-         float* wave = &InSamps[InputIndex].f;
-         float* coeffs = &PInfos[InputPhase].Coeffs[0];
-         int32 coeff_count = NumCoeffs;
+	 const float* wave[4];
+	 const float* coeffs[4];
+	 int32 samples[4];
+	 unsigned n = 0;
 
-	 switch(TA_SIMD_Type)
-  	 {
-	  default:
-	  case SIMD_NONE:
-		DoMAC(wave, coeffs, coeff_count, I32Out);
-		break;
+	 do
+	 {
+	  wave[n]   = &InSamps[InputIndex];
+	  coeffs[n] = phases[InputPhase].Coeffs;
+	  n++;
 
-#ifdef ARCH_X86
-	  case SIMD_SSE_16X:
-		DoMAC_SSE_16X(wave, coeffs, coeff_count, I32Out);
-		break;
-#ifdef HAVE_INLINEASM_AVX
-	  case SIMD_AVX_32X:
-		DoMAC_AVX_32X(wave, coeffs, coeff_count, I32Out);
-		break;
+	  InputPhase = phases[InputPhase].Next;
+	  InputIndex += phases[InputPhase].Step;
+	 } while(n < 4 && InputIndex < max);
 
-	  case SIMD_AVX_32X_P16:
-		DoMAC_AVX_32X_P16(wave, coeffs, coeff_count, I32Out);
-		break;
-#endif
-
-#elif defined(ARCH_POWERPC_ALTIVEC)
-	  case SIMD_ALTIVEC:
-		DoMAC_AltiVec(wave, coeffs, coeff_count, I32Out);
-		break;
-#elif defined __ARM_NEON__
-	  case SIMD_NEON:
-		DoMAC_NEON(wave, coeffs, coeff_count, I32Out);
-		break;
-#endif
+	 if(n == 4)
+	  DoMAC4(wave, coeffs, coeff_count, samples);
+	 else
+	 {
+	  for(unsigned i = 0; i < n; i++)
+	   DoMAC(wave[i], coeffs[i], coeff_count, &samples[i]);
 	 }
 
-         I32Out++;
-         count++;
+	 for(unsigned i = 0; i < n; i++)
+	 {
+	  const int32 sample = samples[i];
+	  int32 s;
 
-         InputPhase = PInfos[InputPhase].Next;
-         InputIndex += PInfos[InputPhase].Step;
+          debias += (((int64)((uint64)(int64)sample << 16) - debias) * debias_mult) >> 16;
+          s = SDP2<int32, 8>(sample - (debias >> 16));
+	  if(s < -32768)
+	   s = -32768;
+	  else if(s > 32767)
+	   s = 32767;
+	  out[count * 2] = s;
+	  count++;
+	 }
         }
 
-#if defined(ARCH_X86) && defined(HAVE_INLINEASM_AVX)
-	if(TA_SIMD_Type == SIMD_AVX_32X || TA_SIMD_Type == SIMD_AVX_32X_P16)
-	{
-	 asm volatile("vzeroupper\n\t" : : :
-	 #if defined(__AVX__)
-	 "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7"
-	  #if defined(__x86_64__)
-	  , "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15"
-	  #endif
-	 #endif
-	 );
-	}
-#endif
+	in->debias = debias;
 
         if(InputIndex > in_count_WLO)
 	{
@@ -492,28 +502,6 @@ NO_INLINE int32 OwlResampler::T_Resample(OwlBuffer* in, const uint32 in_count, i
 	 InputIndex = 0;
 	}
 
-	{
-	 int64 debias = in->debias;
-
- 	 for(uint32 x = 0; x < count; x++)
-	 {
- 	  int32 sample = IntermediateBuffer[x];
-	  int32 s;
-
-          debias += (((int64)((uint64)(int64)sample << 16) - debias) * debias_multiplier) >> 16;
-          s = SDP2<int32, 8>(sample - (debias >> 16));
-	  if(s < -32768 || s > 32767)
-	  {
-	   if(s < -32768)
-	    s = -32768;
-	   else if(s > 32767)
-	    s = 32767;
-	  }
-	  out[x * 2] = s;
-	 }
-
-	 in->debias = debias;
-	}
         memmove(in->Buf() - leftover,
 	        in->Buf() + in_count - leftover,
 		sizeof(int32) * (leftover + OwlBuffer::HRBUF_OVERFLOW_PADDING));
@@ -582,10 +570,6 @@ OwlResampler::OwlResampler(double input_rate, double output_rate, double rate_er
  RateError = rate_error;
  DebiasCorner = debias_corner;
  Quality = quality;
-
- IntermediateBuffer.resize(OutputRate * 4 / 50);	// *4 for safety padding, / min(50,60), an approximate calculation
-
- const uint32 cpuext = cputest_get_flags();
 
  // Get the number of phases required, and adjust ratio.
  {
@@ -668,66 +652,11 @@ OwlResampler::OwlResampler(double input_rate, double output_rate, double rate_er
  if(NumCoeffs < 16)
   NumCoeffs = 16;
 
- if(0)
- {
-  abort();	// The sky is falling AAAAAAAAAAAAA
- }
- #ifdef ARCH_X86
- #ifdef HAVE_INLINEASM_AVX
- else if((cpuext & CPUTEST_FLAG_AVX) && (NumCoeffs + 0xF) >= 32)
- {
-  // AVX loop can't handle less than 32 MACs properly.
-  NumCoeffs = max_T<uint32>(32, NumCoeffs);
+ NumCoeffs = (NumCoeffs + OWL_MAC_GRANULARITY - 1) &~ (OWL_MAC_GRANULARITY - 1);
 
-  // Past 32 MACs, AVX loop granularity is 16 MACs(with some ugly maaaagic~)
-  NumCoeffs = (NumCoeffs + 0xF) &~ 0xF;
-
-  if(NumCoeffs & 0x10)
-   Resample_ = &OwlResampler::T_Resample<SIMD_AVX_32X_P16>;
-  else
-   Resample_ = &OwlResampler::T_Resample<SIMD_AVX_32X>;
- }
- #endif
- else if(cpuext & CPUTEST_FLAG_SSE)
- {
-  // SSE loop does 16 MACs per iteration.
-  NumCoeffs = (NumCoeffs + 0xF) &~ 0xF;
-  Resample_ = &OwlResampler::T_Resample<SIMD_SSE_16X>;
- }
- #endif
- #ifdef ARCH_POWERPC_ALTIVEC
- else if(1)
- {
-  // AltiVec loop does 16 MACs per iteration.
-  NumCoeffs = (NumCoeffs + 0xF) &~ 0xF;
-  Resample_ = &OwlResampler::T_Resample<SIMD_ALTIVEC>;
- }
- #endif
- #ifdef __ARM_NEON__
- else if(1)
- {
-  // NEON loop does 16 MACs per iteration.
-  NumCoeffs = (NumCoeffs + 0xF) &~ 0xF;
-  Resample_ = &OwlResampler::T_Resample<SIMD_NEON>;
- }
- #endif
- else
- {
-  // Default loop does 4 MACs per iteration.
-  NumCoeffs = (NumCoeffs + 3) &~ 3;
-  Resample_ = &OwlResampler::T_Resample<SIMD_NONE>;
- }
  //
  // Don't alter NumCoeffs anymore from here on.
  //
-
- #if !defined(ARCH_X86) && !defined(ARCH_POWERPC_ALTIVEC) && !defined(__ARM_NEON__)
-  #ifdef _MSC_VER
-   #pragma message("OwlResampler is being compiled without SIMD support.")
-  #else
-   #warning "OwlResampler is being compiled without SIMD support."
-  #endif
- #endif
 
  //
  // Adjust cutoff now that NumCoeffs may have been increased.

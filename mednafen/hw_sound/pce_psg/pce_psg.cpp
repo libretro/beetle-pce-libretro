@@ -79,6 +79,9 @@ void INLINE PCE_PSG::UpdateOutputSub(const int32 timestamp, psg_channel *ch, con
 	delta[0] = samp0 - ch->blip_prev_samp[0];
 	delta[1] = samp1 - ch->blip_prev_samp[1];
 
+	if(!(delta[0] | delta[1]))
+		return;
+
 	const int16* c = Phase_Filter[(timestamp >> 1) & 1];
 	const int32 l = (timestamp >> 2) & 0xFFFF;
 

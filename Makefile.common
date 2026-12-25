@@ -182,8 +182,7 @@ ifneq ($(HAVE_GRIFFIN), 1)
 
 	SOURCES_C += \
 		$(MEDNAFEN_DIR)/file.c \
-		$(MEDNAFEN_DIR)/mednafen-endian.c \
-		$(MEDNAFEN_DIR)/cputest/cputest.c
+		$(MEDNAFEN_DIR)/mednafen-endian.c
 endif
 
 ifneq ($(STATIC_LINKING), 1)

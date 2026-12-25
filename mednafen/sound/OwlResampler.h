@@ -33,7 +33,7 @@ class OwlBuffer
   return &HRBuf[HRBUF_LEFTOVER_PADDING];
  }
 
- void Integrate(unsigned count, unsigned lp_shift = 0, unsigned hp_shift = 0, RavenBuffer* mixin0 = NULL, RavenBuffer* mixin1 = NULL);	// Convenience function.
+ void Integrate(unsigned count, RavenBuffer* mixin0 = NULL, RavenBuffer* mixin1 = NULL);	// Convenience function.
  void ResampleSkipped(unsigned count);
 
  void ZeroLeftover(void);
@@ -75,7 +75,6 @@ class RavenBuffer
   return &BB[0];
  }
 
- void Process(unsigned count, bool integrate = true, uint32 lp_shift = 0);
  void Finish(unsigned count);
 
  friend class OwlBuffer;
@@ -105,10 +104,7 @@ class OwlResampler
 	OwlResampler(const OwlResampler &resamp) MDFN_COLD;
 	~OwlResampler() MDFN_COLD;
 
-	INLINE int32 Resample(OwlBuffer* in, const uint32 in_count, int16* out, const uint32 max_out_count, const bool reverse = false)
-	{
-	 return (this->*OwlResampler::Resample_)(in, in_count, out, max_out_count, reverse);
-	}
+	int32 Resample(OwlBuffer* in, const uint32 in_count, int16* out, const uint32 max_out_count, const bool reverse = false);
 	void ResetBufResampState(OwlBuffer* buf);
 
 	// Get the InputRate / OutputRate ratio, expressed as a / b
@@ -145,11 +141,6 @@ class OwlResampler
 
 	std::vector<PhaseInfo> PInfos;
 	std::vector<float> CoeffsBuffer;
-	std::vector<int32> IntermediateBuffer; //int32 boobuf[8192];
-
-	template<unsigned TA_SIMD_Type>
-	int32 T_Resample(OwlBuffer* in, const uint32 in_count, int16* out, const uint32 max_out_count, const bool reverse);
-	int32 (OwlResampler::*Resample_)(OwlBuffer* in, const uint32 in_count, int16* out, const uint32 max_out_count, const bool reverse);
 
 	uint16 debias_multiplier;
 
