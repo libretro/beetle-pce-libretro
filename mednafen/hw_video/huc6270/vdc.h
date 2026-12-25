@@ -1,8 +1,6 @@
 #ifndef __PCE_VDC_H
 #define __PCE_VDC_H
 
-#include <mednafen/lepacker.h>
-
 #define VDC_PIXEL_OUT_MASK	0x01FF
 
 // This bit will be set for a non-sprite pixel if the BG layer is disabled(via ToggleLayer()),
@@ -279,7 +277,6 @@ public:
 	void DoVBIRQTest(void);
 	void HDS_Start(void);
 
-	void StateExtra(MDFN::LEPacker &sl_packer, bool load);
 	int StateAction(StateMem *sm, const unsigned load, const bool data_only, const char *sname);
 
 	// Peek(VRAM/SAT) and Poke(VRAM/SAT) work in 16-bit VRAM word units.
@@ -424,6 +421,8 @@ private:
 	void DrawBG(uint16 *target, int enabled);
 	void DrawSprites(uint16 *target, int enabled);
 	void FetchSpriteData(void);
+	void PackSprites(void);
+	void UnpackSprites(void);
 
 
 	uint8 Simulate_select;
@@ -521,6 +520,9 @@ private:
 	bool unlimited_sprites;
 
 	int active_sprites;
+	enum { SPRITE_STATE_SIZE = 4 + 4 + 1 + 4 * 2 };
+	uint8 sprite_state[64 * 2 * SPRITE_STATE_SIZE];
+
 	SPRLE SpriteList[64 * 2]; // (see unlimited_sprites option, *2 to accommodate 32-pixel-width sprites ) //16];
 };
 

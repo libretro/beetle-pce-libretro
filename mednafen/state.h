@@ -5,12 +5,10 @@
 
 typedef struct
 {
-   uint8_t *data;
-   uint8_t *data_frontend;  // never realloc'd
+   uint8_t *data;       /* The caller's buffer; NULL only measures */
    uint32_t loc;
    uint32_t len;
-   uint32_t malloced;
-   uint32_t initial_malloc; // A setting!
+   uint32_t capacity;   /* Bytes that may be written to data */
 } StateMem;
 
 int MDFNSS_SaveSM(void *st, int, int, const void*, const void*, const void*);

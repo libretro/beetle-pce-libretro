@@ -6,6 +6,7 @@
  *   core_test CORE bench [opt...]             print frames per second
  *
  *   opt: seed=N frames=N sgx cd chd=FILE key=value (core option)
+ *        rewind (save and load a state after every frame)
  */
 
 #include <stdio.h>
@@ -77,6 +78,7 @@ static int hashing        = 1;
 static int no_ext_info;
 static int offer_vfs;
 static int hide_frames;
+static int rewind_bench;
 static unsigned vfs_opens;
 static int frontend_persistent;
 static int use_bitmasks   = 1;
@@ -849,6 +851,9 @@ static void run_frames(unsigned frames)
    for (i = 0; i < frames; i++)
    {
       core.run();
+      if (rewind_bench)
+         core.unserialize(buf, core.serialize(buf, core.serialize_size())
+               ? size : 0);
       if (hashing && (i % 50) == 20)
          hash_state(buf, size);
       if (hashing && (i % 200) == 190)
@@ -897,6 +902,8 @@ int main(int argc, char **argv)
          sgx = 1;
       else if (!strcmp(argv[i], "cd"))
          cd = 1;
+      else if (!strcmp(argv[i], "rewind"))
+         rewind_bench = 1;
       else if (!strncmp(argv[i], "chd=", 4))
          chd = argv[i] + 4;
       else if (!strncmp(argv[i], "seed=", 5))

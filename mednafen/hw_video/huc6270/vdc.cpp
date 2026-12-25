@@ -19,7 +19,6 @@
 
 #include <mednafen/mednafen.h>
 #include <mednafen/video.h>
-#include <mednafen/lepacker.h>
 
 #include <math.h>
 #include "vdc.h"
@@ -1512,26 +1511,48 @@ VDC::~VDC()
 
 }
 
-void VDC::StateExtra(MDFN::LEPacker &sl_packer, bool load)
+// The sprite list is saved field by field, little-endian and unpadded.
+void VDC::PackSprites(void)
 {
-	sl_packer.set_read_mode(load);
+	uint8 *p = sprite_state;
 
 	for(int i = 0; i < 64 * 2; i++)
 	{
-		sl_packer ^ SpriteList[i].x;
-		sl_packer ^ SpriteList[i].flags;
-		sl_packer ^ SpriteList[i].palette_index;
+		const SPRLE *spr = &SpriteList[i];
+
+		MDFN_en32lsb(p + 0, spr->x);
+		MDFN_en32lsb(p + 4, spr->flags);
+		p[8] = spr->palette_index;
 
 		for(int pd = 0; pd < 4; pd++)
-			sl_packer ^ SpriteList[i].pattern_data[pd];
+			MDFN_en16lsb(p + 9 + pd * 2, spr->pattern_data[pd]);
+
+		p += SPRITE_STATE_SIZE;
+	}
+}
+
+void VDC::UnpackSprites(void)
+{
+	const uint8 *p = sprite_state;
+
+	for(int i = 0; i < 64 * 2; i++)
+	{
+		SPRLE *spr = &SpriteList[i];
+
+		spr->x = MDFN_de32lsb(p + 0);
+		spr->flags = MDFN_de32lsb(p + 4);
+		spr->palette_index = p[8];
+
+		for(int pd = 0; pd < 4; pd++)
+			spr->pattern_data[pd] = MDFN_de16lsb(p + 9 + pd * 2);
+
+		p += SPRITE_STATE_SIZE;
 	}
 }
 
 int VDC::StateAction(StateMem *sm, const unsigned load, const bool data_only, const char *sname)
 {
-	MDFN::LEPacker sl_packer;
-
-	StateExtra(sl_packer, false);
+	PackSprites();
 
 	SFORMAT StateRegs[] = 
 	{
@@ -1623,7 +1644,7 @@ int VDC::StateAction(StateMem *sm, const unsigned load, const bool data_only, co
 
 		SFVAR(active_sprites),
 
-		SFARRAYN(&sl_packer[0], sl_packer.size(), "ExtraState"),
+		SFARRAYN(sprite_state, sizeof(sprite_state), "ExtraState"),
 		//SFARRAY(SpriteListTemp, sizeof(SpriteListTemp)),
 
 		SFEND
@@ -1650,7 +1671,9 @@ int VDC::StateAction(StateMem *sm, const unsigned load, const bool data_only, co
 
 		VDMA_CycleCounter &= 0x1;
 		//
-		StateExtra(sl_packer, true);
+		UnpackSprites();
+		if(active_sprites < 0 || active_sprites > 64 * 2)
+			active_sprites = 0;
 
 		// Bit 3 of the address picks the plane pair of the same row
 		for(int x = 0; x < VRAM_Size; x += (x & 7) == 7 ? 9 : 1)

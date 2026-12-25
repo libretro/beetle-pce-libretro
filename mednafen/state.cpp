@@ -38,33 +38,17 @@ static int32_t smem_read(StateMem *st, void *buffer, uint32_t len)
    return(len);
 }
 
-static int32_t smem_write(StateMem *st, void *buffer, uint32_t len)
+/* Never writes past the caller's buffer, but keeps counting, so that a pass
+ * without one measures the state and a short one is recognised by st->len. */
+static void smem_write(StateMem *st, const void *buffer, uint32_t len)
 {
-   if ((len + st->loc) > st->malloced)
-   {
-      uint32_t newsize = (st->malloced >= 32768) ? st->malloced : (st->initial_malloc ? st->initial_malloc : 32768);
+   if ((len + st->loc) <= st->capacity)
+      memcpy(st->data + st->loc, buffer, len);
 
-      while(newsize < (len + st->loc))
-         newsize *= 2;
-
-      /* Don't realloc data_frontend memory */
-      if (st->data == st->data_frontend && st->data != NULL )
-      {
-         st->data = (uint8_t *)malloc(newsize);
-         memcpy(st->data, st->data_frontend, st->malloced);
-      }
-      else
-         st->data = (uint8_t *)realloc(st->data, newsize);
-
-      st->malloced = newsize;
-   }
-   memcpy(st->data + st->loc, buffer, len);
    st->loc += len;
 
    if (st->loc > st->len)
       st->len = st->loc;
-
-   return(len);
 }
 
 static int32_t smem_seek(StateMem *st, uint32_t offset, int whence)
@@ -85,14 +69,14 @@ static int32_t smem_seek(StateMem *st, uint32_t offset, int whence)
    return(0);
 }
 
-static int smem_write32le(StateMem *st, uint32_t b)
+static void smem_write32le(StateMem *st, uint32_t b)
 {
    uint8_t s[4];
    s[0]=b;
    s[1]=b>>8;
    s[2]=b>>16;
    s[3]=b>>24;
-   return((smem_write(st, s, 4)<4)?0:4);
+   smem_write(st, s, 4);
 }
 
 static int smem_read32le(StateMem *st, uint32_t *b)
@@ -129,13 +113,10 @@ static bool SubWrite(StateMem *st, SFORMAT *sf)
 
       int32_t bytesize = sf->size;
 
-      char nameo[1 + 256];
-      const int slen = strlen(sf->name);
+      const uint8_t slen = strlen(sf->name);
 
-      memcpy(&nameo[1], sf->name, slen);
-      nameo[0] = slen;
-
-      smem_write(st, nameo, 1 + nameo[0]);
+      smem_write(st, &slen, 1);
+      smem_write(st, sf->name, slen);
       smem_write32le(st, bytesize);
 
 #ifdef MSB_FIRST
@@ -153,7 +134,7 @@ static bool SubWrite(StateMem *st, SFORMAT *sf)
       /* Special case for the evil bool type, 
        * to convert bool to 1-byte elements.
        * Don't do it if we're only saving the raw data. */
-      if(sf->flags & MDFNSTATE_BOOL)
+      if((sf->flags & MDFNSTATE_BOOL) && sizeof(bool) != 1)
       {
          int32_t bool_monster;
 
@@ -212,7 +193,7 @@ static int WriteStateChunk(StateMem *st, const char *sname, SFORMAT *sf)
    return(end_pos - data_start_pos);
 }
 
-static SFORMAT *FindSF(const char *name, SFORMAT *sf)
+static SFORMAT *FindSF(const char *name, uint32_t len, SFORMAT *sf)
 {
    /* Size can sometimes be zero, so also check for the text name.  These two should both be zero only at the end of a struct. */
    while(sf->size || sf->name) 
@@ -225,14 +206,14 @@ static SFORMAT *FindSF(const char *name, SFORMAT *sf)
 
       if (sf->size == (uint32)~0) /* Link to another SFORMAT structure. */
       {
-         SFORMAT *temp_sf = FindSF(name, (SFORMAT*)sf->v);
+         SFORMAT *temp_sf = FindSF(name, len, (SFORMAT*)sf->v);
          if (temp_sf)
             return temp_sf;
       }
       else
       {
          assert(sf->name);
-         if (!strcmp(sf->name, name))
+         if (!strncmp(sf->name, name, len) && !sf->name[len])
             return sf;
       }
 
@@ -245,23 +226,38 @@ static SFORMAT *FindSF(const char *name, SFORMAT *sf)
 static int ReadStateChunk(StateMem *st, SFORMAT *sf, int size)
 {
    int temp = st->loc;
+   SFORMAT *next = sf;	/* Fields normally come in the order they are listed */
 
    while (st->loc < (temp + size))
    {
       uint32_t recorded_size;	/* In bytes */
-      uint8_t toa[1 + 256];	/* Don't change to char unless cast toa[0] to unsigned to smem_read() and other places. */
+      uint8_t name_len;
+      const char *name;		/* Stays in the state, so it is not terminated */
+      SFORMAT *tmp;
 
-      if(smem_read(st, toa, 1) != 1)
+      if(smem_read(st, &name_len, 1) != 1)
          return(0);
 
-      if(smem_read(st, toa + 1, toa[0]) != toa[0])
+      if((name_len + st->loc) > st->len)
          return 0;
 
-      toa[1 + toa[0]] = 0;
+      name     = (const char*)st->data + st->loc;
+      st->loc += name_len;
 
-      smem_read32le(st, &recorded_size);
+      if(smem_read32le(st, &recorded_size) != 4)
+         return 0;
 
-      SFORMAT *tmp = FindSF((char*)toa + 1, sf);
+      while(next->name && !next->size)
+         next++;
+
+      if(next->name && next->v && next->size != (uint32_t)~0
+            && !strncmp(next->name, name, name_len) && !next->name[name_len])
+         tmp = next;
+      else
+         tmp = FindSF(name, name_len, sf);
+
+      if(tmp)
+         next = tmp + 1;
 
       if(tmp)
       {
@@ -276,7 +272,7 @@ static int ReadStateChunk(StateMem *st, SFORMAT *sf, int size)
          {
             smem_read(st, (uint8_t *)tmp->v, expected_size);
 
-            if(tmp->flags & MDFNSTATE_BOOL)
+            if((tmp->flags & MDFNSTATE_BOOL) && sizeof(bool) != 1)
             {
                /* Converting downwards is necessary for the case of sizeof(bool) > 1 */
                for(int32_t bool_monster = expected_size - 1; bool_monster >= 0; bool_monster--)

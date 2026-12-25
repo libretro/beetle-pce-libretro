@@ -2018,16 +2018,12 @@ size_t retro_serialize_size(void)
    size_t serialize_size;
 
    st.data           = NULL;
-   st.data_frontend  = NULL;
    st.loc            = 0;
    st.len            = 0;
-   st.malloced       = 0;
-   st.initial_malloc = 0;
+   st.capacity       = 0;
 
    if (!MDFNSS_SaveSM(&st, 0, 0, NULL, NULL, NULL))
       return 0;
-
-   free(st.data);
 
    serialize_size = st.len;
 
@@ -2045,39 +2041,33 @@ size_t retro_serialize_size(void)
 bool retro_serialize(void *data, size_t size)
 {
    StateMem st;
-   bool ret          = false;
 
-   st.data_frontend  = (uint8_t*)data;
-   st.data           = st.data_frontend;
+   st.data           = (uint8_t*)data;
    st.loc            = 0;
    st.len            = 0;
-   st.malloced       = size;
-   st.initial_malloc = 0;
+   st.capacity       = size;
 
-   /* MDFNSS_SaveSM will malloc separate memory for st.data to complete
-    * the save if the passed-in size is too small */
-   ret = MDFNSS_SaveSM(&st, 0, 0, NULL, NULL, NULL);
+   if (!MDFNSS_SaveSM(&st, 0, 0, NULL, NULL, NULL))
+      return false;
 
-   if (st.data != st.data_frontend)
+   if (st.len > size)
    {
-      log_cb(RETRO_LOG_WARN, "Save state size has increased\n");
-      free(st.data);
-      ret = false;
+      if (log_cb)
+         log_cb(RETRO_LOG_WARN, "Save state size has increased\n");
+      return false;
    }
 
-   return ret;
+   return true;
 }
 
 bool retro_unserialize(const void *data, size_t size)
 {
    StateMem st;
 
-   st.data_frontend  = (uint8_t*)data;
-   st.data           = st.data_frontend;
+   st.data           = (uint8_t*)data;
    st.loc            = 0;
    st.len            = size;
-   st.malloced       = 0;
-   st.initial_malloc = 0;
+   st.capacity       = 0;
 
    return MDFNSS_LoadSM(&st, 0, 0);
 }
