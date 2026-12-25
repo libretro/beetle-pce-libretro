@@ -596,15 +596,6 @@ void SCSICD_GetCDDAValues(int16_t *left, int16_t *right)
    *right = cdda.CDDAStatus ? cdda.sr[1] : 0;
 }
 
-/* One more than it has taps */
-#define FILTER_TAPS   8
-#define FILTER_PHASES 64
-
-static const int16_t CDDA_Filter[1 + FILTER_PHASES + 1][FILTER_TAPS] =
-{
-#include "scsicd_cdda_filter.inc"
-};
-
 /* The sum of the absolute values of either is 59076, which times -32768 still
  * fits in 32 bits. */
 static const int16_t OversampleFilter[2][0x10] =
@@ -715,58 +706,6 @@ static INLINE void cdda_oversample(int32_t *out, const int16_t *f, unsigned pos)
 #endif
 }
 
-/* Adds a sample to what the mixer has, at 1/64th of its samples and in between
- * two of those by interpolation. phase has 16 bits, less the 0x80 that centers
- * the filter. */
-static INLINE void cdda_put(const int32_t *sample, unsigned at, int phase)
-{
-   /* The top 6 bits; -1 for those below 0 */
-   const int16_t *f0  = CDDA_Filter[1 + (phase >> 10)];
-   const int16_t *f1  = f0 + FILTER_TAPS;
-   const int16_t frac = (int16_t)(phase & 1023);
-   const int16_t m0   = (1024 - frac) << 4;
-   const int16_t m1   = frac << 4;
-   int32_t *l         = mixer->cdda[0] + at;
-   int32_t *r         = mixer->cdda[1] + at;
-#if defined(SCSICD_NEON)
-   unsigned i;
-   const int16x8_t a  = vld1q_s16(f0);
-   const int16x8_t b  = vld1q_s16(f1);
-   const int32x2_t sl = vdup_n_s32(sample[0]);
-   const int32x2_t sr = vdup_n_s32(sample[1]);
-   int32x4_t c[2];
-
-   c[0] = vmlal_n_s16(vmull_n_s16(vget_low_s16(a), m0), vget_low_s16(b), m1);
-   c[1] = vmlal_n_s16(vmull_n_s16(vget_high_s16(a), m0), vget_high_s16(b), m1);
-
-   /* The last tap is 0, and the mixer has more room than that at the end */
-   for (i = 0; i < 2; i++)
-   {
-      const int32x2_t lo = vget_low_s32(c[i]);
-      const int32x2_t hi = vget_high_s32(c[i]);
-
-      vst1q_s32(l + i * 4, vaddq_s32(vld1q_s32(l + i * 4), vcombine_s32(
-                  vshrn_n_s64(vmull_s32(lo, sl), 32),
-                  vshrn_n_s64(vmull_s32(hi, sl), 32))));
-      vst1q_s32(r + i * 4, vaddq_s32(vld1q_s32(r + i * 4), vcombine_s32(
-                  vshrn_n_s64(vmull_s32(lo, sr), 32),
-                  vshrn_n_s64(vmull_s32(hi, sr), 32))));
-   }
-#else
-   unsigned i;
-
-   for (i = 0; i < FILTER_TAPS - 1; i++)
-   {
-      const int32_t c = f0[i] * m0 + f1[i] * m1;
-
-      l[i] += (int32_t)(((int64_t)c * sample[0]) >> 32);
-      r[i] += (int32_t)(((int64_t)c * sample[1]) >> 32);
-   }
-#endif
-
-   mixer->cdda_live = MIXER_LIVE;
-}
-
 /* Not totally correct, but much better than nothing, and no known disc for the
  * PC Engine uses pre-emphasis. */
 static void cdda_deemphasis(int32_t *sample)
@@ -845,12 +784,8 @@ static void RunCDDA(uint32_t system_timestamp, int32_t run_time)
          cdda_deemphasis(sample);
 
       if (sample[0] | sample[1])
-      {
          /* The mixer runs at 1/12th of the clock */
-         const uint32_t out = div3(t >> 6);
-
-         cdda_put(sample, (out >> 16) & 0xFFFF, (int)(out & 0xFFFF) - 0x80);
-      }
+         mixer_add_cdda(mixer, div3(t >> 6), sample[0], sample[1]);
 
       cdda.OversamplePos = (pos + 1) & 0x1F;
    }

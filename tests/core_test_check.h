@@ -713,6 +713,39 @@ static int swap_disc(unsigned index)
    return ok && drive.set_eject_state(false) && !drive.get_eject_state();
 }
 
+/* ADPCM that plays for as long as this lasts, and gets written on the way */
+static int check_adpcm_run_ahead(void)
+{
+   static const uint8_t regs[][2] = {
+      { 0x0d, 0x80 }, { 0x0d, 0x00 }, { 0x0e, 0x0c },
+      { 0x08, 0x00 }, { 0x09, 0x00 }, { 0x0d, 0x03 },   /* To write at */
+      { 0x0d, 0x00 }, { 0x08, 0xff }, { 0x09, 0xff }, { 0x0d, 0x10 },
+      { 0x0d, 0x00 }, { 0x08, 0x00 }, { 0x09, 0x00 }, { 0x0d, 0x0c },
+      { 0x0d, 0x20 }                                    /* Play */
+   };
+   size_t loop;
+   unsigned i;
+
+   tiny_begin();
+   tiny_op(0xa9, 0xff);
+   tiny_op(0x53, 0x01);             /* tam #$01 */
+   for (i = 0; i < sizeof(regs) / sizeof(regs[0]); i++)
+   {
+      tiny_op(0xa9, regs[i][1]);
+      tiny_op(0x8d, 0x1800 + regs[i][0]);
+   }
+   loop = tiny_pos;
+   tiny_op(0x18, 0xea);             /* clc, nop */
+   tiny_op(0xa5, 0x30);
+   tiny_op(0x69, 0x35);
+   tiny_op(0x85, 0x30);
+   tiny_op(0x8d, 0x180a);
+   tiny_loop(loop);
+   write_file(disc_bios, tiny, BANK);
+
+   return check_run_ahead(disc_cue, "cue");
+}
+
 static const uint8_t *card_ram(const uint8_t *state, size_t size)
 {
    size_t i;
@@ -1346,6 +1379,7 @@ static int run_checks(void)
    failed += report("damaged states are refused",
          check_damaged_state(disc_cue, "cue"));
    failed += report("state size with the Arcade Card", check_state_size());
+   failed += report("ADPCM with run-ahead", check_adpcm_run_ahead());
    failed += report("RAM of the Arcade Card in states", check_card_ram());
    build_bios(1);
    write_bios();

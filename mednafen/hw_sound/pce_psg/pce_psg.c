@@ -120,7 +120,7 @@ static INLINE void put(int32_t timestamp, channel_t *ch, int32_t l, int32_t r)
 
    if (dl | dr)
    {
-      mixer_change(psg.mixer, (uint32_t)timestamp >> 1, dl, dr);
+      mixer_change_psg(psg.mixer, (uint32_t)timestamp >> 1, dl, dr);
       ch->prev[0]   = l;
       ch->prev[1]   = r;
    }
