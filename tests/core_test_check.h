@@ -325,6 +325,73 @@ static void tiny_loop(size_t to)
    tiny_op(0x80, (unsigned)(to - (tiny_pos + 2)) & 0xff);
 }
 
+/* A square wave of 32 samples of 254 clocks on the left, and once it is off,
+ * silence: whatever went up has come down again. */
+static int check_tone(void)
+{
+   enum { FRAMES = 60 };
+   static const uint8_t regs[][2] = {
+      { 0, 0 }, { 1, 0xff }, { 2, 0xfe }, { 3, 0 }, { 5, 0xf0 }
+   };
+   uint8_t *ram;
+   size_t loop, first, last, i;
+   unsigned j;
+   unsigned crossings = 0;
+   int peak           = 0;
+   int ok             = 1;
+
+   tiny_begin();
+   tiny_op(0xa9, 0xff);
+   tiny_op(0x53, 0x01);             /* tam #$01 */
+   for (j = 0; j < 5; j++)
+   {
+      tiny_op(0xa9, regs[j][1]);
+      tiny_op(0x8d, 0x0800 + regs[j][0]);
+   }
+   for (j = 0; j < 32; j++)
+   {
+      tiny_op(0xa9, j < 16 ? 0x1f : 0);
+      tiny_op(0x8d, 0x0806);
+   }
+   tiny_op(0xa9, 0x9f);
+   tiny_op(0x85, 0x20);
+   loop = tiny_pos;
+   tiny_op(0xa5, 0x20);
+   tiny_op(0x8d, 0x0804);
+   tiny_loop(loop);
+
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   record = (int16_t*)calloc(3 * FRAMES, 900 * 4);
+   for (j = 0; j < FRAMES; j++)
+      core.run();
+   first  = audio_frames / 2;
+   last   = audio_frames;
+   ram    = (uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   ram[0x20] = 0;
+   for (j = 0; j < 2 * FRAMES; j++)
+      core.run();
+
+   for (i = first; i < last; i++)
+   {
+      const int v = record[i * 2];
+      if (v > peak)
+         peak     = v;
+      crossings  += v >= 0 && record[i * 2 - 2] < 0;
+      ok          = ok && abs(record[i * 2 + 1]) <= 1;
+   }
+   for (i = audio_frames - 2000; i < audio_frames; i++)
+      ok          = ok && abs(record[i * 2]) <= 1
+         && abs(record[i * 2 + 1]) <= 1;
+   ok = ok && peak > 1000 && abs((int)(crossings
+            - (last - first) * (3579545.0 / (254 * 32)) / 44100)) <= 2;
+
+   free(record);
+   record = NULL;
+   stop();
+   return ok;
+}
+
 static int check_cheats(void)
 {
    uint8_t *ram;
@@ -1245,6 +1312,7 @@ static int run_checks(void)
          !start("rom.pce", rom, 512, "pce"));
 
    failed += report("SuperGrafx by extension", check_supergrafx());
+   failed += report("tone of the PSG", check_tone());
    failed += report("cheats", check_cheats());
    failed += report("dot clock settings 2 and 3 are the same",
          check_dot_clock());

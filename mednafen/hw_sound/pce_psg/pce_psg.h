@@ -2,6 +2,7 @@
 #define _PCE_PSG_H
 
 #include "../../mednafen-types.h"
+#include "../../sound/mixer.h"
 #include "../../state.h"
 
 enum
@@ -10,8 +11,7 @@ enum
    PSG_HUC6280A
 };
 
-/* Puts out changes of the level, at half of the PSG's clock */
-void PSG_Init(int32_t *hr_l, int32_t *hr_r, int revision) MDFN_COLD;
+void PSG_Init(mixer_t *mixer, int revision) MDFN_COLD;
 void PSG_Power(int32_t timestamp) MDFN_COLD;
 void PSG_SetVolume(double volume);
 

@@ -19,20 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <retro_inline.h>
-
 #include "mixer.h"
-
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#define MIXER_SSE2
-#include <emmintrin.h>
-#elif defined(__aarch64__) || defined(_M_ARM64)
-#define MIXER_NEON64
-#include <arm_neon.h>
-#elif defined(__ARM_NEON__)
-#define MIXER_NEON32
-#include <arm_neon.h>
-#endif
 
 #ifdef __FAST_MATH__
 #error "mixer.c does not work with unsafe math optimizations"
@@ -48,11 +35,23 @@
 /* The input goes down to an eighth of its rate first. That takes a short filter,
  * as only what would end up in the audible range has to go: it keeps the first
  * 22 kHz and takes about 95 dB off what is within that of 224 kHz and its
- * multiples. The long filter then works on far less. */
+ * multiples. The long filter then works on far less.
+ *
+ * The PSG never exists at the full rate. Its level only changes now and then,
+ * and mixer_change() puts what the filter makes of a change where it goes. */
 #define DECIMATE    8
 #define EARLY_TAPS  64
 #define EARLY_BETA  9.6
 #define LOW_BLOCK   (BLOCK / DECIMATE)
+
+/* Samples at the lower rate that a change starts ahead of its time. The filter
+ * is that much behind. */
+#define STEP_AHEAD  (EARLY_TAPS / DECIMATE - 1)
+
+/* What a frame at the lower rate can take, and what of that can be past its
+ * end */
+#define LOW_TAIL    (2 * EARLY_TAPS / DECIMATE + MIXER_STEP_SIZE)
+#define LOW_SAMPLES ((65536 + EARLY_TAPS) / DECIMATE + LOW_TAIL)
 
 /* Blocks that go in the history before what is used up is dropped */
 #define HISTORY_BLOCKS 4
@@ -101,9 +100,10 @@ typedef struct
    uint32_t  fill;
    int64_t   bias_mult;
 
-   /* What the first filter still needs, and a block. ADPCM and CD audio do not
-    * go through the filters of the PSG, so they come apart. */
-   float     early[2][EARLY_TAPS + BLOCK];
+   /* What pub.psg started the frame with */
+   int32_t   psg_tail[LOW_TAIL * 2];
+
+   /* What the first filter still needs of ADPCM and CD audio, and a block */
    float     early_extra[2][EARLY_TAPS + BLOCK];
    float    *early_taps;         /* Aligned */
    unsigned  early_fill;
@@ -112,29 +112,31 @@ typedef struct
    int32_t extra[2][BLOCK];      /* ADPCM and CD audio, mixed */
 } state_t;
 
+static void make_steps(mixer_t *mixer);
+
 mixer_t *mixer_new(int with_cd)
 {
-   int32_t *mem;
    state_t *s = (state_t*)calloc(1, sizeof(*s));
 
    if (!s)
       return NULL;
 
-   if (!(mem = (int32_t*)calloc((with_cd ? 5 : 2) * MIXER_SAMPLES,
-               sizeof(*mem))))
+   s->pub.psg = (int32_t*)calloc(LOW_SAMPLES * 2, sizeof(int32_t));
+   if (with_cd)
+      s->pub.adpcm   = (int32_t*)calloc(3 * MIXER_SAMPLES, sizeof(int32_t));
+
+   if (!s->pub.psg || (with_cd && !s->pub.adpcm))
    {
-      free(s);
+      mixer_free(&s->pub);
       return NULL;
    }
 
-   s->pub.psg[0]     = mem;
-   s->pub.psg[1]     = mem + MIXER_SAMPLES;
    if (with_cd)
    {
-      s->pub.adpcm   = mem + 2 * MIXER_SAMPLES;
-      s->pub.cdda[0] = mem + 3 * MIXER_SAMPLES;
-      s->pub.cdda[1] = mem + 4 * MIXER_SAMPLES;
+      s->pub.cdda[0] = s->pub.adpcm + MIXER_SAMPLES;
+      s->pub.cdda[1] = s->pub.adpcm + 2 * MIXER_SAMPLES;
    }
+   make_steps(&s->pub);
    return &s->pub;
 }
 
@@ -157,7 +159,8 @@ void mixer_free(mixer_t *mixer)
    if (!s)
       return;
    free_resampler(s);
-   free(s->pub.psg[0]);
+   free(s->pub.psg);
+   free(s->pub.adpcm);
    free(s);
 }
 
@@ -219,6 +222,63 @@ static void windowed_sinc(double *out, int size, double cutoff, double beta,
    scale = 1.0 / sum;
    for (i = 0; i < size; i++)
       out[i] *= scale;
+}
+
+static void make_early_taps(double *taps)
+{
+   windowed_sinc(taps, EARLY_TAPS, 1.0 / DECIMATE, EARLY_BETA, 0.5);
+}
+
+static void make_steps(mixer_t *mixer)
+{
+   /* The PSG has two clocks to a sample. This is where a change is in between,
+    * in 2048ths. */
+   static const int16_t between[2][7] =
+   {
+      { 35, 250, 579, 641, 425, 112,  6 },
+      {  6, 112, 425, 641, 579, 250, 35 }
+   };
+   double taps[EARLY_TAPS];
+   int phase, i, k, n;
+
+   make_early_taps(taps);
+
+   for (phase = 0; phase < MIXER_STEP_PHASES; phase++)
+   {
+      int32_t before = 0;
+
+      for (i = 0; i < MIXER_STEP_SIZE; i++)
+      {
+         int32_t level;
+         double sum = 0;
+
+         /* The taps that are at the change or after it */
+         for (k = 0; k < 7; k++)
+         {
+            n = phase / 2 + k - (i - STEP_AHEAD) * DECIMATE;
+            for (n = (n < 0) ? 0 : n; n < EARLY_TAPS; n++)
+               sum += taps[n] * between[phase & 1][k];
+         }
+
+         level                         = (int32_t)floor(sum * 8 + 0.5);
+         mixer->step[phase][i * 2]     = level - before;
+         mixer->step[phase][i * 2 + 1] = level - before;
+         before                        = level;
+      }
+   }
+}
+
+/* What is still to come of changes comes at once */
+static void settle_psg(state_t *s)
+{
+   unsigned i;
+   for (i = 0; i < LOW_TAIL * 2; i++)
+   {
+      s->ch[i & 1].level += s->pub.psg[i];
+      s->pub.psg[i]       = 0;
+      s->psg_tail[i]      = 0;
+   }
+   s->pub.psg_from        = 0;
 }
 
 /* Zero for denormals, and for what could lead to one */
@@ -322,7 +382,7 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
          & ~(uintptr_t)63);
    s->taps          = s->early_taps + EARLY_TAPS;
 
-   windowed_sinc(early, EARLY_TAPS, 1.0 / DECIMATE, EARLY_BETA, 0.5);
+   make_early_taps(early);
    for (i = 0; i < EARLY_TAPS; i++)
       s->early_taps[i] = (float)early[i];
 
@@ -357,6 +417,7 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
    s->early_fill = 0;
    s->extra_tail = 0;
    memset(s->early_extra, 0, sizeof(s->early_extra));
+   settle_psg(s);
    return 1;
 }
 
@@ -652,35 +713,6 @@ static int mix_cd(state_t *s, unsigned pos, unsigned count)
    return 1;
 }
 
-/* Turns changes of the level into the level, and clears them */
-static int32_t take_levels(int32_t level, int32_t *in, float *out,
-      unsigned count)
-{
-   unsigned i = 0;
-#ifdef MIXER_SSE2
-   __m128i sum = _mm_set1_epi32(level);
-
-   for (; i + 4 <= count; i += 4)
-   {
-      __m128i d = _mm_loadu_si128((const __m128i*)(in + i));
-      _mm_storeu_si128((__m128i*)(in + i), _mm_setzero_si128());
-      d         = _mm_add_epi32(d, _mm_slli_si128(d, 4));
-      d         = _mm_add_epi32(d, _mm_slli_si128(d, 8));
-      d         = _mm_add_epi32(d, sum);
-      sum       = _mm_shuffle_epi32(d, _MM_SHUFFLE(3, 3, 3, 3));
-      _mm_storeu_ps(out + i, _mm_cvtepi32_ps(_mm_srai_epi32(d, 3)));
-   }
-   level = _mm_cvtsi128_si32(sum);
-#endif
-   for (; i < count; i++)
-   {
-      level  = (int32_t)((uint32_t)level + (uint32_t)in[i]);
-      in[i]  = 0;
-      out[i] = (float)(level >> 3);
-   }
-   return level;
-}
-
 /* The first filter. Both outputs have room for a multiple of four. */
 static void decimate(const state_t *s, float early[2][EARLY_TAPS + BLOCK],
       int32_t out[2][LOW_BLOCK], unsigned count)
@@ -709,75 +741,81 @@ static void drop_early(float early[2][EARLY_TAPS + BLOCK], unsigned used,
    memmove(early[1], early[1] + used, kept * sizeof(float));
 }
 
-/* Brings a block down to the lower rate, and takes the highest and lowest
- * frequencies off the PSG */
-static void filter_block(state_t *s, unsigned pos, unsigned count,
-      int extra)
+/* Brings a block of ADPCM and CD audio down to the lower rate. Returns 0 if
+ * there is none. */
+static int decimate_cd(state_t *s, int32_t out[2][LOW_BLOCK], unsigned count,
+      unsigned low, int any)
 {
-   int32_t psg[2][LOW_BLOCK];
-   int32_t cd[2][LOW_BLOCK];
-   unsigned i, ch, low, used;
-   const unsigned fill = s->early_fill;
+   unsigned i, ch;
 
-   if (extra)
+   if (any)
       s->extra_tail = EARLY_TAPS;
    else if (s->extra_tail)
    {
       s->extra_tail = (s->extra_tail > count) ? s->extra_tail - count : 0;
       memset(s->extra, 0, sizeof(s->extra));
-      extra         = 1;
    }
+   else
+      return 0;
+
+   for (ch = 0; ch < 2; ch++)
+      for (i = 0; i < count; i++)
+         s->early_extra[ch][s->early_fill + i] = (float)s->extra[ch][i];
+
+   decimate(s, s->early_extra, out, low);
+
+   if (s->extra_tail)
+      drop_early(s->early_extra, low * DECIMATE,
+            s->early_fill + count - low * DECIMATE);
+   else
+      memset(s->early_extra, 0, sizeof(s->early_extra));
+   return 1;
+}
+
+/* Takes the highest and lowest frequencies off the PSG, and puts all of a block
+ * in the history. Returns how much that is. */
+static unsigned filter_block(state_t *s, const int32_t *psg, unsigned count,
+      int any_cd)
+{
+   int32_t cd[2][LOW_BLOCK];
+   unsigned i, ch;
+   const unsigned fill = s->early_fill + count;
+   const unsigned low  = (fill < EARLY_TAPS) ? 0
+      : (fill - EARLY_TAPS) / DECIMATE + 1;
+
+   any_cd              = decimate_cd(s, cd, count, low, any_cd);
+   s->early_fill       = fill - low * DECIMATE;
 
    for (ch = 0; ch < 2; ch++)
    {
-      s->ch[ch].level = take_levels(s->ch[ch].level, s->pub.psg[ch] + pos,
-            s->early[ch] + fill, count);
-      if (extra)
-         for (i = 0; i < count; i++)
-            s->early_extra[ch][fill + i] = (float)s->extra[ch][i];
-   }
-
-   s->early_fill += count;
-   low            = (s->early_fill < EARLY_TAPS) ? 0
-      : (s->early_fill - EARLY_TAPS) / DECIMATE + 1;
-   used           = low * DECIMATE;
-   s->early_fill -= used;
-
-   decimate(s, s->early, psg, low);
-   drop_early(s->early, used, s->early_fill);
-   if (extra)
-   {
-      decimate(s, s->early_extra, cd, low);
-      if (s->extra_tail)
-         drop_early(s->early_extra, used, s->early_fill);
-      else
-         memset(s->early_extra, 0, sizeof(s->early_extra));
-   }
-
-   for (ch = 0; ch < 2; ch++)
-   {
-      float *out = s->ch[ch].history + s->fill;
-      int64_t lp = s->ch[ch].lowpass;
-      int64_t hp = s->ch[ch].highpass;
+      float *out    = s->ch[ch].history + s->fill;
+      int32_t level = s->ch[ch].level;
+      int64_t lp    = s->ch[ch].lowpass;
+      int64_t hp    = s->ch[ch].highpass;
 
       for (i = 0; i < low; i++)
       {
-         /* In the audible range, this is a quarter of the difference for each
-          * sample of the input. */
-         const int64_t d = (int64_t)psg[ch][i] * 65536 - lp;
+         int64_t d;
          int32_t v;
 
+         level += psg[i * 2 + ch];
+
+         /* In the audible range, this is a quarter of the difference for each
+          * sample of the input. */
+         d      = (int64_t)level * 1024 - lp;
          lp    += d - (d >> 3) - (d >> 6);
          hp    += (lp - hp) >> 11;
          v      = (int32_t)((lp - hp) >> 16);
-         out[i] = (float)(extra ? v + cd[ch][i] : v);
+         out[i] = (float)(any_cd ? v + cd[ch][i] : v);
       }
 
+      s->ch[ch].level    = level;
       s->ch[ch].lowpass  = lp;
       s->ch[ch].highpass = hp;
    }
 
    s->fill += low;
+   return low;
 }
 
 /* Everything before the end is clear, and what is past it comes first in the
@@ -791,8 +829,6 @@ static void next_frame(int32_t *buf, unsigned count)
 
 static void next_frames(state_t *s, unsigned count)
 {
-   next_frame(s->pub.psg[0], count);
-   next_frame(s->pub.psg[1], count);
    if (s->pub.adpcm_live)
    {
       next_frame(s->pub.adpcm, count);
@@ -809,8 +845,9 @@ static void next_frames(state_t *s, unsigned count)
 size_t mixer_run(mixer_t *mixer, unsigned count, int16_t *out, size_t max)
 {
    unsigned pos, n;
-   size_t done = 0;
-   state_t *s  = (state_t*)mixer;
+   unsigned low = 0;
+   size_t done  = 0;
+   state_t *s   = (state_t*)mixer;
 
    if (!s->taps)
    {
@@ -818,13 +855,27 @@ size_t mixer_run(mixer_t *mixer, unsigned count, int16_t *out, size_t max)
       return 0;
    }
 
+   /* Before the very first output */
+   for (n = 0; n < STEP_AHEAD * 2; n++)
+   {
+      s->ch[n & 1].level += s->pub.psg[n];
+      s->pub.psg[n]       = 0;
+   }
+
    for (pos = 0; pos < count; pos += n)
    {
       n        = count - pos < BLOCK ? count - pos : BLOCK;
       drop_used(s);
-      filter_block(s, pos, n, mix_cd(s, pos, n));
+      low     += filter_block(s, s->pub.psg + (STEP_AHEAD + low) * 2, n,
+            mix_cd(s, pos, n));
       done    += resample(s, pos + n == count, out + done * 2, max - done);
    }
+
+   memset(s->pub.psg + low * 2, 0, STEP_AHEAD * 2 * sizeof(int32_t));
+   memcpy(s->psg_tail, s->pub.psg + low * 2, sizeof(s->psg_tail));
+   memset(s->pub.psg, 0, (low + LOW_TAIL) * 2 * sizeof(int32_t));
+   memcpy(s->pub.psg, s->psg_tail, sizeof(s->psg_tail));
+   s->pub.psg_from = s->early_fill * 2;
 
    next_frames(s, count);
    return done;
@@ -842,9 +893,26 @@ static int32_t take_changes(int32_t level, int32_t *in, unsigned count)
 
 void mixer_skip(mixer_t *mixer, unsigned count)
 {
-   state_t *s     = (state_t*)mixer;
-   s->ch[0].level = take_changes(s->ch[0].level, s->pub.psg[0], count);
-   s->ch[1].level = take_changes(s->ch[1].level, s->pub.psg[1], count);
+   unsigned i;
+   int32_t change[2]   = { 0, 0 };
+   state_t *s          = (state_t*)mixer;
+   int32_t *psg        = s->pub.psg;
+   const int32_t *step = s->pub.step[s->pub.psg_from % MIXER_STEP_PHASES];
+
+   /* All that changed comes with the start of the next frame, on top of what is
+    * still to come from the last one that was heard */
+   for (i = 0; i < LOW_SAMPLES * 2; i++)
+      change[i & 1] += psg[i];
+   for (i = 0; i < LOW_TAIL * 2; i++)
+      change[i & 1] -= s->psg_tail[i];
+   memset(psg, 0, LOW_SAMPLES * 2 * sizeof(int32_t));
+   memcpy(psg, s->psg_tail, sizeof(s->psg_tail));
+
+   psg += s->pub.psg_from / MIXER_STEP_PHASES * 2;
+   for (i = 0; i < MIXER_STEP_SIZE * 2; i++)
+      psg[i] += change[i & 1] / (1 << 14) * step[i];
+   memcpy(s->psg_tail, s->pub.psg, sizeof(s->psg_tail));
+
    if (s->pub.adpcm_live)
       s->adpcm_level = take_changes(s->adpcm_level, s->pub.adpcm, count);
    if (s->pub.cdda_live)

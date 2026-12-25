@@ -256,7 +256,7 @@ static int LoadCommon(void)
    VCE_SetVDCUnlimitedSprites(setting_pce_nospritelimit != 0);
    VCE_SetShowHorizOS(setting_pce_h_overscan != 0);
 
-   PSG_Init(mixer->psg[0], mixer->psg[1], psgrevision);
+   PSG_Init(mixer, psgrevision);
 
    SetResampler();
 

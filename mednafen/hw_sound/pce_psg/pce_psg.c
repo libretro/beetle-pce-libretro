@@ -81,7 +81,7 @@ static struct
 
    int revision;
    int32_t accum_bias;          /* What counts as 0 in samp_accum */
-   int32_t *HRBufs[2];
+   mixer_t *mixer;
 
    int32_t dbtable_volonly[32];
    int32_t dbtable[32][32];
@@ -115,31 +115,14 @@ void PSG_SetVolume(double volume)
 
 static INLINE void put(int32_t timestamp, channel_t *ch, int32_t l, int32_t r)
 {
-   static const int16_t phase_filter[2][7] =
-   {
-      { 35, 250, 579, 641, 425, 112,  6 },
-      {  6, 112, 425, 641, 579, 250, 35 }
-   };
-
    const int32_t dl = l - ch->prev[0];
    const int32_t dr = r - ch->prev[1];
 
    if (dl | dr)
    {
-      unsigned i;
-      const int16_t *f = phase_filter[(timestamp >> 1) & 1];
-      const int32_t at = (timestamp >> 2) & 0xFFFF;
-      int32_t *out_l   = psg.HRBufs[0] + at;
-      int32_t *out_r   = psg.HRBufs[1] + at;
-
-      for (i = 0; i < 7; i++)
-      {
-         out_l[i]     += dl * f[i];
-         out_r[i]     += dr * f[i];
-      }
-
-      ch->prev[0]      = l;
-      ch->prev[1]      = r;
+      mixer_change(psg.mixer, (uint32_t)timestamp >> 1, dl, dr);
+      ch->prev[0]   = l;
+      ch->prev[1]   = r;
    }
 }
 
@@ -570,12 +553,11 @@ void PSG_Power(int32_t timestamp)
    }
 }
 
-void PSG_Init(int32_t *hr_l, int32_t *hr_r, int revision)
+void PSG_Init(mixer_t *mixer, int revision)
 {
    memset(&psg, 0, sizeof(psg));
 
-   psg.HRBufs[0]  = hr_l;
-   psg.HRBufs[1]  = hr_r;
+   psg.mixer      = mixer;
    psg.revision   = revision;
    /* Half of 32 samples with 5 bits each */
    psg.accum_bias = (revision == PSG_HUC6280) ? 0 : 496;
