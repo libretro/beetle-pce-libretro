@@ -23,7 +23,7 @@ case 0x00:  /* BRK */
             PUSH(P | B_FLAG);
 
 	    P |= I_FLAG;
-	    REDOPIMCACHE();
+	    UPDATE_PIMCACHE();
 
 	    P &= ~D_FLAG;
 
@@ -36,7 +36,7 @@ case 0x00:  /* BRK */
 
 case 0x40:  /* RTI */
             P = POP();
-	    REDOPIMCACHE();
+	    UPDATE_PIMCACHE();
             PC = POP();
             PC |= POP() << 8;
 
@@ -106,7 +106,7 @@ case 0x28: /* PLP */
 	   ADDCYC(3);
 	   LastCycle();
            P = POP();
-	   REDOPIMCACHE();
+	   UPDATE_PIMCACHE();
 
 	   goto skip_T_flag_clear;
 
@@ -208,7 +208,7 @@ case 0xD8: /* CLD */
 	   OP_CLEARF(D_FLAG);
 
 case 0x58: /* CLI */
-	   OP_CLEARF(I_FLAG, REDOPIMCACHE(););
+	   OP_CLEARF(I_FLAG, UPDATE_PIMCACHE(););
 
 case 0xB8: /* CLV */
 	   OP_CLEARF(V_FLAG);
@@ -220,7 +220,7 @@ case 0xF8: /* SED */
 	   OP_SETF(D_FLAG);
 
 case 0x78: /* SEI */
-	   OP_SETF(I_FLAG, REDOPIMCACHE(););
+	   OP_SETF(I_FLAG, UPDATE_PIMCACHE(););
 
 case 0xF4: /* SET */
 	   ADDCYC(1);
@@ -524,8 +524,8 @@ case 0x23:	// ST2
 case 0xCB:
 	if(EmulateWAI)
 	{
-	 if(next_event > 1)
-	  ADDCYC_MASTER(next_event - 1);
+	 if((int32)(next_event_ts - timestamp) > 1)
+	  ADDCYC_MASTER(next_event_ts - timestamp - 1);
 	 LastCycle();
 	 break;
 	}

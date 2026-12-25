@@ -33,14 +33,6 @@
 
 #include <string.h>
 
-void INLINE HuC6280::LastCycle(void)
-{
-	/*assert(((P & I_FLAG) ? 0 : (uint32)~0) == PIMaskCache);*/
-	IRQSample = (IRQlow & IRQMask) & PIMaskCache;
-	IFlagSample = P & I_FLAG;
-	ADDCYC(1);
-}
-
 void HuC6280::StealCycle(void)
 {
 	ADDCYC(1);
@@ -62,61 +54,51 @@ void HuC6280::FlushMPRCache(void)
 		SetMPR(x, MPR[x & 0x7]);
 }
 
-void INLINE HuC6280::PUSH(const uint8 V)
-{
-	WrMem(0x2100 | S, V);
-	S--;
-}       
+/* The registers live in locals of RunSub() while it runs: memory and event
+   handlers neither read nor change them. The macros below work on those
+   locals. */
 
-uint8 INLINE HuC6280::POP(void)
-{
-	S++;
+#define LOAD_REGISTERS() \
+	PC = this->PC; A = this->A; X = this->X; Y = this->Y; S = this->S; P = this->P; \
+	PIMaskCache = this->PIMaskCache; IRQSample = this->IRQSample; IFlagSample = this->IFlagSample; lastop = this->lastop
 
-	return(RdMem(0x2100 | S));
-}
+#define STORE_REGISTERS() \
+	this->PC = PC; this->A = A; this->X = X; this->Y = Y; this->S = S; this->P = P; \
+	this->PIMaskCache = PIMaskCache; this->IRQSample = IRQSample; this->IFlagSample = IFlagSample; this->lastop = lastop
+
+#define LastCycle() { IRQSample = (IRQlow & IRQMask) & PIMaskCache; IFlagSample = P & I_FLAG; ADDCYC(1); }
+
+#define UPDATE_PIMCACHE() PIMaskCache = (P & I_FLAG) ? 0 : ~0
+
+#define PUSH(V) { WrMem(0x2100 | S, V); S--; }
+#define POP() (S++, RdMem(0x2100 | S))
 
 static uint8 ZNTable[256];
 /* Some of these operations will only make sense if you know what the flag
    constants are. */
 
-void INLINE HuC6280::X_ZN(const uint8 zort)
-{
-	P &= ~(Z_FLAG|N_FLAG);
-	P |= ZNTable[zort];
+#define X_ZN(zort) P = (P & ~(Z_FLAG|N_FLAG)) | ZNTable[(uint8)(zort)]
+#define X_ZNT(zort) P |= ZNTable[(uint8)(zort)]
+
+#define JR(cond) \
+{	\
+	if(cond)	\
+	{	\
+		const int32 disp = (int8)RdOp(PC);	\
+		PC++;	\
+		ADDCYC(3);	\
+		PC += disp;	\
+	}	\
+	else	\
+	{	\
+		ADDCYC(1);	\
+		PC++;	\
+	}	\
+	LastCycle();	\
 }
 
-void INLINE HuC6280::X_ZNT(const uint8 zort)
-{
-	P |= ZNTable[zort];
-}
-
-void INLINE HuC6280::JR(const bool cond, const bool BBRS)
-{
-	if(cond)
-	{
-		int32 disp;
-		disp=(int8)RdOp(PC);
-		PC++;
-		ADDCYC(3);
-		PC+=disp;
-	}
-	else
-	{
-		ADDCYC(1);
-		PC++;
-	}
-	LastCycle();
-}
-
-void INLINE HuC6280::BBRi(const uint8 val, const unsigned int bitto)
-{
-	JR(!(val & (1 << bitto)), true);
-}
-
-void INLINE HuC6280::BBSi(const uint8 val, const unsigned int bitto)
-{
-	JR(val & (1 << bitto), true);
-}
+#define BBRi(val, bitto) JR(!((val) & (1 << (bitto))))
+#define BBSi(val, bitto) JR((val) & (1 << (bitto)))
 
 // Total cycles for ST0/ST1/ST2 is effectively 5(4 here, +1 stealcycle in the PC Engine memory handler logic)
 #define ST0	{ ADDCYC(3); LastCycle(); WrMemPhysical(0x80000000 | (0xFF * 8192 + 0), x); }
@@ -387,7 +369,7 @@ TPREFIX; {					\
 
 
 #define BMT_PREFIX(pork) in_block_move = IBM_##pork;
-#define BMT_LOOPCHECK(pork) if(!runrunrun) { TimerSync(); return; } continue_the_##pork:
+#define BMT_LOOPCHECK(pork) if(!runrunrun) { TimerSync(); STORE_REGISTERS(); return; } continue_the_##pork:
 
 #define BMT_TDD BMT_PREFIX(TDD); do { ADDCYC(6); WrMem(bmt_dest, RdMem(bmt_src)); bmt_src--; bmt_dest--; BMT_LOOPCHECK(TDD); bmt_length--; } while(bmt_length);
 #define BMT_TAI BMT_PREFIX(TAI); {bmt_alternate = 0; do { ADDCYC(6); WrMem(bmt_dest, RdMem(bmt_src + bmt_alternate)); bmt_dest++; bmt_alternate ^= 1; BMT_LOOPCHECK(TAI); bmt_length--; } while(bmt_length); }
@@ -448,8 +430,8 @@ void HuC6280::Init(const bool emulate_wai)
 
 	timestamp = 0;
 	timestamp_frac = 0;
-	next_user_event = 0;
-	next_event = 0;
+	next_user_event_ts = 0;
+	next_event_ts = 0;
 
 	overclock_rate = 1;
 
@@ -462,8 +444,6 @@ void HuC6280::Init(const bool emulate_wai)
 
 	in_block_move = 0;
 
-	LastLogicalReadAddr = 0;
-	LastLogicalWriteAddr = 0;
 }
 
 HuC6280::~HuC6280()
@@ -489,6 +469,7 @@ void HuC6280::Power(void)
 	{
 		MPR[i] = 0;
 		FastPageR[i] = 0;
+		FastPageW[i] = 0;
 	}  
 	Reset();
 }
@@ -534,15 +515,26 @@ void HuC6280::HappySync(void)
 {
 	TimerSync();
 
-	if(next_user_event <= 0)
-		next_user_event = EventHandler(timestamp);
+	if((int32)(next_user_event_ts - timestamp) <= 0)
+	{
+		// The handler may steal cycles: its answer counts from where it leaves off.
+		const int32 next_user_event = EventHandler(timestamp);
+		next_user_event_ts = timestamp + next_user_event;
+	}
 
 	CalcNextEvent();
 }
 
 NO_INLINE void HuC6280::RunSub(void)
 {
-	uint32 old_PC;
+	uint32 PC;
+	uint32 PIMaskCache;
+	int32 IRQSample;
+	int32 IFlagSample;
+	uint8 A, X, Y, S, P;
+	uint8 lastop;
+
+	LOAD_REGISTERS();
 
 	if(in_block_move)
 	{
@@ -571,7 +563,7 @@ NO_INLINE void HuC6280::RunSub(void)
 				PC=RdMem(0xFFFE);
 				PC|=RdMem(0xFFFF)<<8;
 				P=I_FLAG;
-				REDOPIMCACHE();
+				UPDATE_PIMCACHE();
 				IRQSample &= ~IQRESET;
 				IRQlow &= ~IQRESET;
 
@@ -607,7 +599,7 @@ NO_INLINE void HuC6280::RunSub(void)
 					ADDCYC(1);	// Cycle 5
 					PUSH((P & ~B_FLAG)); //	Push P
 					P |= I_FLAG;
-					REDOPIMCACHE();
+					UPDATE_PIMCACHE();
 					P &= ~(T_FLAG | D_FLAG);
 
 					ADDCYC(1);	// Cycle 6
@@ -636,6 +628,8 @@ NO_INLINE void HuC6280::RunSub(void)
 		P &= ~T_FLAG;
 		skip_T_flag_clear:;	// goto'd by the SET code
 	} while(MDFN_LIKELY(runrunrun > 0));
+
+	STORE_REGISTERS();
 }
 
 void HuC6280::Run(const bool StepMode)
@@ -724,6 +718,8 @@ void HuC6280::IRQStatusWrite(unsigned int address, uint8 V)
 int HuC6280::StateAction(StateMem *sm, const unsigned load, const bool data_only)
 {
 	uint16 tmp_PC = PC;
+	int32 next_event = next_event_ts - timestamp;
+	int32 next_user_event = next_user_event_ts - timestamp;
 
 	SFORMAT StateRegs[]=
 	{
@@ -773,6 +769,8 @@ int HuC6280::StateAction(StateMem *sm, const unsigned load, const bool data_only
 			timer_div = 1;
 		//
 		PC = tmp_PC;
+		next_event_ts = timestamp + next_event;
+		next_user_event_ts = timestamp + next_user_event;
 
 		// Update MPR cache
 		FlushMPRCache();

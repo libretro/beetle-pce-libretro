@@ -313,6 +313,7 @@ static MDFN_COLD void LoadCommonPre(void)
 	for(int x = 0; x < 0x100; x++)
 	{
 		HuCPU.SetFastRead(x, NULL);
+		HuCPU.SetFastWrite(x, NULL);
 		HuCPU.SetReadHandler(x, PCEBusRead);
 		HuCPU.SetWriteHandler(x, PCENullWrite);
 	}
@@ -336,10 +337,8 @@ static MDFN_COLD int LoadCommon(void)
 		HuCPU.SetReadHandler(i, IsSGX ? BaseRAMReadSGX : BaseRAMRead);
 		HuCPU.SetWriteHandler(i, IsSGX ? BaseRAMWriteSGX : BaseRAMWrite);
 
-		if(IsSGX)
-			HuCPU.SetFastRead(i, BaseRAM + (i & 0x3) * 8192);
-		else
-			HuCPU.SetFastRead(i, BaseRAM);
+		HuCPU.SetFastRead(i, BaseRAM + (IsSGX ? (i & 0x3) * 8192 : 0));
+		HuCPU.SetFastWrite(i, BaseRAM + (IsSGX ? (i & 0x3) * 8192 : 0));
 	}
 
 	MDFNMP_AddRAM(IsSGX ? 32768 : 8192, 0xf8 * 8192, BaseRAM);

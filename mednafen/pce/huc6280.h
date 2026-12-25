@@ -77,6 +77,8 @@ public:
 	{
 		TimerSync();
 
+		next_event_ts += ts_base - timestamp;
+		next_user_event_ts += ts_base - timestamp;
 		timer_lastts = ts_base;
 		timestamp = ts_base;
 	}
@@ -92,7 +94,7 @@ public:
 
 	void NO_INLINE SetEvent(const int32 cycles)
 	{
-		next_user_event = cycles;
+		next_user_event_ts = timestamp + cycles;
 		CalcNextEvent();
 	}
 
@@ -110,6 +112,13 @@ public:
 	{
 		assert(i < 0x100);
 		FastMap[i] = ptr;
+	}
+
+	// Only for plain memory, where a write has no other effect.
+	void INLINE SetFastWrite(unsigned int i, uint8 *ptr)
+	{
+		assert(i < 0x100);
+		FastMapW[i] = ptr;
 	}
 
 	readfunc INLINE GetReadHandler(unsigned int i)
@@ -131,21 +140,11 @@ public:
 		WriteMap[i] = func;
 	}
 
-	// If external debugging code uses this function, then SetFastRead() must not be used with a pointer other than NULL for it to work
-	// properly.
-	uint32 INLINE GetLastLogicalReadAddr(void)
-	{
-		return(LastLogicalReadAddr);
-	}
-
-	uint32 INLINE GetLastLogicalWriteAddr(void)
-	{
-		return(LastLogicalWriteAddr);
-	}
-	
 	void INLINE SetOverclock(uint32 rate)
 	{
-		overclock_rate = rate;
+		overclock_rate = rate ? rate : 1;
+		if(overclock_rate == 1)
+			timestamp_frac = 0;
 	}
 
 private:
@@ -155,6 +154,7 @@ private:
 	{
 		MPR[i] = v;
 		FastPageR[i] = FastMap[v] ? ((uintptr_t)FastMap[v] - i * 8192) : 0;
+		FastPageW[i] = FastMapW[v] ? ((uintptr_t)FastMapW[v] - i * 8192) : 0;
 	}
 
 
@@ -163,8 +163,6 @@ private:
 	{
 		if(FastPageR[address >> 13])
 			return *(uint8*)(FastPageR[address >> 13] + address);
-
-		LastLogicalReadAddr = address;
 
 		uint8 wmpr = MPR[address >> 13];
 		return ReadMap[wmpr]((wmpr << 13) | (address & 0x1FFF));
@@ -179,10 +177,13 @@ private:
 	// Logical
 	void INLINE WrMem(unsigned int address, uint8 V)
 	{
+		if(FastPageW[address >> 13])
+		{
+			*(uint8*)(FastPageW[address >> 13] + address) = V;
+			return;
+		}
+
 		uint8 wmpr = MPR[address >> 13];
-
-		LastLogicalWriteAddr = address;
-
 		WriteMap[wmpr]((wmpr << 13) | (address & 0x1FFF), V);
 	}
 
@@ -203,74 +204,49 @@ private:
 		speed_shift_cache = (speed ^ 1) << 1;
 	}
 
-	void LastCycle(void);
-
-	void INLINE Overclock(int &cycles)
+	// Master clocks per emulated clock are divided by overclock_rate.
+	uint32 NO_INLINE Overclock(uint32 cycles)
 	{
 		timestamp_frac += cycles;
-		if(timestamp_frac >= overclock_rate)
-		{
-			cycles = timestamp_frac / overclock_rate;
-			timestamp_frac %= overclock_rate;
-		}
-		else
-			cycles = 0;
+		cycles = timestamp_frac / overclock_rate;
+		timestamp_frac %= overclock_rate;
+		return cycles;
+	}
+
+	void INLINE ADDCYC_MASTER(uint32 master)
+	{
+		if(MDFN_UNLIKELY(overclock_rate != 1))
+			master = Overclock(master);
+
+		timestamp += master;
+
+		if((int32)(next_event_ts - timestamp) <= 0)
+			HappySync();
 	}
 
 	void INLINE ADDCYC(int x)
 	{
-		int master = (x * 3) << speed_shift_cache;
-		
-		Overclock(master);
-
-		timestamp += master;
-		next_event -= master;
-		next_user_event -= master;
-
-		if(next_event <= 0)
-			HappySync();
+		ADDCYC_MASTER((x * 3) << speed_shift_cache);
 	}
-
-	void INLINE ADDCYC_MASTER(int master)
-	{
-		Overclock(master);
-
-		timestamp += master;
-		next_event -= master;
-		next_user_event -= master;
-
-		if(next_event <= 0)
-			HappySync();
-	}
-
 
 	void HappySync(void);
 
 	void INLINE CalcNextEvent(void)
 	{
-		next_event = timer_div;
+		int32 next_event = timer_div;
+		const int32 next_user_event = next_user_event_ts - timestamp;
 
 		if(next_event > next_user_event)
 			next_event = next_user_event;
+
+		next_event_ts = timestamp + next_event;
 	}
-
-	void X_ZN(const uint8);
-	void X_ZNT(const uint8);
-
-	void PUSH(const uint8 V);
-	uint8 POP(void);
-
-	void JR(const bool cond, const bool BBRS = false);
-
-	void BBRi(const uint8 val, const unsigned int bitto);
-
-	void BBSi(const uint8 val, const unsigned int bitto);
 
 private:
 	uint32 timestamp;
 	uint32 timestamp_frac;
-	int32 next_event;	// Next event, period.  Timer, user, ALIENS ARE INVADING SAVE ME HELP
-	int32 next_user_event;
+	uint32 next_event_ts;	// Timestamp of the next event, period.  Timer, user, ALIENS ARE INVADING SAVE ME HELP
+	uint32 next_user_event_ts;
 	int32 timer_lastts;
 	ehfunc EventHandler;
 	
@@ -315,13 +291,13 @@ private:
 	uint32 bmt_alternate;
 	uint16 bmt_src, bmt_dest, bmt_length;
 
-	uint32 LastLogicalReadAddr;		// Some helper variables for debugging code(external)
-	uint32 LastLogicalWriteAddr;	// to know where the read/write occurred in the 16-bit logical space.
-
 	uintptr_t FastPageR[9];	// Biased fast page read cache for each 8KiB in the 16-bit logical address space
 							// (Reloaded on corresponding MPR change)
 
+	uintptr_t FastPageW[9];	// The same for writes, which only RAM takes directly.
+
 	uint8 *FastMap[0x100];		// Direct pointers to memory for mapped RAM and ROM for faster reads.
+	uint8 *FastMapW[0x100];		// Direct pointers to memory for mapped RAM for faster writes.
 	readfunc ReadMap[0x100];	// Read handler pointers for each 8KiB in the 21-bit physical address space.
 	writefunc WriteMap[0x100];	// Write handler pointers for each 8KiB in the 21-bit physical address space.
 

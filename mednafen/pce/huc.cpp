@@ -239,6 +239,7 @@ uint32 HuC_Load(const uint8_t *data, size_t size, bool DisableBRAM, SysCardType 
 
 			HuCPU.SetReadHandler(x, CDRAMRead);
 			HuCPU.SetWriteHandler(x, CDRAMWrite);
+			HuCPU.SetFastWrite(x, ROMMap[x] + x * 8192);
 		}
 		MDFNMP_AddRAM(8 * 8192, 0x80 * 8192, CDRAM);
 
@@ -340,6 +341,7 @@ uint32 HuC_Load(const uint8_t *data, size_t size, bool DisableBRAM, SysCardType 
 
 				HuCPU.SetReadHandler(x, SysCardRAMRead);
 				HuCPU.SetWriteHandler(x, SysCardRAMWrite);
+				HuCPU.SetFastWrite(x, ROMMap[x] + x * 8192);
 			} 
 			MDFNMP_AddRAM(24 * 8192, 0x68 * 8192, SysCardRAM); 
 		}
@@ -373,6 +375,7 @@ uint32 HuC_Load(const uint8_t *data, size_t size, bool DisableBRAM, SysCardType 
 
 				HuCPU.SetReadHandler(x, HuCRead);
 				HuCPU.SetWriteHandler(x, HuCRAMWrite);
+				HuCPU.SetFastWrite(x, ROMMap[x] + x * 8192);
 			}
 			MDFNMP_AddRAM(32768, 0x40 * 8192, PopRAM);
 		}
@@ -389,6 +392,7 @@ uint32 HuC_Load(const uint8_t *data, size_t size, bool DisableBRAM, SysCardType 
 
 				HuCPU.SetReadHandler(x, HuCRead);
 				HuCPU.SetWriteHandler(x, HuCRAMWrite);
+				HuCPU.SetFastWrite(x, ROMMap[x] + x * 8192);
 			}
 			MDFNMP_AddRAM(32768, 0x88 * 8192, TsushinRAM);
 		}
