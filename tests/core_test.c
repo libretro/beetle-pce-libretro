@@ -82,6 +82,8 @@ static int hashing        = 1;
 static int no_ext_info;
 static int offer_vfs;
 static int hide_frames;
+static int av_flags       = -1;     /* sent as they are, if set */
+static int16_t *record;             /* for the sound, if set */
 static int rewind_bench;
 static unsigned vfs_opens;
 static int frontend_persistent;
@@ -230,6 +232,11 @@ static bool RETRO_CALLCONV environment(unsigned cmd, void *data)
          messages++;
          return true;
       case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
+         if (av_flags >= 0)
+         {
+            *(int*)data = av_flags;
+            return true;
+         }
          if (!hide_frames)
             return false;
          if (data)
@@ -320,6 +327,8 @@ static void RETRO_CALLCONV audio_sample(int16_t left, int16_t right)
 
 static size_t RETRO_CALLCONV audio_batch(const int16_t *data, size_t frames)
 {
+   if (record)
+      memcpy(record + audio_frames * 2, data, frames * 4);
    audio_frames += frames;
    if (hashing)
       hashes.audio = hash_mem(hashes.audio, data, frames * 4);

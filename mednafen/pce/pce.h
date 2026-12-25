@@ -8,6 +8,7 @@
 #include <mednafen/general.h>
 
 #define PCE_MASTER_CLOCK	21477272.727273
+#define PCE_SOUND_RATE		44100
 
 #define DECLFR(x) MDFN_FASTCALL uint8 x (uint32 A)
 #define DECLFW(x) MDFN_FASTCALL void x (uint32 A, uint8 V)

@@ -1,6 +1,8 @@
 #ifndef __MDFN_PCE_PCECD_H
 #define __MDFN_PCE_PCECD_H
 
+#include "../sound/mixer.h"
+
 typedef struct
 {
 	double CDDA_Volume;
@@ -13,9 +15,8 @@ typedef struct
 
 int32 MDFN_FASTCALL PCECD_Run(uint32 in_timestamp);
 void PCECD_ResetTS(uint32 ts_base = 0);
-void PCECD_ProcessADPCMBuffer(const uint32 rsc);
 
-void PCECD_Init(const PCECD_Settings *settings, void (*irqcb)(bool), double master_clock, int32* adbuf, int32* hrbuf_l, int32* hrbuf_r) MDFN_COLD;
+void PCECD_Init(const PCECD_Settings *settings, void (*irqcb)(bool), double master_clock, mixer_t *sound) MDFN_COLD;
 bool PCECD_SetSettings(const PCECD_Settings *settings);
 
 void PCECD_Close() MDFN_COLD;

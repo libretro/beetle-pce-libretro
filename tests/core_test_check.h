@@ -154,6 +154,62 @@ static int check_replay(const char *path, const char *ext)
 }
 
 /* The dot clock register rewritten hundreds of times in every frame */
+/* Plays the same with and without running a frame ahead, where every frame is
+ * run twice and heard once. What is thrown away must not be in what is heard. */
+static int check_run_ahead(const char *path, const char *ext)
+{
+   enum { FRAMES = 150 };
+   int16_t *sound[2];
+   size_t count[2], size, i;
+   uint8_t *buf = NULL;
+   unsigned pass, f;
+   int is_rom   = !strcmp(ext, "pce") || !strcmp(ext, "sgx");
+   int ok       = 1;
+
+   input_mask   = 0x1ff & ~(1u << RETRO_DEVICE_ID_JOYPAD_Y);
+   for (pass = 0; pass < 2; pass++)
+   {
+      sound[pass] = (int16_t*)calloc(2 * FRAMES + 4, 900 * 4);
+      if (!start(path, is_rom ? rom : NULL, is_rom ? ROM_SIZE : 0, ext))
+         return 0;
+      record      = sound[pass];
+      size        = core.serialize_size();
+      buf         = (uint8_t*)malloc(size);
+      av_flags    = 3;
+      for (f = 0; f < FRAMES; f++)
+      {
+         if (pass && f)
+         {
+            /* The one before this again, unheard */
+            ok        = ok && core.unserialize(buf, size);
+            av_flags  = 4;
+            poll_seed = (f - 1) * 7919;
+            i         = audio_frames;
+            core.run();
+            ok        = ok && audio_frames == i;
+         }
+         if (pass)
+            ok        = ok && core.serialize(buf, size);
+         av_flags     = 3;
+         poll_seed    = f * 7919;
+         core.run();
+      }
+      count[pass] = audio_frames;
+      record      = NULL;
+      av_flags    = -1;
+      free(buf);
+      stop();
+   }
+   input_mask   = 0xffff;
+
+   for (i = 0; i < count[0] * 2 && !sound[0][i]; i++);
+   ok = ok && i < count[0] * 2 && count[0] == count[1]
+      && !memcmp(sound[0], sound[1], count[0] * 4);
+   free(sound[0]);
+   free(sound[1]);
+   return ok;
+}
+
 static int check_dot_clock_writes(void)
 {
    unsigned loop;
@@ -681,6 +737,13 @@ static int run_checks(void)
    failed += report("identical sessions save identical states",
          ok && same(&a, &b));
 
+   build_rom(2, 0);
+   ok      = ok && session(&b, "rom.pce", "pce", 120);
+   build_rom(1, 0);
+   ok      = ok && session(&b, "rom.pce", "pce", 120);
+   failed += report("nothing is left of the game before",
+         ok && same(&a, &b));
+
    use_bitmasks = 0;
    ok           = session(&b, "rom.pce", "pce", 120);
    use_bitmasks = 1;
@@ -706,6 +769,7 @@ static int run_checks(void)
    build_rom(1, 1);
    failed += report("state replay, two VDCs",
          check_replay("rom.sgx", "sgx"));
+   failed += report("sound with run-ahead", check_run_ahead("rom.sgx", "sgx"));
    failed += report("dot clock rewritten on every line",
          check_dot_clock_writes());
    failed += report("header without content is refused",
@@ -728,6 +792,8 @@ static int run_checks(void)
    write_bios();
    failed += report("CD state replay", check_replay(disc_cue, "cue"));
    failed += report("hidden CD frames", check_hidden_frames(disc_cue, "cue"));
+   failed += report("CD sound with run-ahead",
+         check_run_ahead(disc_cue, "cue"));
    failed += report("CD memory map", check_cd_map());
    failed += report("state size with the Arcade Card", check_state_size());
    build_bios(1);

@@ -856,7 +856,6 @@ static retro_audio_sample_batch_t audio_batch_cb;
 static retro_environment_t environ_cb;
 static retro_input_poll_t input_poll_cb;
 static retro_input_state_t input_state_cb;
-static double last_sound_rate = 0.0;
 static size_t state_size;
 
 static size_t measure_state(void);
@@ -1241,8 +1240,6 @@ static void check_variables(bool loaded)
    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
    {
       setting_pce_resamp_quality = atoi(var.value);
-
-      last_sound_rate = 0;
    }
 
    var.key = "pce_multitap";
@@ -1836,29 +1833,14 @@ void retro_run(void)
    spec.InterlaceOn = false;
    spec.InterlaceField = false;
 
-   /* Frames the frontend will not show, as during run-ahead, are not drawn */
-   spec.skip = environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable)
-      && !(av_enable & 1);
+   /* What the frontend throws away, as it does with run-ahead, is not made */
+   if (!environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable))
+      av_enable = RETRO_AV_ENABLE_VIDEO | RETRO_AV_ENABLE_AUDIO;
+   spec.skip = !(av_enable & RETRO_AV_ENABLE_VIDEO);
 
-   spec.SoundFormatChanged = false;
-
-   spec.SoundRate = 44100;
-
-   spec.SoundBuf = sound_buf;
-   spec.SoundBufMaxSize = sizeof(sound_buf) / 2;
+   spec.SoundBuf = (av_enable & RETRO_AV_ENABLE_AUDIO) ? sound_buf : NULL;
+   spec.SoundBufMaxSize = sizeof(sound_buf) / 4;
    spec.SoundBufSize = 0;
-
-   spec.SoundVolume = 1.0;
-   spec.soundmultiplier = 1.0;
-
-   spec.NeedRewind = false;
-   spec.NeedSoundReverse = false;
-
-   if (spec.SoundRate != last_sound_rate)
-   {
-      spec.SoundFormatChanged = true;
-      last_sound_rate = spec.SoundRate;
-   }
 
    Emulate(&spec);
 
@@ -1866,8 +1848,6 @@ void retro_run(void)
    if (led_state_cb)
       retro_led_interface();
 
-#define PCE_SOUNDCHANS 2
-   const int32 SoundBufMaxSize = spec.SoundBufMaxSize;
 
    if (video_width != spec.DisplayRect.w || video_height != spec.DisplayRect.h)
       resolution_changed = true;
@@ -1881,7 +1861,8 @@ void retro_run(void)
       hires_blending(fb, video_width, video_height, FB_WIDTH);
 
    video_cb(fb, video_width, video_height, FB_WIDTH * sizeof(bpp_t));
-   audio_batch_cb(spec.SoundBuf, spec.SoundBufSize);
+   if (spec.SoundBufSize)
+      audio_batch_cb(spec.SoundBuf, spec.SoundBufSize);
 
    bool updated = false;
    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
@@ -1944,7 +1925,6 @@ void retro_deinit()
    libretro_supports_bitmasks = false;
    video_width = 0;
    video_height = 0;
-   last_sound_rate = 0.0;
    failed_init = false;
 
    memset(input_buf, 0, sizeof(input_buf));

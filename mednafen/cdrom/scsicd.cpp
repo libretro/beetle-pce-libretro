@@ -39,7 +39,7 @@ extern unsigned int pce_led_state[RETRO_LED_NUM];
 static uint32_t CD_DATA_TRANSFER_RATE;
 static uint32_t System_Clock;
 
-static int32_t* HRBufs[2];
+static mixer_t *mixer;
 
 static CDIF *Cur_CDIF;
 static bool TrayOpen;
@@ -1033,7 +1033,7 @@ static INLINE void RunCDDA(uint32_t system_timestamp, int32_t run_time)
   while(cdda.CDDADiv <= 0)
   {
    const uint32_t synthtime_ex = (((uint64_t)system_timestamp << 20) + (int64_t)cdda.CDDADiv) / cdda.CDDATimeDiv;
-   const int synthtime = (synthtime_ex >> 16) & 0xFFFF;	// & 0xFFFF(or equivalent) to prevent overflowing HRBufs[]
+   const int synthtime = (synthtime_ex >> 16) & 0xFFFF;	// & 0xFFFF(or equivalent) to prevent overflowing the mixer's buffers
    const int synthtime_phase = (int)(synthtime_ex & 0xFFFF) - 0x80;
    const int synthtime_phase_int = synthtime_phase >> (16 - CDDA_FILTER_NUMPHASES_SHIFT);
    const int synthtime_phase_fract = synthtime_phase & ((1 << (16 - CDDA_FILTER_NUMPHASES_SHIFT)) - 1);
@@ -1219,7 +1219,7 @@ static INLINE void RunCDDA(uint32_t system_timestamp, int32_t run_time)
    }
 
 
-   if(HRBufs[0] && HRBufs[1])
+   if(sample_va[0] | sample_va[1])
    {
     //
     // FINAL_OUT_SHIFT should be 32 so we can take advantage of 32x32->64 multipliers on 32-bit CPUs.
@@ -1241,8 +1241,10 @@ static INLINE void RunCDDA(uint32_t system_timestamp, int32_t run_time)
 		 CDDA_Filter[1 + synthtime_phase_int + 1][c] * mult_b);
     }
 
-    int32_t* tb0 = &HRBufs[0][synthtime];
-    int32_t* tb1 = &HRBufs[1][synthtime];
+    int32_t* tb0 = &mixer->cdda[0][synthtime];
+    int32_t* tb1 = &mixer->cdda[1][synthtime];
+
+    mixer->cdda_live = MIXER_LIVE;
 
     for(unsigned c = 0; c < CDDA_FILTER_NUMCONVOLUTIONS; c++)
     {
@@ -1579,7 +1581,7 @@ void SCSICD_Close(void)
  }
 }
 
-void SCSICD_Init(int cdda_time_div, int32_t* left_hrbuf, int32_t* right_hrbuf, uint32_t TransferRate, uint32_t SystemClock)
+void SCSICD_Init(int cdda_time_div, mixer_t *sound, uint32_t TransferRate, uint32_t SystemClock)
 {
  Cur_CDIF = NULL;
  TrayOpen = true;
@@ -1590,6 +1592,11 @@ void SCSICD_Init(int cdda_time_div, int32_t* left_hrbuf, int32_t* right_hrbuf, u
  lastts      = 0;
  din         = new SimpleFIFO<uint8_t>(2048); //8192); //1024); /2048);
 
+ // Nothing of the game before
+ memset(&cd, 0, sizeof(cd));
+ memset(&cdda, 0, sizeof(cdda));
+
+ System_Clock = SystemClock;
  cdda.CDDADivAcc = (int64_t)System_Clock * (1024 * 1024) / 88200;
  cdda.CDDADivAccVolFudge = 100;
  cdda.CDDATimeDiv = cdda_time_div * (1 << (4 + 2));
@@ -1599,11 +1606,9 @@ void SCSICD_Init(int cdda_time_div, int32_t* left_hrbuf, int32_t* right_hrbuf, u
 
  FixOPV();
 
- HRBufs[0] = left_hrbuf;
- HRBufs[1] = right_hrbuf;
+ mixer = sound;
 
  CD_DATA_TRANSFER_RATE = TransferRate;
- System_Clock = SystemClock;
 }
 
 void SCSICD_SetCDDAVolume(double left, double right)
@@ -1705,8 +1710,8 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
   din->read_pos &= din->size - 1;
   din->write_pos = (din->read_pos + din->in_count) & (din->size - 1);
 
-  if(cdda.CDDADiv <= 0)
-   cdda.CDDADiv = 1;
+  if(cdda.CDDADiv < 0)
+   cdda.CDDADiv = 0;
 
   cdda.OversamplePos &= 0x1F;
 

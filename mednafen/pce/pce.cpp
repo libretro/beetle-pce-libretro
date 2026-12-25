@@ -28,7 +28,7 @@
 #include "cheats.h"
 #include "../cdrom/cdromif.h"
 #include "../FileStream.h"
-#include "../sound/OwlResampler.h"
+#include "../sound/mixer.h"
 
 extern std::string retro_base_directory;
 
@@ -40,12 +40,9 @@ static PCE_PSG *psg = NULL;
 
 extern ArcadeCard *arcade_card;	// Bah, lousy globals.
 
-static OwlBuffer* HRBufs[2] = { NULL, NULL };
-static RavenBuffer* ADPCMBuf = NULL;
-static RavenBuffer* CDDABufs[2] = { NULL, NULL };
-static OwlResampler* HRRes = NULL;
+static mixer_t *mixer = NULL;
+static int resamp_quality;
 
-static bool SetSoundRate(double rate);
 
 static void Cleanup(void);
 
@@ -242,7 +239,8 @@ static void PCECDIRQCB(bool asserted)
 }
 
 static int LoadCommon(void);
-static void LoadCommonPre(void);
+static void SetResampler(void);
+static bool LoadCommonPre(bool with_cd);
 
 static void SetCDSettings(void)
 {
@@ -289,7 +287,12 @@ MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, 
 
 	IsSGX = false;
 
-	LoadCommonPre();
+	if(!LoadCommonPre(false))
+	{
+		if(file)
+			file_close(file);
+		return 0;
+	}
 
 	crc = HuC_Load(data, size, file, persistent);
 
@@ -311,11 +314,10 @@ MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, 
 	return LoadCommon();
 }
 
-static MDFN_COLD void LoadCommonPre(void)
+static MDFN_COLD bool LoadCommonPre(bool with_cd)
 {
-	// Initialize sound buffers
-	for(unsigned ch = 0; ch < 2; ch++)
-		HRBufs[ch] = new OwlBuffer();
+	if(!(mixer = mixer_new(with_cd)))
+		return false;
 
 	// FIXME:  Make these globals less global!
 	PCE_ACEnabled = setting_pce_arcadecard;
@@ -331,6 +333,7 @@ static MDFN_COLD void LoadCommonPre(void)
 	}
 
 	memset(CheatBank, 0, sizeof(CheatBank));
+	return true;
 }
 
 static MDFN_COLD int LoadCommon(void)
@@ -362,9 +365,11 @@ static MDFN_COLD int LoadCommon(void)
 		psgrevision = IsSGX ? PCE_PSG::REVISION_HUC6280A : PCE_PSG::REVISION_HUC6280;
 	}
 
-	psg = new PCE_PSG(HRBufs[0]->Buf(), HRBufs[1]->Buf(), psgrevision);
+	psg = new PCE_PSG(mixer->psg[0], mixer->psg[1], psgrevision);
 
 	psg->SetVolume(1.0);
+
+	SetResampler();
 
 	if(PCE_IsCD)
 		SetCDSettings();
@@ -450,7 +455,8 @@ MDFN_COLD int PCE_LoadCD(CDIF *cdif)
 {
 	IsSGX = DetectSGXCD(cdif);
 
-	LoadCommonPre();
+	if(!LoadCommonPre(true))
+		return 0;
 
 	std::string bios_path = retro_base_directory + "/" + (DetectGECD(cdif) ? setting_pce_gecdbios : setting_pce_cdbios);
 
@@ -470,12 +476,8 @@ MDFN_COLD int PCE_LoadCD(CDIF *cdif)
 
 	HuC_Load(fp->data, fp->size, fp, false, false, PCE_ACEnabled ? SYSCARD_ARCADE : SYSCARD_3);
 
-	ADPCMBuf = new RavenBuffer();
-	for(unsigned lr = 0; lr < 2; lr++)
-		CDDABufs[lr] = new RavenBuffer();
-
 	PCE_IsCD = 1;
-	PCECD_Init(NULL, PCECDIRQCB, PCE_MASTER_CLOCK, ADPCMBuf->Buf(), CDDABufs[0]->Buf(), CDDABufs[1]->Buf());
+	PCECD_Init(NULL, PCECDIRQCB, PCE_MASTER_CLOCK, mixer);
 
 	SCSICD_SetDisc(true, NULL, true);
 	SCSICD_SetDisc(false, cdif, true);
@@ -507,32 +509,8 @@ static MDFN_COLD void Cleanup(void)
 		psg = NULL;
 	}
 
-	for(unsigned ch = 0; ch < 2; ch++)
-	{
-		if(HRBufs[ch])
-		{
-			delete HRBufs[ch];
-			HRBufs[ch] = NULL;
-		}
-
-		if(CDDABufs[ch])
-		{
-			delete CDDABufs[ch];
-			CDDABufs[ch] = NULL;
-		}
-	}
-
-	if(ADPCMBuf)
-	{
-		delete ADPCMBuf;
-		ADPCMBuf = NULL;
-	}
-
-	if(HRRes)
-	{
-		delete HRRes;
-		HRRes = NULL;
-	}
+	mixer_free(mixer);
+	mixer = NULL;
 }
 
 MDFN_COLD void PCE_CloseGame(void)
@@ -605,6 +583,20 @@ void PCE_CheatsChanged(void)
 	HuCPU.FlushMPRCache();
 }
 
+// Moves every clock so that the CPU's stands at base, once all have caught up with it.
+static void SetClockBase(uint32 base)
+{
+	INPUT_AdjustTS((int32)base - (int32)HuCPU.Timestamp());	// Careful with this!
+	psg->ResetTS(base / 3);
+	HuC_ResetTS(base);
+
+	if(PCE_IsCD)
+		PCECD_ResetTS(base);
+
+	vce->ResetTS(base);
+	HuCPU.SyncAndResetTimestamp(base);
+}
+
 static EmulateSpecStruct *es;
 void Emulate(EmulateSpecStruct *espec)
 {
@@ -617,9 +609,6 @@ void Emulate(EmulateSpecStruct *espec)
 	if(espec->VideoFormatChanged)
 		vce->SetPixelFormat(espec->CustomPalette, espec->CustomPaletteNumEntries);
 
-	if(espec->SoundFormatChanged)
-		SetSoundRate(espec->SoundRate);
-
 	vce->StartFrame(espec->surface, &espec->DisplayRect, espec->skip);
 
 	bool rp_rv;
@@ -631,74 +620,24 @@ void Emulate(EmulateSpecStruct *espec)
 
 		INPUT_Frame(start_frame);
 
-		do
-		{
-			rp_rv = vce->RunPartial();
-		} while(espec->NeedSoundReverse && !rp_rv);
+		rp_rv = vce->RunPartial();
 
 		const uint32 end_timestamp = HuCPU.Timestamp();
 		const uint32 end_timestamp_div12 = end_timestamp / 12;
 		const uint32 end_timestamp_mod12 = end_timestamp % 12;
 
-		INPUT_AdjustTS((int32)end_timestamp_mod12 - (int32)end_timestamp);	// Careful with this!
-
 		psg->Update(end_timestamp / 3);
-		psg->ResetTS(end_timestamp_mod12 / 3);
-
 		HuC_Update(end_timestamp);
-		HuC_ResetTS(end_timestamp_mod12);
 
 		const unsigned rsc = min_T<unsigned>(65536, end_timestamp_div12);
-		int32 new_sc;
 
-		if(ADPCMBuf)
-			PCECD_ProcessADPCMBuffer(rsc);
+		if(espec->SoundBuf)
+			espec->SoundBufSize += mixer_run(mixer, rsc, espec->SoundBuf + espec->SoundBufSize * 2, espec->SoundBufMaxSize - espec->SoundBufSize);
+		else
+			mixer_skip(mixer, rsc);
 
-		for(unsigned ch = 0; ch < 2; ch++)
-		{
-			if(HRRes)
-			{
-				//
-				// These filter parameters cause much less of a lowpass and much much less of a highpass filter effect than what I've tested on my Turbo Duo,
-				// but I think it's probably broken(in need of capacitor replacements).
-				// 
-				HRBufs[ch]->Integrate(rsc, ADPCMBuf, CDDABufs[ch]);
-			}
+		SetClockBase(end_timestamp_mod12);
 
-			if(espec->SoundBuf && HRRes)
-			{
-				new_sc = HRRes->Resample(HRBufs[ch], rsc, espec->SoundBuf + (espec->SoundBufSize * 2) + ch, espec->SoundBufMaxSize - espec->SoundBufSize, espec->NeedSoundReverse);
-			}
-			else
-			{
-				HRBufs[ch]->ResampleSkipped(rsc);
-				new_sc = 0;
-			}
-		}
-
-		espec->NeedSoundReverse = false;
-
-		if(ADPCMBuf)
-			ADPCMBuf->Finish(rsc);
-
-		if(CDDABufs[0])
-		{
-			CDDABufs[0]->Finish(rsc);
-			CDDABufs[1]->Finish(rsc);
-		}
-
-		espec->SoundBufSize += new_sc;
-
-		if(PCE_IsCD)
-			PCECD_ResetTS(end_timestamp_mod12);
-
-		vce->ResetTS(end_timestamp_mod12);
-
-		HuCPU.SyncAndResetTimestamp(end_timestamp_mod12);
-
-		//
-		//
-		//
 		PCE_TimestampBase += end_timestamp - end_timestamp_mod12;
 
 		if(!rp_rv)
@@ -713,10 +652,12 @@ void Emulate(EmulateSpecStruct *espec)
 
 int StateAction(StateMem *sm, int load, int data_only)
 {
+	uint32 clock_base = HuCPU.Timestamp();	// What is left of a sound sample at the end of a frame
 	SFORMAT StateRegs[] =
 	{
 		SFARRAY(BaseRAM, IsSGX ? 32768 : 8192),
 		SFVAR(PCE_TimestampBase),
+		SFVAR(clock_base),
 
 		SFEND
 	};
@@ -728,7 +669,10 @@ int StateAction(StateMem *sm, int load, int data_only)
 	ret &= psg->StateAction(sm, load, data_only);
 	ret &= INPUT_StateAction(sm, load, data_only);
 	ret &= HuC_StateAction(sm, load, data_only);
-	
+
+	if(load)
+		SetClockBase(clock_base % 12);
+
 	return ret;
 }
 
@@ -760,27 +704,19 @@ void DoSimpleCommand(int cmd)
 	}
 }
 
-static bool SetSoundRate(double rate)
+static void SetResampler(void)
 {
-	if(HRRes)
-	{
-		delete HRRes;
-		HRRes = NULL;
-	}
+	resamp_quality = setting_pce_resamp_quality;
 
-	if(rate > 0)
-	{
-		uint8_t i;
-		HRRes = new OwlResampler(PCE_MASTER_CLOCK / 12, rate, 0.0000009, 20, setting_pce_resamp_quality);
-		for(i = 0; i < 2; i++)
-			HRRes->ResetBufResampState(HRBufs[i]);
-	}
-
-	return(true);
+	if(!mixer_set_rate(mixer, PCE_MASTER_CLOCK / 12, PCE_SOUND_RATE, resamp_quality))
+		log_cb(RETRO_LOG_ERROR, "Out of memory for sound.\n");
 }
 
 void SettingsChanged(void)
 {
+	if(resamp_quality != setting_pce_resamp_quality)
+		SetResampler();
+
 	if(PCE_IsCD)
 		SetCDSettings();
 

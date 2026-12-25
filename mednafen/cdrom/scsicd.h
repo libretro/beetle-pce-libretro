@@ -1,6 +1,8 @@
 #ifndef __PCFX_SCSICD_H
 #define __PCFX_SCSICD_H
 
+#include "../sound/mixer.h"
+
 #include <stdint.h>
 
 #include "cdromif.h"
@@ -88,7 +90,7 @@ enum
 
 void SCSICD_GetCDDAValues(int16_t &left, int16_t &right);
 
-void SCSICD_Init(int CDDATimeDiv, int32_t* left_hrbuf, int32_t* right_hrbuf, uint32_t TransferRate, uint32_t SystemClock);
+void SCSICD_Init(int CDDATimeDiv, mixer_t *sound, uint32_t TransferRate, uint32_t SystemClock);
 void SCSICD_Close(void);
 
 void SCSICD_SetTransferRate(uint32_t TransferRate);

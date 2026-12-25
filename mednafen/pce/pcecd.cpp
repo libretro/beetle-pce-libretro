@@ -105,8 +105,7 @@ static uint8 ACKStatus;
 
 static SimpleFIFO<uint8> SubChannelFIFO(16);
 
-static int32* ADPCMBuf;
-static int ADPCMBufDirty;	// Frames until all that was written to it has gone through
+static mixer_t *mixer;
 static int16 RawPCMVolumeCache[2];
 
 static int32 ClearACKDelay;
@@ -146,9 +145,6 @@ typedef struct
 	//
 	//
 	int32 last_pcm;
-	int32 integrate_accum;
-	int64 lp1p_fstate;
-	int64 lp2p_fstate[3];
 } ADPCM_t;
 
 static ADPCM_t ADPCM;
@@ -318,21 +314,17 @@ static void Cleanup(void)
 	SCSICD_Close();
 }
 
-void PCECD_Init(const PCECD_Settings *settings, void (*irqcb)(bool), double master_clock, int32* adbuf, int32* hrbuf_l, int32* hrbuf_r)
+void PCECD_Init(const PCECD_Settings *settings, void (*irqcb)(bool), double master_clock, mixer_t *sound)
 {
 	ADPCM.last_pcm = 0;
-	ADPCM.integrate_accum = 0;
-	ADPCM.lp1p_fstate = 0;
-	memset(ADPCM.lp2p_fstate, 0, sizeof(ADPCM.lp2p_fstate));
 
 	lastts = 0;
 
 	IRQCB = irqcb;
 
-	ADPCMBuf = adbuf;
-	ADPCMBufDirty = 2;
+	mixer = sound;
 
-	SCSICD_Init(3, hrbuf_l, hrbuf_r, 126000, master_clock);
+	SCSICD_Init(3, sound, 126000, master_clock);
 
 	ADPCM.RAM = new uint8[0x10000];
 
@@ -865,69 +857,20 @@ static void INLINE ADPCM_PB_Run(int32 basetime, int32 run_time)
 			//
 			//
 			//
-			if(ADPCMBuf)
+			int32 delta = pcm - ADPCM.last_pcm;
+
+			if(delta)
 			{
-				int32 delta = pcm - ADPCM.last_pcm;
+				const uint8* sf = ADPCM_Filter[synthtime_phase_int];
+				int32* tb = &mixer->adpcm[synthtime & 0xFFFF];
 
-				if(delta)
-				{
-					const uint8* sf = ADPCM_Filter[synthtime_phase_int];
-					int32* tb = &ADPCMBuf[synthtime & 0xFFFF];
-
-					for(unsigned c = 0; c < ADPCM_Filter_NumConvolutions; c++)
-						tb[c] += (delta * sf[c]);
-					ADPCM.last_pcm = pcm;
-					ADPCMBufDirty = 2;
-				}
+				for(unsigned c = 0; c < ADPCM_Filter_NumConvolutions; c++)
+					tb[c] += (delta * sf[c]);
+				ADPCM.last_pcm = pcm;
+				mixer->adpcm_live = MIXER_LIVE;
 			}
 		}
 	}
-}
-
-void PCECD_ProcessADPCMBuffer(const uint32 rsc)
-{
-	int32 *buf = ADPCMBuf;
-	int32 accum = ADPCM.integrate_accum;
-	int64 lp1 = ADPCM.lp1p_fstate;
-	int64 lp2_a = ADPCM.lp2p_fstate[0];
-	int64 lp2_b = ADPCM.lp2p_fstate[1];
-	int64 lp2_c = ADPCM.lp2p_fstate[2];
-	uint32 i;
-
-	// With nothing going in, the filters soon come to rest, and give the same value from there on.
-	if(ADPCMBufDirty)
-		ADPCMBufDirty--;
-	else if(lp2_a == lp2_b && lp2_b == lp2_c && ((lp2_c - lp1) >> 2) == 0
-		&& lp2_c == accum + (((int64)-62671 * lp2_c) >> 16) + (((int64)128143 * lp2_c) >> 16))
-	{
-		const int32 rest = lp1 >> 10;
-
-		if(rest)
-		{
-			for(i = 0; i < rsc; i++)
-				buf[i] = rest;
-		}
-		return;
-	}
-
-	for(i = 0; i < rsc; i++)
-	{
-		accum += buf[i];
-
-		lp2_a = lp2_b;
-		lp2_b = lp2_c;
-		lp2_c = accum + (((int64)-62671 * lp2_a) >> 16) + (((int64)128143 * lp2_b) >> 16);
-
-		lp1 += (lp2_c - lp1) >> 2;
-
-		buf[i] = lp1 >> 10;
-	}
-
-	ADPCM.integrate_accum = accum;
-	ADPCM.lp1p_fstate = lp1;
-	ADPCM.lp2p_fstate[0] = lp2_a;
-	ADPCM.lp2p_fstate[1] = lp2_b;
-	ADPCM.lp2p_fstate[2] = lp2_c;
 }
 
 static void INLINE ADPCM_Run(const int32 clocks, const int32 timestamp)

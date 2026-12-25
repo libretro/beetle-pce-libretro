@@ -621,6 +621,7 @@ int PCE_PSG::StateAction(StateMem *sm, const unsigned load, const bool data_only
 		{
 			SFVARN(pt->counter, "counter"),
 			SFVARN(pt->frequency, "frequency"),
+			SFVARN(pt->freq_cache, "freq_cache"),
 			SFVARN(pt->control, "control"),
 			SFVARN(pt->balance, "balance"),
 			SFARRAYN(pt->waveform, 32, "waveform"),
@@ -633,6 +634,11 @@ int PCE_PSG::StateAction(StateMem *sm, const unsigned load, const bool data_only
 			SFEND
 		};
 		tmpstr[3] = '0' + ch;
+
+		// The LFO changes it at its own pace.  Not in older states.
+		if(load)
+			pt->freq_cache = 0;
+
 		ret &= MDFNSS_StateAction(sm, load, data_only, CH_StateRegs, tmpstr, false);
 	}
 
@@ -686,7 +692,8 @@ int PCE_PSG::StateAction(StateMem *sm, const unsigned load, const bool data_only
 
 			if(ch >= 4)
 				RecalcNoiseFreqCache(ch);
-			RecalcFreqCache(ch);
+			if(channel[ch].freq_cache < 2 || channel[ch].freq_cache > (4096 << 1) * 256)
+				RecalcFreqCache(ch);
 			RecalcUOFunc(ch);
 		}
 	}

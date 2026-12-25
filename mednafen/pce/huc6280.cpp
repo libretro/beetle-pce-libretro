@@ -450,6 +450,15 @@ void HuC6280::Power(void)
 	IODataBuffer = 0xFF;
 
 	IRQlow = 0;
+	IRQMask = 0;
+	IFlagSample = 0;
+
+	speed = 0;
+	REDOSPEEDCACHE();
+
+	lastop = 0;
+	bmt_src = bmt_dest = bmt_length = 0;
+	bmt_alternate = 0;
 
 	PC = 0;
 	A = 0;
@@ -752,6 +761,7 @@ int HuC6280::StateAction(StateMem *sm, const unsigned load, const bool data_only
 		SFVARN(next_user_event, "next_user_event"),
 
 		SFVAR(IODataBuffer),
+		SFVAR(timestamp_frac),
 		SFEND
 	};
 
@@ -760,6 +770,7 @@ int HuC6280::StateAction(StateMem *sm, const unsigned load, const bool data_only
 	if(load)
 	{
 		speed &= 0x01;
+		timestamp_frac %= overclock_rate;
 		if(timer_div < 1)
 			timer_div = 1;
 		//
