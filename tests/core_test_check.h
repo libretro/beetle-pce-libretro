@@ -836,6 +836,68 @@ static int check_timer(void)
    return loops > 128 * (1024 / 20) && loops <= 128 * (1024 / 19 + 2);
 }
 
+/* So is the interrupt at the end of a transfer from VRAM to VRAM. */
+static int check_transfer(void)
+{
+   static const uint8_t setup[][3] = {
+      { 0x0b, 0x7f, 0x00 },         /* Lines without any change */
+      { 0x0f, 0x02, 0x00 },         /* To interrupt at the end */
+      { 0x10, 0x00, 0x10 }, { 0x11, 0x00, 0x20 }
+   };
+   const uint8_t *ram;
+   size_t round, loop;
+   unsigned i, loops;
+
+   tiny_begin();
+   tiny_op(0xa9, 0xff);
+   tiny_op(0x53, 0x08);             /* tam #$08 */
+   tiny[tiny_pos++] = 0xd4;         /* csh */
+   tiny_op(0xa9, 0x00);
+   tiny_op(0x8d, 0x2006);
+   tiny_op(0x8d, 0x2007);
+   for (i = 0; i < sizeof(setup) / sizeof(setup[0]); i++)
+   {
+      tiny_op(0x03, setup[i][0]);
+      tiny_op(0x13, setup[i][1]);
+      tiny_op(0x23, setup[i][2]);
+   }
+   tiny_op(0xa0, 0x80);
+
+   round            = tiny_pos;
+   tiny_op(0xa2, 0x00);
+   tiny_op(0xad, 0x6000);
+   tiny_op(0x03, 0x12);             /* 32 words take 171 cycles. */
+   tiny_op(0x13, 0x1f);
+   tiny_op(0x23, 0x00);
+
+   loop             = tiny_pos;     /* 14 cycles */
+   tiny[tiny_pos++] = 0xe8;         /* inx */
+   tiny_op(0xad, 0x7403);
+   tiny_op(0x29, 0x02);
+   tiny_op(0xf0, 0x100 + loop - tiny_pos - 2);
+
+   tiny[tiny_pos++] = 0x18;         /* clc */
+   tiny[tiny_pos++] = 0x8a;         /* txa */
+   tiny_op(0x6d, 0x2006);
+   tiny_op(0x8d, 0x2006);
+   tiny_op(0xad, 0x2007);
+   tiny_op(0x69, 0x00);
+   tiny_op(0x8d, 0x2007);
+   tiny[tiny_pos++] = 0x88;         /* dey */
+   tiny_op(0xd0, 0x100 + round - tiny_pos - 2);
+   tiny_loop(tiny_pos);
+
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   ram   = (const uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   for (loops = 0; loops < 20; loops++)
+      core.run();
+   loops = ram[6] | (ram[7] << 8);
+   stop();
+
+   return loops >= 128 * 11 && loops <= 128 * 15;
+}
+
 static void put_32(uint8_t *out, uint32_t v)
 {
    out[0] = (uint8_t)v;
@@ -967,6 +1029,8 @@ static int run_checks(void)
    failed += report("interrupt after a branch below address 0",
          check_branch_below_0());
    failed += report("timer while the VDC is read", check_timer());
+   failed += report("interrupt at the end of a transfer in VRAM",
+         check_transfer());
    failed += report("battery RAM of the Tsushin Booster",
          check_battery_ram());
    failed += report("McGenjin cartridge", check_mcgenjin());

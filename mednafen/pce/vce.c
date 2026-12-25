@@ -96,6 +96,7 @@ static struct
    bool hblank;
    bool vblank;
    bool NeedSLReset;
+   bool waiting;                /* The CPU, for a VDC */
 
    uint8_t CR;                  /* Control Register */
    uint8_t dot_clock;           /* 5, 7 or 10 MHz for 0, 1 or 2 and 3 */
@@ -138,10 +139,41 @@ static int32_t calc_next_event(void)
    return (next_event < 1) ? 1 : next_event;
 }
 
+/* The CPU has to stop for the VDCs only where that can interrupt it, and at the
+ * start of a line. Any access brings them up to date first. */
+static int32_t calc_next_irq(void)
+{
+   int32_t next = vce.hblank_counter + (vce.hblank ? 0 : 237);
+   int32_t dots = VDC_QuietTime(&VDC[0]);
+
+   if (vce.sgfx)
+   {
+      const int32_t other = VDC_QuietTime(&VDC[1]);
+
+      if (dots > other)
+         dots = other;
+   }
+
+   dots = dots * vce.dot_clock_ratio - vce.clock_divider;
+
+   if (next > dots)
+      next = dots;
+   if (next > vce.vblank_counter)
+      next = vce.vblank_counter;
+   if (next > vce.cd_event)
+      next = vce.cd_event;
+
+   return (next < 1) ? 1 : next;
+}
+
+/* An access can go through at any change in the VDCs, so these all count while
+ * the CPU waits for one. */
 int VCE_WaitState(void)
 {
-   int ret       = 1;
-   int32_t steal = calc_next_event();
+   int ret                   = 1;
+   const int32_t next_event  = calc_next_event();
+   const int32_t time_behind = HuCPU.timestamp - vce.last_ts;
+   int32_t steal             = next_event;
 
    if (steal > WAIT_LIMIT - vce.ws_counter)
    {
@@ -151,7 +183,10 @@ int VCE_WaitState(void)
 
    if (steal > 0)
    {
+      HuC6280_SetEvent(next_event - time_behind);
+      vce.waiting     = true;
       HuC6280_StealCycles(steal);
+      vce.waiting     = false;
       vce.ws_counter += steal;
    }
 
@@ -485,7 +520,7 @@ static void start_line(void)
    }
 }
 
-static int32_t MDFN_FASTCALL sync_to(const int32_t timestamp)
+static void sync_to(const int32_t timestamp)
 {
    int32_t clocks = timestamp - vce.last_ts;
 
@@ -555,13 +590,18 @@ static int32_t MDFN_FASTCALL sync_to(const int32_t timestamp)
    }
 
    vce.last_ts = timestamp;
+}
 
-   return calc_next_event();
+static int32_t MDFN_FASTCALL run_event(const int32_t timestamp)
+{
+   sync_to(timestamp);
+
+   return vce.waiting ? calc_next_event() : calc_next_irq();
 }
 
 bool VCE_RunPartial(void)
 {
-   HuCPU.EventHandler = sync_to;
+   HuCPU.EventHandler = run_event;
 
    if (!PCE_IsCD)
       vce.cd_event    = 0x3FFFFFFF;
@@ -572,7 +612,8 @@ bool VCE_RunPartial(void)
    if (PCE_IsCD)
       VCE_SetCDEvent(PCECD_Run(HuCPU.timestamp));
 
-   HuC6280_SetEvent(sync_to(HuCPU.timestamp));
+   sync_to(HuCPU.timestamp);
+   HuC6280_SetEvent(calc_next_event());
 
    return vce.FrameDone;
 }
@@ -589,7 +630,7 @@ void VCE_SetCDEvent(int32_t cycles)
    const int32_t time_behind = HuCPU.timestamp - vce.last_ts;
 
    vce.cd_event = cycles + time_behind;
-   HuC6280_SetEvent(calc_next_event() - time_behind);
+   HuC6280_SetEvent(calc_next_irq() - time_behind);
 }
 
 /* The first color of a palette is that of the background's or the sprites'
@@ -690,7 +731,7 @@ uint8_t VCE_Read(uint32_t A)
          break;
    }
 
-   HuC6280_SetEvent(calc_next_event());
+   HuC6280_SetEvent(calc_next_irq());
 
    return ret;
 }
@@ -733,7 +774,7 @@ void VCE_Write(uint32_t A, uint8_t V)
          break;
    }
 
-   HuC6280_SetEvent(calc_next_event());
+   HuC6280_SetEvent(calc_next_irq());
 }
 
 uint8_t VCE_ReadVDC(uint32_t A)
@@ -759,9 +800,18 @@ uint8_t VCE_ReadVDC(uint32_t A)
    else
       ret = VDC_Read(&VDC[(A >> 4) & 1], A);
 
-   HuC6280_SetEvent(calc_next_event());
+   HuC6280_SetEvent(calc_next_irq());
 
    return ret;
+}
+
+static void write_vdc(unsigned chip, uint32_t A, uint8_t V)
+{
+   VDC_Write(&VDC[chip], A, V);
+
+   /* A transfer that was asked for can end before anything else happens. */
+   if (VDC[chip].DMAPending)
+      vce.child_event[chip] = VDC_NextEvent(&VDC[chip]);
 }
 
 void VCE_WriteVDC(uint32_t A, uint8_t V)
@@ -769,7 +819,7 @@ void VCE_WriteVDC(uint32_t A, uint8_t V)
    sync_to(HuCPU.timestamp);
 
    if (!vce.sgfx)
-      VDC_Write(&VDC[0], A, V);
+      write_vdc(0, A, V);
    else
    {
       if (A >> 31)
@@ -799,12 +849,12 @@ void VCE_WriteVDC(uint32_t A, uint8_t V)
 
          default:
             if (!(A & 0x8))
-               VDC_Write(&VDC[(A >> 4) & 1], A, V);
+               write_vdc((A >> 4) & 1, A, V);
             break;
       }
    }
 
-   HuC6280_SetEvent(calc_next_event());
+   HuC6280_SetEvent(calc_next_irq());
 }
 
 void VCE_SetVDCUnlimitedSprites(bool nospritelimit)

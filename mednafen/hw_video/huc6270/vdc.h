@@ -130,8 +130,14 @@ int32_t VDC_VSync(vdc_t *vdc, bool vb);
 int32_t VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch, bool skip,
       VDC_Span *span);
 
-/* Neither has an influence on the time of the next event, but through
- * VCE_WaitState(). */
+/* How many dots there are at least until it may raise an interrupt, unless a
+ * register is written or it gets a sync signal */
+int32_t VDC_QuietTime(const vdc_t *vdc);
+
+/* The clocks to the next event, which only a write to a chip with DMAPending
+ * set can change */
+int32_t VDC_NextEvent(const vdc_t *vdc);
+
 void VDC_Write(vdc_t *vdc, uint32_t A, uint8_t V);
 uint8_t VDC_Read(vdc_t *vdc, uint32_t A);
 

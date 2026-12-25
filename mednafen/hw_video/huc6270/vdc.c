@@ -125,7 +125,20 @@ static void raise_irq(vdc_t *vdc, uint8_t which)
    VCE_IRQChanged();
 }
 
-static int32_t calc_next_event(const vdc_t *vdc)
+/* Whether a transfer from VRAM to VRAM starts with the next dot */
+static bool dma_starts(const vdc_t *vdc)
+{
+   if (!vdc->DMAPending)
+      return false;
+
+   /* See test_sat_dma() */
+   if (vdc->NeedSATDMATest && vdc->VPhase != VPHASE_VDW)
+      return !vdc->SATBPending && !(vdc->DCR & 0x10);
+
+   return vdc->burst_mode;
+}
+
+int32_t VDC_NextEvent(const vdc_t *vdc)
 {
    int32_t next_event = vdc->HPhaseCounter;
 
@@ -143,6 +156,8 @@ static int32_t calc_next_event(const vdc_t *vdc)
       if (done < next_event)
          next_event = done;
    }
+   else if (dma_starts(vdc) && (vdc->LENR + 1) * 4 < next_event)
+      next_event = (vdc->LENR + 1) * 4;
 
    return next_event;
 }
@@ -450,7 +465,7 @@ int32_t VDC_HSync(vdc_t *vdc, bool hb)
    if (vdc->CR & 0x30)
    {
       vdc->in_exhsync = false;
-      return calc_next_event(vdc);
+      return VDC_NextEvent(vdc);
    }
 
    vdc->in_exhsync = hb;
@@ -467,7 +482,7 @@ int32_t VDC_HSync(vdc_t *vdc, bool hb)
       vdc->pixel_copy_count = 0;
    }
 
-   return calc_next_event(vdc);
+   return VDC_NextEvent(vdc);
 }
 
 int32_t VDC_VSync(vdc_t *vdc, bool vb)
@@ -475,7 +490,7 @@ int32_t VDC_VSync(vdc_t *vdc, bool vb)
    if (vdc->CR & 0x20)
    {
       vdc->in_exvsync = false;
-      return calc_next_event(vdc);
+      return VDC_NextEvent(vdc);
    }
 
    vdc->in_exvsync = vb;
@@ -489,7 +504,62 @@ int32_t VDC_VSync(vdc_t *vdc, bool vb)
       vdc->VPhaseCounter = vdc->VSW_cache + 1;
    }
 
-   return calc_next_event(vdc);
+   return VDC_NextEvent(vdc);
+}
+
+int32_t VDC_QuietTime(const vdc_t *vdc)
+{
+   int32_t time      = vdc->HPhaseCounter;
+   int32_t hdw       = vdc->HDW_cache;
+   const bool in_vdw = vdc->VPhase == VPHASE_VDW;
+
+   /* The end of a transfer can interrupt. One may also be about to start. */
+   if (     vdc->DMARunning
+         || vdc->sat_dma_counter > 0
+         || (vdc->NeedSATDMATest && !in_vdw)
+         || dma_starts(vdc))
+      return VDC_NextEvent(vdc);
+
+   /* Up to where the line is shown */
+   switch (vdc->HPhase)
+   {
+      case HPHASE_HDW_FINAL:
+         time += (vdc->HDE_cache + 1) * 8;
+         /* fall through */
+      case HPHASE_HDE:
+         time += (vdc->HSW_cache + 1) * 8;
+         /* fall through */
+      case HPHASE_HSW:
+         /* A new line can start there, if that did not happen before. */
+         if (vdc->NeedRCRInc)
+            return vdc->HPhaseCounter;
+         hdw   = vdc->HDR & 0x7F;
+         time += (((vdc->HSR >> 8) & 0x7F) + 1) * 8;
+         break;
+
+      case HPHASE_HDS:
+         time += time_to_bxr_latch(vdc);
+         /* fall through */
+      case HPHASE_HDS_PART2:
+         time += (vdc->HDS_cache + 1) * 8 - time_to_byr_latch(vdc)
+            - time_to_bxr_latch(vdc);
+         break;
+
+      case HPHASE_HDS_PART3:
+         break;
+
+      default:
+         return time;
+   }
+
+   /* The vertical blank starts there, and the sprites are drawn. */
+   if (in_vdw ? (!vdc->burst_mode && (vdc->CR & 0x01))
+         : (vdc->NeedVBIRQTest && (vdc->CR & 0x08)))
+      return time;
+
+   /* And up to the start of the next line */
+   hdw = (hdw + 1) * 8 - CYCLES_RCR_TO_END;
+   return (hdw > 0) ? time + hdw : time;
 }
 
 static void draw_bg(vdc_t *vdc, uint16_t *target)
@@ -836,7 +906,7 @@ int32_t VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch, bool skip,
       clocks -= chunk;
    }
 
-   return calc_next_event(vdc);
+   return VDC_NextEvent(vdc);
 }
 
 /* Until the last access to VRAM has gone through */
@@ -1024,7 +1094,7 @@ int32_t VDC_Reset(vdc_t *vdc)
    vdc->HPhaseCounter       = 1;
    vdc->VPhaseCounter       = 1;
 
-   return calc_next_event(vdc);
+   return VDC_NextEvent(vdc);
 }
 
 static void pack_sprites(const vdc_t *vdc, uint8_t *p)
