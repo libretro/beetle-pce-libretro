@@ -31,8 +31,6 @@
 
 extern std::string retro_base_directory;
 
-HuC6280 HuCPU;
-
 VCE *vce = NULL;
 
 static PCE_PSG *psg = NULL;
@@ -56,82 +54,82 @@ bool PCE_IsSGX(void)
 uint8 BaseRAM[32768]; // 8KB for PCE, 32KB for Super Grafx
 
 // How the banks that cheats override reads of are read otherwise
-static HuC6280::readfunc NonCheatPCERead[0x100];
+static huc6280_read_t NonCheatPCERead[0x100];
 static uint8 *NonCheatFastRead[0x100];
 static bool CheatBank[0x100];
 
-static DECLFR(PCEBusRead)
+static uint8 MDFN_FASTCALL PCEBusRead(uint32 A)
 {
 	return(0xFF);
 }
 
-static DECLFW(PCENullWrite)
+static void MDFN_FASTCALL PCENullWrite(uint32 A, uint8 V)
 {
 }
 
-static DECLFR(BaseRAMReadSGX)
+static uint8 MDFN_FASTCALL BaseRAMReadSGX(uint32 A)
 {
 	return(BaseRAM[A & 0x7FFF]);
 }
 
-static DECLFW(BaseRAMWriteSGX)
+static void MDFN_FASTCALL BaseRAMWriteSGX(uint32 A, uint8 V)
 {
 	BaseRAM[A & 0x7FFF] = V;
 }
 
-static DECLFR(BaseRAMRead)
+static uint8 MDFN_FASTCALL BaseRAMRead(uint32 A)
 {
 	return(BaseRAM[A & 0x1FFF]);
 }
 
-static DECLFW(BaseRAMWrite)
+static void MDFN_FASTCALL BaseRAMWrite(uint32 A, uint8 V)
 {
 	BaseRAM[A & 0x1FFF] = V;
 }
 
-static DECLFR(IORead)
+static uint8 MDFN_FASTCALL IORead(uint32 A)
 {
 	A &= 0x1FFF;
 
 	switch(A & 0x1c00)
 	{
 		case 0x0000:
-			HuCPU.StealCycle(); 
+			HuC6280_StealCycles(1);
 			return(vce->ReadVDC(A));
 
 		case 0x0400:
-			HuCPU.StealCycle(); 
+			HuC6280_StealCycles(1);
 			return(vce->Read(A));
 
 		case 0x0800:
-			if(HuCPU.InBlockMove())
+			if(HuCPU.in_block_move)
 				return(0);
-			return(HuCPU.GetIODataBuffer());
+			return(HuCPU.IODataBuffer);
 
 		case 0x0c00:
-			if(HuCPU.InBlockMove())
+			if(HuCPU.in_block_move)
 				return(0);
 			{
-				uint8 ret = HuCPU.TimerRead(A, 0);
-				HuCPU.SetIODataBuffer(ret);
+				uint8 ret = HuC6280_TimerRead();
+				HuCPU.IODataBuffer = ret;
 				return(ret);
 			}
 
 		case 0x1000:
-			if(HuCPU.InBlockMove())
+			if(HuCPU.in_block_move)
 				return(0);
 			{
 				uint8 ret = INPUT_Read() | (PCE_IsCD ? 0 : 0x80);
-				HuCPU.SetIODataBuffer(ret);
+				HuCPU.IODataBuffer = ret;
 				return(ret);
 			}
 
 		case 0x1400:
-			if(HuCPU.InBlockMove())
+			if(HuCPU.in_block_move)
 				return(0);
 			{
-				uint8 ret = HuCPU.IRQStatusRead(A, 0);
-				HuCPU.SetIODataBuffer(ret);
+				uint8 ret = HuC6280_IRQStatusRead(A);
+				HuCPU.IODataBuffer = ret;
 				return(ret);
 			}
 
@@ -152,7 +150,7 @@ static DECLFR(IORead)
 				int32 next_cd_event;
 				uint8 ret;
 
-				ret = PCECD_Read(HuCPU.Timestamp(), A, &next_cd_event);
+				ret = PCECD_Read(HuCPU.timestamp, A, &next_cd_event);
 
 				vce->SetCDEvent(next_cd_event);
 
@@ -166,38 +164,38 @@ static DECLFR(IORead)
 	return(0xFF);
 }
 
-static DECLFW(IOWrite)
+static void MDFN_FASTCALL IOWrite(uint32 A, uint8 V)
 {
 	switch(A & 0x1c00)
 	{
 		case 0x0000:
-			HuCPU.StealCycle();
+			HuC6280_StealCycles(1);
 			vce->WriteVDC(A & 0x80001FFF, V);
 			break;
 
 		case 0x0400:
-			HuCPU.StealCycle(); 
+			HuC6280_StealCycles(1);
 			vce->Write(A & 0x1FFF, V);
 			break;
 
 		case 0x0800:
-			HuCPU.SetIODataBuffer(V); 
-			psg->Write(HuCPU.Timestamp() / 3, A & 0x1FFF, V);
+			HuCPU.IODataBuffer = V;
+			psg->Write(HuCPU.timestamp / 3, A & 0x1FFF, V);
 			break;
 
 		case 0x0c00:
-			HuCPU.SetIODataBuffer(V);
-			HuCPU.TimerWrite(A & 0x1FFF, V);
+			HuCPU.IODataBuffer = V;
+			HuC6280_TimerWrite(A & 0x1FFF, V);
 			break;
 
 		case 0x1000:
-			HuCPU.SetIODataBuffer(V);
-			INPUT_Write(HuCPU.Timestamp(), V);
+			HuCPU.IODataBuffer = V;
+			INPUT_Write(HuCPU.timestamp, V);
 			break;
 
 		case 0x1400:
-			HuCPU.SetIODataBuffer(V);
-			HuCPU.IRQStatusWrite(A & 0x1FFF, V);
+			HuCPU.IODataBuffer = V;
+			HuC6280_IRQStatusWrite(A & 0x1FFF, V);
 			break;
 
 		case 0x1800:
@@ -211,7 +209,7 @@ static DECLFW(IOWrite)
 			}
 			else
 			{
-				int32 next_cd_event = PCECD_Write(HuCPU.Timestamp(), A & 0x1FFF, V);
+				int32 next_cd_event = PCECD_Write(HuCPU.timestamp, A & 0x1FFF, V);
 
 				vce->SetCDEvent(next_cd_event);
 			}
@@ -226,9 +224,9 @@ static DECLFW(IOWrite)
 static void PCECDIRQCB(bool asserted)
 {
 	if(asserted)
-		HuCPU.IRQBegin(HuC6280::IQIRQ2);
+		HuCPU.IRQlow |= HUC6280_IRQ2;
 	else
-		HuCPU.IRQEnd(HuC6280::IQIRQ2);
+		HuCPU.IRQlow &= ~HUC6280_IRQ2;
 }
 
 static int LoadCommon(void);
@@ -316,14 +314,14 @@ static MDFN_COLD bool LoadCommonPre(bool with_cd)
 	// FIXME:  Make these globals less global!
 	PCE_ACEnabled = setting_pce_arcadecard;
 
-	HuCPU.Init(0);
+	HuC6280_Init();
 
 	for(int x = 0; x < 0x100; x++)
 	{
-		HuCPU.SetFastRead(x, NULL);
-		HuCPU.SetFastWrite(x, NULL);
-		HuCPU.SetReadHandler(x, PCEBusRead);
-		HuCPU.SetWriteHandler(x, PCENullWrite);
+		HuCPU.FastMap[x] = NULL;
+		HuCPU.FastMapW[x] = NULL;
+		HuCPU.ReadMap[x] = PCEBusRead;
+		HuCPU.WriteMap[x] = PCENullWrite;
 	}
 
 	memset(CheatBank, 0, sizeof(CheatBank));
@@ -340,17 +338,17 @@ static MDFN_COLD int LoadCommon(void)
 
 	for(i = 0xF8; i < 0xFC; i++)
 	{
-		HuCPU.SetReadHandler(i, IsSGX ? BaseRAMReadSGX : BaseRAMRead);
-		HuCPU.SetWriteHandler(i, IsSGX ? BaseRAMWriteSGX : BaseRAMWrite);
+		HuCPU.ReadMap[i] = IsSGX ? BaseRAMReadSGX : BaseRAMRead;
+		HuCPU.WriteMap[i] = IsSGX ? BaseRAMWriteSGX : BaseRAMWrite;
 
-		HuCPU.SetFastRead(i, BaseRAM + (IsSGX ? (i & 0x3) * 8192 : 0));
-		HuCPU.SetFastWrite(i, BaseRAM + (IsSGX ? (i & 0x3) * 8192 : 0));
+		HuCPU.FastMap[i] = BaseRAM + (IsSGX ? (i & 0x3) * 8192 : 0);
+		HuCPU.FastMapW[i] = BaseRAM + (IsSGX ? (i & 0x3) * 8192 : 0);
 	}
 
-	HuCPU.SetReadHandler(0xFF, IORead);
-	HuCPU.SetWriteHandler(0xFF, IOWrite);
+	HuCPU.ReadMap[0xFF] = IORead;
+	HuCPU.WriteMap[0xFF] = IOWrite;
 	
-	HuCPU.SetOverclock(setting_pce_overclocked);
+	HuC6280_SetOverclock(setting_pce_overclocked);
 
 	int psgrevision = setting_pce_psgrevision;
 
@@ -498,7 +496,7 @@ MDFN_COLD void PCE_CloseGame(void)
 }
 
 // RAM takes the value itself, every frame. Anything else is overridden where it is read, by the last cheat for it.
-static DECLFR(CheatReadFunc)
+static uint8 MDFN_FASTCALL CheatReadFunc(uint32 A)
 {
 	size_t i;
 	const cheat_patch_t *patches = cheats_get(&i);
@@ -519,7 +517,7 @@ static void ApplyRAMCheats(void)
 
 	for(i = 0; i < count; i++)
 	{
-		uint8 *ram = HuCPU.GetFastWrite(patches[i].addr >> 13);
+		uint8 *ram = HuCPU.FastMapW[patches[i].addr >> 13];
 
 		if(ram)
 			ram[patches[i].addr & 0x1FFF] = patches[i].value;
@@ -539,8 +537,8 @@ void PCE_CheatsChanged(void)
 	{
 		if(CheatBank[i])
 		{
-			HuCPU.SetReadHandler(i, NonCheatPCERead[i]);
-			HuCPU.SetFastRead(i, NonCheatFastRead[i]);
+			HuCPU.ReadMap[i] = NonCheatPCERead[i];
+			HuCPU.FastMap[i] = NonCheatFastRead[i];
 			CheatBank[i] = false;
 		}
 	}
@@ -549,30 +547,30 @@ void PCE_CheatsChanged(void)
 	{
 		const unsigned bank = patches[i].addr >> 13;
 
-		if(CheatBank[bank] || HuCPU.GetFastWrite(bank))
+		if(CheatBank[bank] || HuCPU.FastMapW[bank])
 			continue;
 
-		NonCheatPCERead[bank] = HuCPU.GetReadHandler(bank);
-		NonCheatFastRead[bank] = HuCPU.GetFastRead(bank);
-		HuCPU.SetReadHandler(bank, CheatReadFunc);
-		HuCPU.SetFastRead(bank, NULL);
+		NonCheatPCERead[bank] = HuCPU.ReadMap[bank];
+		NonCheatFastRead[bank] = HuCPU.FastMap[bank];
+		HuCPU.ReadMap[bank] = CheatReadFunc;
+		HuCPU.FastMap[bank] = NULL;
 		CheatBank[bank] = true;
 	}
 
-	HuCPU.FlushMPRCache();
+	HuC6280_FlushMPRCache();
 }
 
 // Moves every clock so that the CPU's stands at base, once all have caught up with it.
 static void SetClockBase(uint32 base)
 {
-	INPUT_AdjustTS((int32)base - (int32)HuCPU.Timestamp());	// Careful with this!
+	INPUT_AdjustTS((int32)base - (int32)HuCPU.timestamp);	// Careful with this!
 	psg->ResetTS(base / 3);
 
 	if(PCE_IsCD)
 		PCECD_ResetTS(base);
 
 	vce->ResetTS(base);
-	HuCPU.SyncAndResetTimestamp(base);
+	HuC6280_SyncAndResetTimestamp(base);
 }
 
 static EmulateSpecStruct *es;
@@ -594,13 +592,13 @@ void Emulate(EmulateSpecStruct *espec)
 
 	do
 	{
-		assert(HuCPU.Timestamp() < 12);
+		assert(HuCPU.timestamp < 12);
 
 		INPUT_Frame(start_frame);
 
 		rp_rv = vce->RunPartial();
 
-		const uint32 end_timestamp = HuCPU.Timestamp();
+		const uint32 end_timestamp = HuCPU.timestamp;
 		const uint32 end_timestamp_div12 = end_timestamp / 12;
 		const uint32 end_timestamp_mod12 = end_timestamp % 12;
 
@@ -625,7 +623,7 @@ void Emulate(EmulateSpecStruct *espec)
 
 int StateAction(StateMem *sm, int load, int data_only)
 {
-	uint32 clock_base = HuCPU.Timestamp();	// What is left of a sound sample at the end of a frame
+	uint32 clock_base = HuCPU.timestamp;	// What is left of a sound sample at the end of a frame
 	SFORMAT StateRegs[] =
 	{
 		SFARRAY(BaseRAM, IsSGX ? 32768 : 8192),
@@ -637,10 +635,10 @@ int StateAction(StateMem *sm, int load, int data_only)
 
 	int ret = MDFNSS_StateAction(sm, load, data_only, StateRegs, "MAIN", false);
 
-	ret &= HuCPU.StateAction(sm, load, data_only);
+	ret &= HuC6280_StateAction(sm, load, data_only);
 	ret &= vce->StateAction(sm, load, data_only);
 	ret &= psg->StateAction(sm, load, data_only);
-	ret &= INPUT_StateAction(sm, HuCPU.Timestamp(), load, data_only);
+	ret &= INPUT_StateAction(sm, HuCPU.timestamp, load, data_only);
 	ret &= HuC_StateAction(sm, load, data_only);
 
 	if(load)
@@ -653,9 +651,9 @@ void PCE_Power(void)
 {
 	memset(BaseRAM, 0x00, sizeof(BaseRAM));
 
-	HuCPU.Power();
+	HuC6280_Power();
 	PCE_TimestampBase = 0;	// FIXME, move to init.
-	const int32 timestamp = HuCPU.Timestamp();
+	const int32 timestamp = HuCPU.timestamp;
 
 	vce->Reset(timestamp);
 	psg->Power(timestamp / 3);
@@ -693,7 +691,7 @@ void SettingsChanged(void)
 	if(PCE_IsCD)
 		SetCDSettings();
 
-	HuCPU.SetOverclock(setting_pce_overclocked);
+	HuC6280_SetOverclock(setting_pce_overclocked);
 
 	vce->SetVDCUnlimitedSprites(setting_pce_nospritelimit);
 	vce->SetShowHorizOS(setting_pce_h_overscan);

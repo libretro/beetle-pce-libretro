@@ -711,6 +711,43 @@ static int check_first_disc(void)
    return ok;
 }
 
+/* The timer's interrupt comes right after a branch to before $0000, which is
+ * where the first bank of the ROM is mapped as well. */
+static int check_branch_below_0(void)
+{
+   const uint8_t *ram;
+   size_t handler;
+   int ok;
+
+   tiny_begin();
+   tiny_op(0xa9, 0xff);
+   tiny_op(0x53, 0x08);             /* tam #$08 */
+   tiny_op(0xa9, 0x01);
+   tiny_op(0x8d, 0x6c01);           /* The timer is on */
+   tiny_op(0x88, 0xd0);             /* dey, bne to it */
+   tiny[tiny_pos++] = 0xfd;
+   tiny_op(0x4c, (unsigned)tiny_pos + 3);
+   tiny[tiny_pos++] = 0x00;         /* jmp to the next, from $0000 on */
+   tiny[tiny_pos++] = 0x58;         /* cli */
+   tiny_op(0x80, 0x80);             /* bra */
+
+   handler          = tiny_pos;
+   tiny_op(0xa9, 0x3c);
+   tiny_op(0x8d, 0x2005);
+   tiny_loop(tiny_pos);
+   tiny[0x1ffa]     = (uint8_t)handler;
+   tiny[0x1ffb]     = 0xe0;
+
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   ram = (const uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   core.run();
+   core.run();
+   ok  = ram[5] == 0x3c;
+   stop();
+   return ok;
+}
+
 static void put_32(uint8_t *out, uint32_t v)
 {
    out[0] = (uint8_t)v;
@@ -837,6 +874,8 @@ static int run_checks(void)
 
    failed += report("SuperGrafx by extension", check_supergrafx());
    failed += report("cheats", check_cheats());
+   failed += report("interrupt after a branch below address 0",
+         check_branch_below_0());
    failed += report("battery RAM of the Tsushin Booster",
          check_battery_ram());
    failed += report("McGenjin cartridge", check_mcgenjin());

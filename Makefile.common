@@ -27,16 +27,10 @@ endif
 ifneq ($(HAVE_GRIFFIN), 1)
     SOURCES_CXX += \
 		$(CORE_DIR)/libretro.cpp \
-		$(CORE_EMU_DIR)/huc6280.cpp \
-		$(CORE_EMU_DIR)/huc.cpp \
 		$(CORE_EMU_DIR)/pce.cpp \
 		$(CORE_EMU_DIR)/vce.cpp \
 		$(MEDNAFEN_DIR)/hw_sound/pce_psg/pce_psg.cpp \
 		$(MEDNAFEN_DIR)/hw_video/huc6270/vdc.cpp
-endif
-
-ifeq ($(HAVE_HES), 1)
-	SOURCES_CXX += $(CORE_EMU_DIR)/hes.cpp
 endif
 
 ifeq ($(NEED_DEINTERLACER), 1)
@@ -53,10 +47,6 @@ endif
 
 ifeq ($(NEED_BPP), 32)
 	FLAGS += -DWANT_32BPP
-endif
-
-ifeq ($(NO_COMPUTED_GOTO), 1)
-	FLAGS += -DNO_COMPUTED_GOTO
 endif
 
 ifeq ($(NEED_STEREO_SOUND), 1)
@@ -104,6 +94,8 @@ SOURCES_C += \
 ifneq ($(HAVE_GRIFFIN), 1)
 	SOURCES_C += \
 		$(CORE_EMU_DIR)/cheats.c \
+		$(CORE_EMU_DIR)/huc.c \
+		$(CORE_EMU_DIR)/huc6280.c \
 		$(CORE_EMU_DIR)/input.c \
 		$(CORE_EMU_DIR)/mcgenjin.c \
 		$(CORE_EMU_DIR)/pcecd.c \

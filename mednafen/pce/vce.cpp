@@ -89,7 +89,7 @@ bool VCE::WS_Hook(int32 vdc_cycles)
 
 	if(to_steal > 0)
 	{
-		HuCPU.StealCycles(to_steal);
+		HuC6280_StealCycles(to_steal);
 		ws_counter += to_steal;
 	}
 
@@ -172,9 +172,9 @@ void VCE::IRQChangeCheck(void)
 	irqtmp |= vdc[chip].PeekIRQ();
 
 	if(irqtmp)
-		HuCPU.IRQBegin(HuC6280::IQIRQ1);
+		HuCPU.IRQlow |= HUC6280_IRQ1;
 	else
-		HuCPU.IRQEnd(HuC6280::IQIRQ1);
+		HuCPU.IRQlow &= ~HUC6280_IRQ1;
 }
 
 void VCE::SetShowHorizOS(bool show)
@@ -322,15 +322,15 @@ void VCE::StartFrame(MDFN_Surface *surface, MDFN_Rect *DisplayRect, int skip)
 
 bool VCE::RunPartial(void)
 {
-	HuCPU.SetEventHandler(Sync);
+	HuCPU.EventHandler = Sync;
 
 	if(!PCE_IsCD)
 		cd_event = 0x3FFFFFFF;
 
 	ws_counter = 0;
-	HuCPU.Run();
+	HuC6280_Run();
 
-	Update(HuCPU.Timestamp());
+	Update(HuCPU.timestamp);
 
 	return(FrameDone);
 }
@@ -340,7 +340,7 @@ void VCE::Update(const int32 timestamp)
 	if(PCE_IsCD)
 		SetCDEvent(PCECD_Run(timestamp));
 
-	HuCPU.SetEvent(Sync(timestamp));
+	HuC6280_SetEvent(Sync(timestamp));
 }
 
 int32 INLINE VCE::CalcNextEvent(void)
@@ -616,7 +616,7 @@ void INLINE VCE::SyncSub(int32 clocks)
 					FrameDone = true;
 
 				if((scanline == 14 + max_T<uint32>(240, scanline_end + 1)) || (scanline == 123))
-					HuCPU.Exit();
+					HuCPU.IRQlow |= HUC6280_EXIT;
 
 				scanline_out_ptr = &fb[(scanline % 263) * pitch32];
 
@@ -676,7 +676,7 @@ void INLINE VCE::SyncSub(int32 clocks)
 	}
 }
 
-// If we ignore the return value of Sync(), we must do "HuCPU.SetEvent(CalcNextEvent());"
+// If we ignore the return value of Sync(), we must do "HuC6280_SetEvent(CalcNextEvent());"
 // before the function(read/write functions) that called Sync() return!
 int32 INLINE VCE::SyncReal(const int32 timestamp)
 {
@@ -723,12 +723,12 @@ static int32 MDFN_FASTCALL NO_INLINE Sync(const int32 timestamp)
 // cd_event and the value to HuCPU.SetEvent by (HuCPU.timestamp - last_ts)
 void VCE::SetCDEvent(const int32 cycles)
 {
-	const int32 time_behind = HuCPU.Timestamp() - last_ts;
+	const int32 time_behind = HuCPU.timestamp - last_ts;
 
 	assert(time_behind >= 0);
 
 	cd_event = cycles + time_behind;
-	HuCPU.SetEvent(CalcNextEvent() - time_behind);
+	HuC6280_SetEvent(CalcNextEvent() - time_behind);
 }
 
 void VCE::FixPCache(int entry)
@@ -822,7 +822,7 @@ uint8 VCE::Read(uint32 A)
 {
 	uint8 ret = 0xFF;
 
-	Sync(HuCPU.Timestamp());
+	Sync(HuCPU.timestamp);
 
 	switch(A & 0x7)
 	{
@@ -838,14 +838,14 @@ uint8 VCE::Read(uint32 A)
 		break;
 	}
 
-	HuCPU.SetEvent(CalcNextEvent());
+	HuC6280_SetEvent(CalcNextEvent());
 
 	return(ret);
 }
 
 void VCE::Write(uint32 A, uint8 V)
 {
-	Sync(HuCPU.Timestamp());
+	Sync(HuCPU.timestamp);
 
 	switch(A&0x7)
 	{
@@ -880,14 +880,14 @@ void VCE::Write(uint32 A, uint8 V)
 		break;
 	}
 
-	HuCPU.SetEvent(CalcNextEvent());
+	HuC6280_SetEvent(CalcNextEvent());
 }
 
 uint8 VCE::ReadVDC(uint32 A)
 {
 	uint8 ret;
 
-	Sync(HuCPU.Timestamp());
+	Sync(HuCPU.timestamp);
 
 	if(!sgfx)
 	{
@@ -921,14 +921,14 @@ uint8 VCE::ReadVDC(uint32 A)
 		}
 	}
 
-	HuCPU.SetEvent(CalcNextEvent());
+	HuC6280_SetEvent(CalcNextEvent());
 
 	return(ret);
 }
 
 void VCE::WriteVDC(uint32 A, uint8 V)
 {
-	Sync(HuCPU.Timestamp());
+	Sync(HuCPU.timestamp);
 
 	if(!sgfx)
 	{
@@ -963,7 +963,7 @@ void VCE::WriteVDC(uint32 A, uint8 V)
 		}
 	}
 
-	HuCPU.SetEvent(CalcNextEvent());
+	HuC6280_SetEvent(CalcNextEvent());
 }
 
 int VCE::StateAction(StateMem *sm, const unsigned load, const bool data_only)
