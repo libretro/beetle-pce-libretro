@@ -25,6 +25,10 @@
 
 #define ACRAM_SIZE 0x200000
 
+#define BLOCK_SHIFT 16
+#define BLOCK_SIZE  (1 << BLOCK_SHIFT)
+#define BLOCKS      (ACRAM_SIZE / BLOCK_SIZE)
+
 typedef struct
 {
    uint32_t base;       /* 24 bits */
@@ -45,6 +49,32 @@ uint8_t *ACRAM;
 
 static ArcadeCard_t AC;
 static bool ACRAMUsed;          /* Or it is all zero */
+
+/* When each block was last written to, counted in states that say so. A block
+ * that has the same number in a state is the same there. Numbers are never
+ * used again, not for another game either. */
+static uint32_t written[BLOCKS];
+static uint32_t now = 1;
+
+static void write_ram(uint8_t *p, uint8_t V)
+{
+   ACRAMUsed                           = true;
+   written[(p - ACRAM) >> BLOCK_SHIFT] = now;
+   *p                                  = V;
+}
+
+static void set_all_written(void)
+{
+   unsigned i;
+   for (i = 0; i < BLOCKS; i++)
+      written[i] = now;
+}
+
+static void clear_ram(void)
+{
+   memset(ACRAM, 0, ACRAM_SIZE);
+   set_all_written();
+}
 
 /* The RAM at a port, which then moves on */
 static INLINE uint8_t *port_data(ACPort_t *port)
@@ -84,8 +114,7 @@ uint8_t MDFN_FASTCALL ArcadeCard_PhysRead(uint32_t A)
 
 void MDFN_FASTCALL ArcadeCard_PhysWrite(uint32_t A, uint8_t V)
 {
-   ACRAMUsed = true;
-   *port_data(&AC.ports[(A >> 13) & 0x3]) = V;
+   write_ram(port_data(&AC.ports[(A >> 13) & 0x3]), V);
 }
 
 uint8_t ArcadeCard_Read(uint32_t A)
@@ -144,8 +173,7 @@ void ArcadeCard_Write(uint32_t A, uint8_t V)
       {
          case 0x00:
          case 0x01:
-            ACRAMUsed = true;
-            *port_data(port) = V;
+            write_ram(port_data(port), V);
             break;
 
          case 0x02:
@@ -231,6 +259,7 @@ int ArcadeCard_Init(void)
    memset(&AC, 0, sizeof(AC));
    ACRAMUsed = false;
    ACRAM     = (uint8_t*)calloc(1, ACRAM_SIZE);
+   set_all_written();
    return ACRAM != NULL;
 }
 
@@ -243,8 +272,21 @@ void ArcadeCard_Free(void)
 void ArcadeCard_Power(void)
 {
    if (ACRAMUsed)
-      memset(ACRAM, 0, ACRAM_SIZE);
+      clear_ram();
    ACRAMUsed = false;
+}
+
+static void load_ram(const uint8_t *lent, const uint32_t *lent_written)
+{
+   unsigned i;
+
+   for (i = 0; i < BLOCKS; i++)
+   {
+      if (lent_written && lent_written[i] == written[i])
+         continue;
+      memcpy(ACRAM + i * BLOCK_SIZE, lent + i * BLOCK_SIZE, BLOCK_SIZE);
+      written[i] = lent_written ? lent_written[i] : now;
+   }
 }
 
 int ArcadeCard_StateAction(StateMem *sm, int load, int data_only)
@@ -254,6 +296,10 @@ int ArcadeCard_StateAction(StateMem *sm, int load, int data_only)
       SFVARN(AC.ports[n].offset, "AC[" #n "].offset"), \
       SFVARN(AC.ports[n].increment, "AC[" #n "].increment"), \
       SFVARN(AC.ports[n].control, "AC[" #n "].control")
+
+   static state_lend_t ram;
+   static uint32_t state_written[BLOCKS];
+   static uint8_t *owner;       /* Not that of a second instance */
 
    static SFORMAT UsedRegs[] =
    {
@@ -271,24 +317,55 @@ int ArcadeCard_StateAction(StateMem *sm, int load, int data_only)
       SFVARN(AC.shift_latch, "ACShift"),
       SFVARN(AC.rotate_bits, "ACRotateBits"),
 #define REG_RAM (4 * 4 + 3)
-      SFARRAYN(NULL, 0, "ACRAM"),
+      SFLENDN(ram, 0, "ACRAM"),
+      SFEND
+   };
+
+   /* Fits in what serialize_size() leaves for other controllers */
+   static SFORMAT WrittenRegs[] =
+   {
+      SFARRAYN(&owner, sizeof(owner), "Owner"),
+      SFARRAY32N(state_written, BLOCKS, "Written"),
       SFEND
    };
 
    const bool was_used = ACRAMUsed;
+   int ret;
 
    if (!MDFNSS_StateAction(sm, load, data_only, UsedRegs, "ArcadeCardUsed",
             false))
       return 0;
 
    if (load && was_used && !ACRAMUsed)
-      memset(ACRAM, 0, ACRAM_SIZE);
+      clear_ram();
 
-   StateRegs[REG_RAM].v    = ACRAM;
+   ram.v                   = ACRAM;
+   ram.lent                = NULL;
    StateRegs[REG_RAM].size = ACRAMUsed ? ACRAM_SIZE : 0;
 
-   return MDFNSS_StateAction(sm, load, data_only, StateRegs, "ArcadeCard",
+   ret = MDFNSS_StateAction(sm, load, data_only, StateRegs, "ArcadeCard",
          false);
+
+   owner = NULL;
+   if (ACRAMUsed && sm->same_instance)
+   {
+      if (load)
+         memset(state_written, 0, sizeof(state_written));
+      else
+      {
+         owner = ACRAM;
+         memcpy(state_written, written, sizeof(written));
+         now++;
+      }
+      if (!MDFNSS_StateAction(sm, load, data_only, WrittenRegs,
+               "ArcadeCardWritten", true))
+         owner = NULL;
+   }
+
+   if (ram.lent)
+      load_ram(ram.lent, owner == ACRAM ? state_written : NULL);
+
+   return ret;
 }
 
 size_t ArcadeCard_StateGrowth(void)

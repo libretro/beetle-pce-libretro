@@ -13,6 +13,7 @@ typedef struct
    uint32_t loc;
    uint32_t len;
    uint32_t capacity;   /* Bytes that may be written to data */
+   bool same_instance;  /* Only this core, as it is running now, loads it */
 } StateMem;
 
 int MDFNSS_SaveSM(StateMem *st);

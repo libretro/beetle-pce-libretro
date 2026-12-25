@@ -83,6 +83,7 @@ static int no_ext_info;
 static int offer_vfs;
 static int hide_frames;
 static int av_flags       = -1;     /* sent as they are, if set */
+static int state_context;           /* what states are for */
 static int16_t *record;             /* for the sound, if set */
 static int rewind_bench;
 static unsigned vfs_opens;
@@ -232,6 +233,10 @@ static bool RETRO_CALLCONV environment(unsigned cmd, void *data)
          return use_bitmasks ? true : false;
       case RETRO_ENVIRONMENT_SET_MESSAGE:
          messages++;
+         return true;
+      case RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT:
+         if (data)
+            *(int*)data = state_context;
          return true;
       case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
          if (av_flags >= 0)

@@ -646,6 +646,105 @@ static int swap_disc(unsigned index)
    return ok && drive.set_eject_state(false) && !drive.get_eject_state();
 }
 
+static const uint8_t *card_ram(const uint8_t *state, size_t size)
+{
+   size_t i;
+   for (i = 0; i + 0x200000 + 10 <= size; i++)
+      if (!memcmp(state + i, "\005ACRAM", 6))
+         return state + i + 10;
+   return NULL;
+}
+
+/* A frontend that runs ahead keeps some states and goes back and forth between
+ * them. Whatever is skipped, the RAM of the card is that of the state. */
+static int check_card_ram(void)
+{
+   enum { SLOTS = 4, STEPS = 400 };
+   uint8_t *slot[SLOTS], *live, *ram;
+   size_t loop, size;
+   unsigned i, port;
+   int full[SLOTS];
+   int ok = 1;
+
+   /* Writes $21 to block $20 of the card, if it is not zero */
+   tiny_begin();
+   tiny_op(0xa9, 0xff);
+   tiny_op(0x53, 0x01);             /* tam #$01 */
+   loop = tiny_pos;
+   tiny_op(0xa5, 0x20);
+   tiny_op(0xf0, 0xfc);             /* beq */
+   tiny_op(0x8d, 0x1a04);
+   tiny_op(0xa5, 0x21);
+   tiny_op(0x8d, 0x1a02);
+   tiny_op(0x8d, 0x1a00);
+   tiny_op(0xa9, 0x00);
+   tiny_op(0x85, 0x20);
+   tiny_loop(loop);
+   write_file(disc_bios, tiny, BANK);
+
+   if (!start(disc_cue, NULL, 0, "cue"))
+      return 0;
+   ram  = (uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   size = core.serialize_size();
+   live = (uint8_t*)malloc(size);
+   /* Every other device, so that a state is as large as it gets */
+   for (port = 0; port < 5; port++)
+      core.set_controller_port_device(port, port & 1
+            ? RETRO_DEVICE_KEYBOARD : RETRO_DEVICE_MOUSE);
+   core.run();
+   rng_state = 1;
+   for (i = 0; i < SLOTS; i++)
+   {
+      slot[i] = (uint8_t*)malloc(size);
+      full[i] = 0;
+   }
+
+   for (i = 0; i < STEPS && ok; i++)
+   {
+      const unsigned s   = rnd() % SLOTS;
+      const unsigned act = rnd() % 8;
+      const int same     = rnd() % 4 != 0;
+
+      if (act < 3)
+      {
+         ram[0x21] = (uint8_t)rnd();
+         ram[0x20] = (uint8_t)(0x20 | (rnd() % 32));
+         core.run();
+         continue;
+      }
+
+      av_flags      = same ? 7 : 3;
+      state_context = same ? RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_INSTANCE
+         : RETRO_SAVESTATE_CONTEXT_NORMAL;
+      if (act < 5)
+      {
+         ok      = core.serialize(slot[s], size);
+         full[s] = 1;
+      }
+      else if (act < 7 && full[s])
+      {
+         const uint8_t *a, *b;
+         ok            = core.unserialize(slot[s], size);
+         av_flags      = -1;
+         state_context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+         ok            = ok && core.serialize(live, size);
+         a             = card_ram(slot[s], size);
+         b             = card_ram(live, size);
+         ok            = ok && !a == !b && (!a || !memcmp(a, b, 0x200000));
+      }
+      else if (act == 7 && !(rnd() % 8))
+         core.reset();
+      av_flags      = -1;
+      state_context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+   }
+
+   for (i = 0; i < SLOTS; i++)
+      free(slot[i]);
+   free(live);
+   stop();
+   return ok;
+}
+
 static int check_disc_swap(void)
 {
    hashes_t a, b;
@@ -1179,6 +1278,7 @@ static int run_checks(void)
    failed += report("damaged states are refused",
          check_damaged_state(disc_cue, "cue"));
    failed += report("state size with the Arcade Card", check_state_size());
+   failed += report("RAM of the Arcade Card in states", check_card_ram());
    build_bios(1);
    write_bios();
    write_set();

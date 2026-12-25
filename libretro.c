@@ -1203,15 +1203,31 @@ size_t retro_serialize_size(void)
    return state_size;
 }
 
+/* A state that only ever comes back here, and soon */
+static bool is_fast_state(void)
+{
+   int av_enable = 0;
+   return environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable)
+      && (av_enable & RETRO_AV_ENABLE_FAST_SAVESTATES);
+}
+
+static bool is_same_instance(void)
+{
+   int context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+   return environ_cb(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT, &context)
+      && context == RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_INSTANCE;
+}
+
 bool retro_serialize(void *data, size_t size)
 {
    StateMem st;
-   int av_enable = 0;
+   const bool fast   = is_fast_state();
 
    st.data           = (uint8_t*)data;
    st.loc            = 0;
    st.len            = 0;
    st.capacity       = size;
+   st.same_instance  = fast && is_same_instance();
 
    if (!MDFNSS_SaveSM(&st))
       return false;
@@ -1223,9 +1239,8 @@ bool retro_serialize(void *data, size_t size)
       return false;
    }
 
-   /* A state that only ever comes back here is not compared to others */
-   if (     !environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable)
-         || !(av_enable & RETRO_AV_ENABLE_FAST_SAVESTATES))
+   /* It may be compared to others */
+   if (!fast)
       memset((uint8_t*)data + st.len, 0, size - st.len);
 
    return true;
@@ -1239,6 +1254,7 @@ bool retro_unserialize(const void *data, size_t size)
    st.loc            = 0;
    st.len            = size;
    st.capacity       = 0;
+   st.same_instance  = is_fast_state() && is_same_instance();
 
    return MDFNSS_LoadSM(&st);
 }
