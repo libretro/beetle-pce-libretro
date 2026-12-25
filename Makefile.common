@@ -81,13 +81,6 @@ endif
 
 ifneq ($(HAVE_GRIFFIN),1)
 	SOURCES_CXX += \
-		$(CDROM_DIR)/CDAccess.cpp \
-		$(CDROM_DIR)/CDAccess_Image.cpp \
-		$(CDROM_DIR)/CDAccess_CCD.cpp \
-		$(CDROM_DIR)/CDAFReader.cpp \
-		$(CDROM_DIR)/CDAFReader_Vorbis.cpp \
-		$(CDROM_DIR)/cdromif.cpp \
-		$(CDROM_DIR)/CDUtility.cpp \
 		$(CDROM_DIR)/scsicd.cpp
 endif
 FLAGS += -DNEED_CD
@@ -104,12 +97,15 @@ ifeq ($(HAVE_CHD), 1)
 		$(LIBRETRO_COMM_DIR)/encodings/encoding_deflate.c \
 		$(LIBRETRO_COMM_DIR)/encodings/encoding_huffman.c \
 		$(LIBRETRO_COMM_DIR)/encodings/encoding_rzstd.c \
-		$(LIBRETRO_COMM_DIR)/encodings/encoding_xxh64.c
-
-	SOURCES_CXX += $(CDROM_DIR)/CDAccess_CHD.cpp
+		$(LIBRETRO_COMM_DIR)/encodings/encoding_xxh64.c \
+		$(CDROM_DIR)/cd_image_chd.c
 endif
 
 SOURCES_C += \
+	$(CDROM_DIR)/CDUtility.c \
+	$(CDROM_DIR)/cd_image.c \
+	$(CDROM_DIR)/cd_image_ccd.c \
+	$(CDROM_DIR)/cd_image_cue.c \
 	$(CDROM_DIR)/disc_list.c \
 	$(CDROM_DIR)/sector_lec.c \
 	$(CDROM_DIR)/vorbis_file.c \
@@ -119,10 +115,6 @@ SOURCES_C += \
 ifneq ($(HAVE_GRIFFIN), 1)
 	SOURCES_CXX += \
 		$(MEDNAFEN_DIR)/settings.cpp \
-		$(MEDNAFEN_DIR)/general.cpp \
-		$(MEDNAFEN_DIR)/FileStream.cpp \
-		$(MEDNAFEN_DIR)/MemoryStream.cpp \
-		$(MEDNAFEN_DIR)/Stream.cpp \
 		$(MEDNAFEN_DIR)/state.cpp \
 		$(MEDNAFEN_DIR)/sound/okiadpcm.cpp
 

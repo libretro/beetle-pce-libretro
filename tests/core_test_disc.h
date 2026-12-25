@@ -573,7 +573,7 @@ static void write_wav_cue(const uint8_t *samples, size_t size)
    free(wav);
 }
 
-static void write_disc(unsigned seed)
+static void write_cue(int newline)
 {
    static const char cue[] =
       "FILE \"disc.bin\" BINARY\n"
@@ -583,6 +583,11 @@ static void write_disc(unsigned seed)
       "    INDEX 01 00:02:00\n"
       "  TRACK 03 AUDIO\n"
       "    INDEX 01 00:05:00\n";
+   write_file(disc_cue, cue, sizeof(cue) - (newline ? 1 : 2));
+}
+
+static void write_disc(unsigned seed)
+{
    size_t audio1 = (size_t)T1_SECTORS * 2352;
    size_t data   = (size_t)T2_SECTORS * 2048;
    size_t audio3 = (size_t)T3_SECTORS * 2352;
@@ -607,7 +612,7 @@ static void write_disc(unsigned seed)
       bin[i + 3] = (uint8_t)(r >> 8);
    }
    write_file(disc_bin, bin, size);
-   write_file(disc_cue, cue, sizeof(cue) - 1);
+   write_cue(1);
    write_file(disc_m3u, "disc.cue\n", 9);
    write_chd(bin);
    write_ogg_cue(bin, audio1 + data);

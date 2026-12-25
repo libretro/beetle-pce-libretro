@@ -1,6 +1,7 @@
 #ifndef __MDFN_ENDIAN_H
 #define __MDFN_ENDIAN_H
 
+#include <retro_inline.h>
 #include <stdio.h>
 #include <stdint.h>
 
@@ -26,7 +27,7 @@ void Endian_V_NE_to_LE(void *src, uint32_t bytesize);
 
 void FlipByteOrder(uint8_t *src, uint32_t count);
 
-// The following functions can encode/decode to unaligned addresses.
+/* The following functions can encode/decode to unaligned addresses. */
 
 static INLINE void MDFN_en16lsb(uint8_t *buf, uint16_t morp)
 {

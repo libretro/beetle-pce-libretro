@@ -804,6 +804,11 @@ static int run_checks(void)
    failed += report("disc to start with", check_first_disc());
    ok      = session(&a, disc_cue, "cue", 400);
    failed += report("cue/bin", ok);
+   write_cue(0);
+   ok      = session(&b, disc_cue, "cue", 400);
+   write_cue(1);
+   failed += report("cue sheet without a newline at the end",
+         ok && same(&a, &b));
    ok      = session(&b, disc_m3u, "m3u", 400);
    failed += report("m3u playlist", ok && same(&a, &b));
 

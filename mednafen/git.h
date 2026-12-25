@@ -81,6 +81,6 @@ static INLINE uint32 round_up_pow2(uint32 v)
 
 int StateAction(StateMem *sm, int load, int data_only);
 
-extern retro_log_printf_t log_cb;
+extern "C" retro_log_printf_t log_cb;
 
 #endif

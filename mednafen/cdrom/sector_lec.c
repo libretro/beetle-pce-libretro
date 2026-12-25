@@ -94,7 +94,7 @@ static uint32_t edc_calc(const uint8_t *p, const uint8_t *end)
    return crc;
 }
 
-static int edc_ok(const uint8_t *sector, int xa)
+int sector_lec_check(const uint8_t *sector, int xa)
 {
    const uint8_t *end = sector + (xa ? 2072 : 2064);
    uint32_t       crc = edc_calc(sector + (xa ? 16 : 0), end);
@@ -256,7 +256,7 @@ int sector_lec_validate(uint8_t *sector, int xa)
 {
    uint8_t  header[4];
    unsigned i;
-   int      ok = edc_ok(sector, xa);
+   int      ok = sector_lec_check(sector, xa);
 
    /* A drive stops as soon as the EDC is right, whatever the parity says */
    if (ok)
@@ -275,7 +275,7 @@ int sector_lec_validate(uint8_t *sector, int xa)
    {
       if (!correct_pass(sector))
          break;
-      ok = edc_ok(sector, xa);
+      ok = sector_lec_check(sector, xa);
    }
 
    if (xa)

@@ -8,6 +8,7 @@
 #include <streams/file_stream.h>
 
 #include "disc_list.h"
+#include "cd_image_priv.h"
 
 /* Of playlists in playlists. Keeps one that lists itself from going on. */
 #define MAX_DEPTH 8
@@ -44,32 +45,6 @@ static char *copy_string(const char *s)
    return copy;
 }
 
-static int is_absolute(const char *path)
-{
-   if (path[0] == '/' || path[0] == '\\')
-      return 1;
-#if defined(_WIN32) || defined(DOS)
-   if (path[0] && path[1] == ':')
-      return 1;
-#endif
-   return path_is_absolute(path);
-}
-
-/* An entry is relative to the playlist it is in */
-static char *entry_path(const char *playlist, const char *path)
-{
-   const char *slash = is_absolute(path) ? NULL : find_last_slash(playlist);
-   size_t dir_len    = slash ? (size_t)(slash + 1 - playlist) : 0;
-   size_t size       = strlen(path) + 1;
-   char *full        = (char*)malloc(dir_len + size);
-   if (full)
-   {
-      memcpy(full, playlist, dir_len);
-      memcpy(full + dir_len, path, size);
-   }
-   return full;
-}
-
 static int load_playlist(const char *path, unsigned depth)
 {
    size_t i;
@@ -91,7 +66,7 @@ static int load_playlist(const char *path, unsigned depth)
       rm3u_entry_t *entry;
 
       if (!rm3u_get_entry(m3u, i, &entry) || !entry->path
-            || !(full = entry_path(path, entry->path)))
+            || !(full = cd_path_beside(path, entry->path)))
          ok = 0;
       else if (rm3u_is_m3u(full))
       {

@@ -1,196 +1,137 @@
 #ifndef __MDFN_CDROM_CDUTILITY_H
 #define __MDFN_CDROM_CDUTILITY_H
 
-#include <string.h>
+#include <stdint.h>
+
+#include <retro_inline.h>
 
 #include "sector_lec.h"
 
- // Call once at app startup before creating any threads that could potentially cause re-entrancy to these functions.
- // It will also be called automatically if needed for the first time a function in this namespace that requires
- // the initialization function to be called is called, for potential
- // usage in constructors of statically-declared objects.
+#ifdef __cplusplus
+extern "C" {
+#endif
 
- // Quick definitions here:
- //
- // ABA - Absolute block address, synonymous to absolute MSF
- //  aba = (m_a * 60 * 75) + (s_a * 75) + f_a
- //
- // LBA - Logical block address(related: data CDs are required to have a pregap of 2 seconds, IE 150 frames/sectors)
- //  lba = aba - 150
+/* ABA - Absolute block address, the same as absolute MSF:
+ *       (m * 60 + s) * 75 + f
+ * LBA - Logical block address: ABA - 150, as there is a pregap of 2 seconds */
 
+enum
+{
+   ADR_CURPOS      = 0x01     /* Q has the current position */
+};
 
- enum
- {
-  ADR_NOQINFO = 0x00,
-  ADR_CURPOS  = 0x01,
-  ADR_MCN     = 0x02,
-  ADR_ISRC    = 0x03
- };
+/* Control field of Q */
+enum
+{
+   SUBQ_CTRLF_PRE  = 0x01,    /* With 50/15us pre-emphasis */
+   SUBQ_CTRLF_DCP  = 0x02,    /* Digital copy permitted */
+   SUBQ_CTRLF_DATA = 0x04,
+   SUBQ_CTRLF_4CH  = 0x08     /* 4-channel audio */
+};
 
+enum
+{
+   DISC_TYPE_CDDA_OR_M1 = 0x00,
+   DISC_TYPE_CD_I       = 0x10,
+   DISC_TYPE_CD_XA      = 0x20
+};
 
- struct TOC_Track
- {
-  uint8_t adr;
-  uint8_t control;
-  uint32_t lba;
-  bool valid;	// valid/present; oh CD-i...
- };
+typedef struct
+{
+   uint32_t lba;
+   uint8_t adr;
+   uint8_t control;
+   uint8_t valid;
+} TOC_Track;
 
- // SubQ control field flags.
- enum
- {
-  SUBQ_CTRLF_PRE  = 0x01,	/* With 50/15us pre-emphasis. */
-  SUBQ_CTRLF_DCP  = 0x02,	/* Digital copy permitted. */
-  SUBQ_CTRLF_DATA = 0x04,	/* Data track. */
-  SUBQ_CTRLF_4CH  = 0x08	/* 4-channel CD-DA. */
- };
+typedef struct
+{
+   TOC_Track tracks[100 + 1]; /* 0 is not used, and 100 is the leadout */
+   uint8_t first_track;
+   uint8_t last_track;
+   uint8_t disc_type;
+} TOC;
 
- enum
- {
-  DISC_TYPE_CDDA_OR_M1 = 0x00,
-  DISC_TYPE_CD_I       = 0x10,
-  DISC_TYPE_CD_XA      = 0x20
- };
+/* The one that the sector is in, 0 if it is before the first */
+int toc_find_track(const TOC *toc, uint32_t lba);
 
- struct TOC
- {
-  INLINE TOC()
-  {
-   Clear();
-  }
+static INLINE uint32_t AMSF_to_ABA(int32_t m, int32_t s, int32_t f)
+{
+   return (uint32_t)((m * 60 + s) * 75 + f);
+}
 
-  INLINE void Clear(void)
-  {
-   first_track = last_track = 0;
-   disc_type = 0;
+static INLINE void ABA_to_AMSF(uint32_t aba, uint8_t *m, uint8_t *s,
+      uint8_t *f)
+{
+   *m = (uint8_t)(aba / 75 / 60);
+   *s = (uint8_t)((aba - *m * 75 * 60) / 75);
+   *f = (uint8_t)(aba - *m * 75 * 60 - *s * 75);
+}
 
-   memset(tracks, 0, sizeof(tracks));	// FIXME if we change TOC_Track to non-POD type.
-  }
+static INLINE int32_t ABA_to_LBA(uint32_t aba)
+{
+   return (int32_t)(aba - 150);
+}
 
-  INLINE int FindTrackByLBA(uint32_t LBA) const
-  {
-   int32_t track;
-   int32_t lvt = 0;
+static INLINE uint32_t LBA_to_ABA(int32_t lba)
+{
+   return (uint32_t)(lba + 150);
+}
 
-   for(track = 1; track <= 100; track++)
-   {
-      if(!tracks[track].valid)
-         continue;
+static INLINE int32_t AMSF_to_LBA(uint8_t m, uint8_t s, uint8_t f)
+{
+   return ABA_to_LBA(AMSF_to_ABA(m, s, f));
+}
 
-      if(LBA < tracks[track].lba)
-         break;
+static INLINE void LBA_to_AMSF(int32_t lba, uint8_t *m, uint8_t *s,
+      uint8_t *f)
+{
+   ABA_to_AMSF(LBA_to_ABA(lba), m, s, f);
+}
 
-      lvt = track;
-   }
+static INLINE int BCD_is_valid(uint8_t bcd)
+{
+   return (bcd & 0xf0) < 0xa0 && (bcd & 0x0f) < 0x0a;
+}
 
-   return(lvt);
-  }
+static INLINE uint8_t BCD_to_U8(uint8_t bcd)
+{
+   return (uint8_t)((bcd >> 4) * 10 + (bcd & 0x0f));
+}
 
-  uint8_t first_track;
-  uint8_t last_track;
-  uint8_t disc_type;
-  TOC_Track tracks[100 + 1];  // [0] is unused, [100] is for the leadout track.
- };
+static INLINE uint8_t U8_to_BCD(uint8_t num)
+{
+   return (uint8_t)(((num / 10) << 4) + num % 10);
+}
 
- //
- // Address conversion functions.
- //
- static INLINE uint32_t AMSF_to_ABA(int32_t m_a, int32_t s_a, int32_t f_a)
- {
-  return(f_a + 75 * s_a + 75 * 60 * m_a);
- }
+/* Sectors that no image has: 2352 bytes and 96 of subchannels. The mode only
+ * counts for a data sector, and 0xff is a guess from the TOC. */
 
- static INLINE void ABA_to_AMSF(uint32_t aba, uint8_t *m_a, uint8_t *s_a, uint8_t *f_a)
- {
-  *m_a = aba / 75 / 60;
-  *s_a = (aba - *m_a * 75 * 60) / 75;
-  *f_a = aba - (*m_a * 75 * 60) - (*s_a * 75);
- }
+/* Before the first track, at -150 to -1 */
+void synth_udapp_sector_lba(uint8_t mode, const TOC *toc, int32_t lba,
+      uint8_t *buf);
 
- static INLINE int32_t ABA_to_LBA(uint32_t aba)
- {
-  return(aba - 150);
- }
+/* After the last */
+void synth_leadout_sector_lba(uint8_t mode, const TOC *toc, int32_t lba,
+      uint8_t *buf);
 
- static INLINE uint32_t LBA_to_ABA(int32_t lba)
- {
-  return(lba + 150);
- }
+/* Q is 12 bytes, the last two of which are its checksum. */
 
- static INLINE int32_t AMSF_to_LBA(uint8_t m_a, uint8_t s_a, uint8_t f_a)
- {
-  return(ABA_to_LBA(AMSF_to_ABA(m_a, s_a, f_a)));
- }
+int subq_check_checksum(const uint8_t *q);
+void subq_generate_checksum(uint8_t *q);
 
- static INLINE void LBA_to_AMSF(int32_t lba, uint8_t *m_a, uint8_t *s_a, uint8_t *f_a)
- {
-  ABA_to_AMSF(LBA_to_ABA(lba), m_a, s_a, f_a);
- }
+/* Fills in a position. The track and index are in BCD. */
+void subq_position(uint8_t *q, uint8_t control, uint8_t track, uint8_t index,
+      uint32_t relative, int32_t lba);
 
- /* BCD conversion functions */
- static INLINE bool BCD_is_valid(uint8_t bcd_number)
- {
-  if((bcd_number & 0xF0) >= 0xA0)
-   return(false);
+/* All 96 bytes, from Q and what P is */
+void subpw_from_q(const uint8_t *q, int pause, uint8_t *pw);
 
-  if((bcd_number & 0x0F) >= 0x0A)
-   return(false);
+/* The same from all eight channels, one after the other */
+void subpw_interleave(const uint8_t *in_buf, uint8_t *out_buf);
 
-  return(true);
- }
-
- static INLINE uint8_t BCD_to_U8(uint8_t bcd_number)
- {
-  return( ((bcd_number >> 4) * 10) + (bcd_number & 0x0F) );
- }
-
- static INLINE uint8_t U8_to_BCD(uint8_t num)
- {
-  return( ((num / 10) << 4) + (num % 10) );
- }
-
- // should always perform the conversion, even if the bcd number is invalid.
- static INLINE bool BCD_to_U8_check(uint8_t bcd_number, uint8_t *out_number)
- {
-  *out_number = BCD_to_U8(bcd_number);
-
-  if(!BCD_is_valid(bcd_number))
-   return(false);
-
-  return(true);
- }
-
- // User data area pre-pause(MSF 00:00:00 through 00:01:74), lba -150 through -1
- // out_buf must be able to contain 2352+96 bytes.
- // "mode" is not used if the area is to be encoded as audio.
- // pass 0xFF for "mode" for "don't know", and to make guess based on the TOC.
- void synth_udapp_sector_lba(uint8_t mode, const TOC& toc, const int32_t lba, int32_t lba_subq_relative_offs, uint8_t* out_buf);
- void subpw_synth_udapp_lba(const TOC& toc, const int32_t lba, const int32_t lba_subq_relative_offs, uint8_t* SubPWBuf);
-
- // out_buf must be able to contain 2352+96 bytes.
- // "mode" is not used if the area is to be encoded as audio.
- // pass 0xFF for "mode" for "don't know", and to make guess based on the TOC.
- void synth_leadout_sector_lba(uint8_t mode, const TOC& toc, const int32_t lba, uint8_t* out_buf);
- void subpw_synth_leadout_lba(const TOC& toc, const int32_t lba, uint8_t* SubPWBuf);
-
- //
- // Subchannel(Q in particular) functions
- //
-
- // Returns false on checksum mismatch, true on match.
- bool subq_check_checksum(const uint8_t *subq_buf);
-
- // Calculates the checksum of Q subchannel data(not including the checksum bytes of course ;)) from subq_buf, and stores it into the appropriate position
- // in subq_buf.
- void subq_generate_checksum(uint8_t *subq_buf);
-
- // Interleaves 96 bytes of subchannel P-W data from 96 bytes of uninterleaved subchannel PW data.
- void subpw_interleave(const uint8_t *in_buf, uint8_t *out_buf);
-
- // Extrapolates Q subchannel current position data from subq_input, with frame/sector delta position_delta, and writes to subq_output.
- // Only valid for ADR_CURPOS.
- // subq_input must pass subq_check_checksum().
- // TODO
- //void subq_extrapolate(const uint8_t *subq_input, int32_t position_delta, uint8_t *subq_output);
+#ifdef __cplusplus
+}
+#endif
 
 #endif

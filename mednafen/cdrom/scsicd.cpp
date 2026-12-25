@@ -21,7 +21,6 @@
 #include <compat/msvc.h>
 
 #include "scsicd.h"
-#include "cdromif.h"
 #include "SimpleFIFO.h"
 #include "../mednafen.h"
 
@@ -41,7 +40,7 @@ static uint32_t System_Clock;
 
 static mixer_t *mixer;
 
-static CDIF *Cur_CDIF;
+static cd_image_t *Cur_Disc;
 static bool TrayOpen;
 
 /* Forward declaration */
@@ -274,8 +273,8 @@ void SCSICD_Power(scsicd_timestamp_t system_timestamp)
 
  cd.DiscChanged = false;
 
- if(Cur_CDIF && !TrayOpen)
-  Cur_CDIF->ReadTOC(&toc);
+ if(Cur_Disc && !TrayOpen)
+  toc = *cd_image_toc(Cur_Disc);
 
  CurrentPhase = PHASE_BUS_FREE;
 
@@ -463,18 +462,18 @@ static void DoSimpleDataIn(const uint8_t *data_in, uint32_t len)
  ChangePhase(PHASE_DATA_IN);
 }
 
-void SCSICD_SetDisc(bool new_tray_open, CDIF *cdif, bool no_emu_side_effects)
+void SCSICD_SetDisc(bool new_tray_open, cd_image_t *disc, bool no_emu_side_effects)
 {
- Cur_CDIF = cdif;
+ Cur_Disc = disc;
 
  // Closing the tray.
  if(TrayOpen && !new_tray_open)
  {
   TrayOpen = false;
 
-  if(cdif)
+  if(disc)
   {
-   cdif->ReadTOC(&toc);
+   toc = *cd_image_toc(disc);
 
    if(!no_emu_side_effects)
    {
@@ -867,7 +866,7 @@ static void DoREADBase(uint32_t sa, uint32_t sc)
   return;
  }
 
- if((track = toc.FindTrackByLBA(sa)) == 0)
+ if((track = toc_find_track(&toc, sa)) == 0)
  {
   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
   return;
@@ -1076,7 +1075,7 @@ static INLINE void RunCDDA(uint32_t system_timestamp, int32_t run_time)
       break;
      }
 
-     if(TrayOpen || !Cur_CDIF)
+     if(TrayOpen || !Cur_Disc)
      {
       cdda.CDDAStatus = CDDASTATUS_STOPPED;
       break;
@@ -1088,7 +1087,7 @@ static INLINE void RunCDDA(uint32_t system_timestamp, int32_t run_time)
      {
       uint8_t *sector = (uint8_t *)cdda.CDDASectorBuffer;
 
-      Cur_CDIF->ReadRawSector(sector, read_sec);	//, read_sec_end, read_sec_start);
+      cd_image_read_raw(Cur_Disc, sector, read_sec);
 
       memcpy(cd.SubPWBuf, sector + 2352, 96);
 #ifdef MSB_FIRST
@@ -1274,7 +1273,8 @@ static INLINE void RunCDRead(uint32_t system_timestamp, int32_t run_time)
    }
    else
    {
-    uint8_t tmp_read_buf[2352 + 96];
+    uint8_t tmp_read_buf[CD_SECTOR_SIZE];
+    const uint8_t *data;
     int mode;
 
     if(TrayOpen)
@@ -1284,7 +1284,7 @@ static INLINE void RunCDRead(uint32_t system_timestamp, int32_t run_time)
 
      CommandCCError(SENSEKEY_NOT_READY, NSE_TRAY_OPEN);
     }
-    else if(!Cur_CDIF)
+    else if(!Cur_Disc)
     {
      CommandCCError(SENSEKEY_NOT_READY, NSE_NO_DISC);
     }
@@ -1292,7 +1292,7 @@ static INLINE void RunCDRead(uint32_t system_timestamp, int32_t run_time)
     {
      CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
     }
-    else if((mode = Cur_CDIF->ReadDataSector(tmp_read_buf, SectorAddr)) < 0)
+    else if((mode = cd_image_read_data(Cur_Disc, tmp_read_buf, SectorAddr, &data)) < 0)
     {
      cd.data_transfer_done = FALSE;
 
@@ -1311,7 +1311,7 @@ static INLINE void RunCDRead(uint32_t system_timestamp, int32_t run_time)
     {
      memcpy(cd.SubPWBuf, tmp_read_buf + 2352, 96);
 
-     din->Write(tmp_read_buf + CDIF::DataOffset(mode), 2048);
+     din->Write(data, 2048);
 
      GenSubQFromSubPW();
 
@@ -1333,7 +1333,7 @@ static INLINE void RunCDRead(uint32_t system_timestamp, int32_t run_time)
       cd.data_transfer_done = TRUE;
      }
     }
-   }				// end else to if(!Cur_CDIF->ReadSector
+   }
 
   }
 #ifdef __LIBRETRO__
@@ -1408,7 +1408,7 @@ uint32_t SCSICD_Run(scsicd_timestamp_t system_timestamp)
        {
 	CommandCCError(SENSEKEY_NOT_READY, NSE_TRAY_OPEN);
        }
-       else if(!Cur_CDIF && (cmd_info_ptr->flags & SCF_REQUIRES_MEDIUM))
+       else if(!Cur_Disc && (cmd_info_ptr->flags & SCF_REQUIRES_MEDIUM))
        {
 	CommandCCError(SENSEKEY_NOT_READY, NSE_NO_DISC);
        }
@@ -1583,7 +1583,7 @@ void SCSICD_Close(void)
 
 void SCSICD_Init(int cdda_time_div, mixer_t *sound, uint32_t TransferRate, uint32_t SystemClock)
 {
- Cur_CDIF = NULL;
+ Cur_Disc = NULL;
  TrayOpen = true;
 
  assert(SystemClock < 30000000);	// 30 million, sanity check.

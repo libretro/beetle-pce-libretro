@@ -2,10 +2,10 @@
 #define __PCFX_SCSICD_H
 
 #include "../sound/mixer.h"
+#include "cd_image.h"
 
 #include <stdint.h>
 
-#include "cdromif.h"
 #include "../state.h"
 
 typedef int32_t scsicd_timestamp_t;
@@ -97,6 +97,6 @@ void SCSICD_SetTransferRate(uint32_t TransferRate);
 void SCSICD_SetCDDAVolume(double left, double right);
 int SCSICD_StateAction(StateMem *sm, const unsigned load, const bool data_only, const char *sname);
 
-void SCSICD_SetDisc(bool tray_open, CDIF *cdif, bool no_emu_side_effects = false);
+void SCSICD_SetDisc(bool tray_open, cd_image_t *disc, bool no_emu_side_effects = false);
 
 #endif

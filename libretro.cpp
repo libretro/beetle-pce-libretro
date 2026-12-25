@@ -12,7 +12,6 @@
 
 #include "mednafen/mednafen.h"
 #include "mednafen/git.h"
-#include "mednafen/general.h"
 
 #include "mednafen/pce/pce.h"
 #include "mednafen/pce/pcecd.h"
@@ -20,8 +19,7 @@
 #include "mednafen/pce/huc.h"
 #include "mednafen/pce/vce.h"
 #include "mednafen/pce/cheats.h"
-#include "mednafen/cdrom/cdromif.h"
-#include "mednafen/cdrom/CDUtility.h"
+#include "mednafen/cdrom/cd_image.h"
 #include "mednafen/cdrom/disc_list.h"
 
 #ifdef _MSC_VER
@@ -574,7 +572,7 @@ static const uint8_t composite_palette[] = {
 
 /* The disc in the drive is the only one that is open */
 #define NO_DISC (~0u)
-static CDIF *disc;
+static cd_image_t *disc;
 static unsigned disc_index = NO_DISC;
 static bool disc_ejected;
 
@@ -584,7 +582,7 @@ static std::string initial_path;
 
 static void close_disc(void)
 {
-   delete disc;
+   cd_image_close(disc);
    disc = NULL;
 }
 
@@ -598,29 +596,27 @@ static void unload_discs(void)
    initial_path.clear();
 }
 
-static CDIF *open_disc(unsigned index)
+static cd_image_t *open_disc(unsigned index)
 {
-   CDIF *cdif       = NULL;
+   cd_image_t *cd   = NULL;
    const char *path = disc_list_path(index);
 
-   if (path && !(cdif = CDIF_Open(path, cdimagecache)))
+   if (path && !(cd = cd_image_open(path, cdimagecache)))
       log_cb(RETRO_LOG_ERROR, "Error opening CD: %s\n", path);
-   return cdif;
+   return cd;
 }
 
 static void log_tracks(void)
 {
-   TOC toc;
-   int32 track;
-
-   disc->ReadTOC(&toc);
+   int track;
+   const TOC *toc = cd_image_toc(disc);
 
    log_cb(RETRO_LOG_DEBUG, "CD %u layout:\n", disc_index + 1);
-   for (track = toc.first_track; track <= toc.last_track; track++)
-      log_cb(RETRO_LOG_DEBUG, " Track %2d, LBA: %6d  %s\n", (int)track,
-            (int)toc.tracks[track].lba,
-            (toc.tracks[track].control & 0x4) ? "DATA" : "AUDIO");
-   log_cb(RETRO_LOG_DEBUG, " Leadout: %6d\n", (int)toc.tracks[100].lba);
+   for (track = toc->first_track; track <= toc->last_track; track++)
+      log_cb(RETRO_LOG_DEBUG, " Track %2d, LBA: %6d  %s\n", track,
+            (int)toc->tracks[track].lba,
+            (toc->tracks[track].control & 0x4) ? "DATA" : "AUDIO");
+   log_cb(RETRO_LOG_DEBUG, " Leadout: %6d\n", (int)toc->tracks[100].lba);
 }
 
 /* Disc control interface */
@@ -655,7 +651,7 @@ static unsigned RETRO_CALLCONV disc_get_image_index(void)
 /* One that cannot be opened leaves the drive as it is */
 static bool RETRO_CALLCONV disc_set_image_index(unsigned index)
 {
-   CDIF *cdif = NULL;
+   cd_image_t *cd = NULL;
 
    if (!disc_ejected)
       return false;
@@ -664,11 +660,11 @@ static bool RETRO_CALLCONV disc_set_image_index(unsigned index)
       index = NO_DISC;
    else if (index == disc_index && disc)
       return true;
-   else if (!(cdif = open_disc(index)))
+   else if (!(cd = open_disc(index)))
       return false;
 
    close_disc();
-   disc       = cdif;
+   disc       = cd;
    disc_index = index;
    if (disc)
       log_tracks();

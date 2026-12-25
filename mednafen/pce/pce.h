@@ -5,7 +5,7 @@
 
 #include <mednafen/mednafen.h>
 #include <mednafen/state.h>
-#include <mednafen/general.h>
+#include <mednafen/cdrom/cd_image.h>
 
 #define PCE_MASTER_CLOCK	21477272.727273
 #define PCE_SOUND_RATE		44100
@@ -15,7 +15,6 @@
 
 #include "huc6280.h"
 
-class CDIF;
 
 extern HuC6280 HuCPU;
 extern uint8 BaseRAM[32768];
@@ -24,10 +23,10 @@ extern bool PCE_ACEnabled; // Arcade Card emulation enabled?
 extern void PCE_Power(void);
 
 extern MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool persistent, const char *ext);
-extern MDFN_COLD int PCE_LoadCD(CDIF *cdif);
+extern MDFN_COLD int PCE_LoadCD(cd_image_t *cd);
 
 // Opens the tray, or closes it on a disc, or on none if NULL.  The disc stays the caller's, and has to outlast its stay.
-void PCE_SetDisc(bool tray_open, CDIF *cdif);
+void PCE_SetDisc(bool tray_open, cd_image_t *cd);
 
 bool PCE_IsSGX(void);
 

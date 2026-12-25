@@ -26,8 +26,6 @@
 #include "tsushin.h"
 #include "../hw_misc/arcade_card/arcade_card.h"
 #include "cheats.h"
-#include "../cdrom/cdromif.h"
-#include "../FileStream.h"
 #include "../sound/mixer.h"
 
 extern std::string retro_base_directory;
@@ -385,80 +383,69 @@ static MDFN_COLD int LoadCommon(void)
 	return(1);
 }
 
-static bool DetectGECD(CDIF *cdiface)	// Very half-assed detection until(if) we get ISO-9660 reading code.
+// Very half-assed detection until(if) we get ISO-9660 reading code.
+static bool DetectGECD(cd_image_t *cd)
 {
-	uint8 raw_sector[2352 + 96];
-	const uint8 *sector_buffer = raw_sector + CDIF::DataOffset(1);
-	TOC toc;
-
-	cdiface->ReadTOC(&toc);
+	static const uint32 known_crcs[] =
+	{
+		0xd7b47c06,	// AV Tanjou
+		0x86aec522,	// Bishoujo Jyanshi [...]
+		0xc8d1b5ef,	// CD Bishoujo [...]
+		0x0bdbde64,	// CD Pachisuro [...]
+	};
+	unsigned i;
+	uint32 crc;
+	uint8 buf[CD_SECTOR_SIZE];
+	const uint8 *data;
+	const TOC *toc = cd_image_toc(cd);
 
 	// Now, test for the Games Express CD games.  The GE BIOS seems to always look at sector 0x10, but only if the first track is a
 	// data track.
-	if(toc.first_track == 1 && (toc.tracks[1].control & 0x4))
+	if(toc->first_track != 1 || !(toc->tracks[1].control & 0x4) || cd_image_read_data(cd, buf, 0x10, &data) != 1)
+		return(false);
+
+	if(!memcmp(data + 0x8, "HACKER CD ROM SYSTEM", 0x14))
+		return(true);
+
+	if(memcmp(data + 0x01, "CD001", 0x5) || cd_image_read_data(cd, buf, 0x14, &data) != 1)
+		return(false);
+
+	crc = encoding_crc32(0, data, 2048);
+
+	for(i = 0; i < sizeof(known_crcs) / sizeof(known_crcs[0]); i++)
+		if(known_crcs[i] == crc)
+			return(true);
+
+	return(false);
+}
+
+// Checks all data tracks for 16 bytes at offset 0x86A(assuming mode 1 sectors).
+static MDFN_COLD bool DetectSGXCD(cd_image_t *cd)
+{
+	static const uint8 magic[16] = { 0x4D, 0x65, 0x64, 0x6E, 0x61, 0x66, 0x65, 0x6E, 0x74, 0xAB, 0x90, 0x19, 0x42, 0x62, 0x7D, 0xE6 };
+	int track;
+	uint8 buf[CD_SECTOR_SIZE];
+	const uint8 *data;
+	const TOC *toc = cd_image_toc(cd);
+
+	for(track = toc->first_track; track <= toc->last_track; track++)
 	{
-		if(cdiface->ReadDataSector(raw_sector, 0x10) == 1)
-		{
-			if(!memcmp((char *)sector_buffer + 0x8, "HACKER CD ROM SYSTEM", 0x14))
-				return(true);
-
-			if(!memcmp((char *)sector_buffer + 0x01, "CD001", 0x5))
-			{
-				if(cdiface->ReadDataSector(raw_sector, 0x14) == 1)
-				{
-					static const uint32 known_crcs[] =
-					{
-						0xd7b47c06,	// AV Tanjou
-						0x86aec522,	// Bishoujo Jyanshi [...]
-						0xc8d1b5ef,	// CD Bishoujo [...]
-						0x0bdbde64,	// CD Pachisuro [...]
-					};
-					uint32 zecrc = encoding_crc32(0, sector_buffer, 2048);
-
-					for(unsigned int i = 0; i < sizeof(known_crcs) / sizeof(uint32); i++)
-						if(known_crcs[i] == zecrc)
-							return(true);
-				}
-			}
-		}
+		if((toc->tracks[track].control & 0x4) && cd_image_read_data(cd, buf, toc->tracks[track].lba + 1, &data) == 1
+				&& !memcmp(data + 0x6A, magic, sizeof(magic)))
+			return(true);
 	}
 
 	return(false);
 }
 
-static MDFN_COLD bool DetectSGXCD(CDIF *cdiface)
+MDFN_COLD int PCE_LoadCD(cd_image_t *cd)
 {
-	TOC toc;
-	uint8 raw_sector[2352 + 96];
-	const uint8 *sector_buffer = raw_sector + CDIF::DataOffset(1);
-	bool ret = false;
-
-	cdiface->ReadTOC(&toc);
-
-	// Check all data tracks for the 16-byte magic(4D 65 64 6E 61 66 65 6E 74 AB 90 19 42 62 7D E6) at offset 0x86A(assuming mode 1 sectors).
-	for(int32 track = toc.first_track; track <= toc.last_track; track++)
-	{
-		if(toc.tracks[track].control & 0x4)
-		{
-			if(cdiface->ReadDataSector(raw_sector, toc.tracks[track].lba + 1) != 1)
-				continue;
-
-			if(MDFN_de64msb(&sector_buffer[0x6A]) == 0x4D65646E6166656EULL && MDFN_de64msb(&sector_buffer[0x6A + 8]) == 0x74AB901942627DE6ULL)
-				ret = true;
-		}
-	}
-
-	return ret;
-}
-
-MDFN_COLD int PCE_LoadCD(CDIF *cdif)
-{
-	IsSGX = DetectSGXCD(cdif);
+	IsSGX = DetectSGXCD(cd);
 
 	if(!LoadCommonPre(true))
 		return 0;
 
-	std::string bios_path = retro_base_directory + "/" + (DetectGECD(cdif) ? setting_pce_gecdbios : setting_pce_cdbios);
+	std::string bios_path = retro_base_directory + "/" + (DetectGECD(cd) ? setting_pce_gecdbios : setting_pce_cdbios);
 
 	MDFNFILE *fp = file_open(bios_path.c_str());
 	if (!fp)
@@ -480,14 +467,14 @@ MDFN_COLD int PCE_LoadCD(CDIF *cdif)
 	PCECD_Init(NULL, PCECDIRQCB, PCE_MASTER_CLOCK, mixer);
 
 	SCSICD_SetDisc(true, NULL, true);
-	SCSICD_SetDisc(false, cdif, true);
+	SCSICD_SetDisc(false, cd, true);
 
 	return LoadCommon();
 }
 
-void PCE_SetDisc(bool tray_open, CDIF *cdif)
+void PCE_SetDisc(bool tray_open, cd_image_t *cd)
 {
-	SCSICD_SetDisc(tray_open, cdif, false);
+	SCSICD_SetDisc(tray_open, cd, false);
 }
 
 static MDFN_COLD void Cleanup(void)

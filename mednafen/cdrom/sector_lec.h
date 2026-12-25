@@ -12,6 +12,9 @@ extern "C" {
  * Returns 0 if it is damaged beyond that. */
 int sector_lec_validate(uint8_t *sector, int xa);
 
+/* Only checks. Returns 0 if the sector is damaged. */
+int sector_lec_check(const uint8_t *sector, int xa);
+
 /* Put a header, and the EDC and parity where there are any, to the user data
  * of a sector of 2352 bytes. aba is its position, counted from the start of
  * the disc. */

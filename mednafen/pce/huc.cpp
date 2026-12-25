@@ -21,8 +21,6 @@
 #include <encodings/crc32.h>
 #include <mednafen/hw_misc/arcade_card/arcade_card.h>
 #include <mednafen/file.h>
-#include <mednafen/cdrom/cdromif.h>
-#include <mednafen/FileStream.h>
 
 #include "mcgenjin.h"
 
