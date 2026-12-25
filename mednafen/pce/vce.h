@@ -1,168 +1,58 @@
-/* Mednafen - Multi-system Emulator
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
- */
-
 #ifndef __MDFN_PCE_VCE_H
 #define __MDFN_PCE_VCE_H
 
-#include "huc6280.h"
-#include <mednafen/video.h>
-#include <mednafen/hw_video/huc6270/vdc.h>
+#include "../mednafen-types.h"
+#include "../state.h"
+#include "../video.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* What the last frame had */
 typedef struct
 {
-	uint16 pulse;
-	uint16 start;
-	uint16 width;
-	uint16 end;
-	uint8 max_rate;
-
-	uint8 res_256;
+	uint8 max_rate;		/* The highest dot clock, or 4 if it was scaled to 1024 pixels */
+	uint8 res_256;		/* Which widths there were */
 	uint8 res_352;
 	uint8 res_512;
-	
-	float par;
 } vce_resolution_t;
 
 extern vce_resolution_t vce_resolution;
 
+void VCE_Init(bool want_sgfx) MDFN_COLD;
+void VCE_Reset(void) MDFN_COLD;
 
-class VCE
-{
-public:
+void VCE_SetVDCUnlimitedSprites(bool nospritelimit);
+void VCE_SetShowHorizOS(bool show);
 
-	VCE(const bool want_sgfx, const uint32 vram_size = 32768) MDFN_COLD;
-	~VCE() MDFN_COLD;
+/* The colors are 512 or 1024 times red, green and blue. The second half is for
+ * black and white. NULL for the default. */
+void VCE_SetPixelFormat(const uint8_t *CustomColorMap, uint32_t CustomColorMapLen);
 
-	void SetVDCUnlimitedSprites(const bool nospritelimit);
-	void SetShowHorizOS(bool show);
+void VCE_StartFrame(MDFN_Surface *surface, MDFN_Rect *DisplayRect, bool skip);
 
-	int StateAction(StateMem *sm, const unsigned load, const bool data_only);
+/* Runs everything for a part of a frame. Returns whether that was the last. */
+bool VCE_RunPartial(void);
+void VCE_EndFrame(MDFN_Rect *DisplayRect);
 
-	void SetPixelFormat(const uint8* CustomColorMap, const uint32 CustomColorMapLen);
+void VCE_ResetTS(int32_t ts_base);
 
-	void StartFrame(MDFN_Surface *surface, MDFN_Rect *DisplayRect, int skip);
-	bool RunPartial(void);
-	void EndFrame(MDFN_Rect *DisplayRect);
+/* When there is something to do for the CD, in clocks from now */
+void VCE_SetCDEvent(int32_t cycles);
 
-	void Update(const int32 timestamp);
+void VCE_Write(uint32_t A, uint8_t V);
+uint8_t VCE_Read(uint32_t A);
 
-	void INLINE ResetTS(int ts_base)
-	{
-		last_ts = ts_base;
-	}
+/* Of a VDC or, in a SuperGrafx, the VPC. Bit 31 of an address is for writes by
+ * ST0, ST1 and ST2. */
+void VCE_WriteVDC(uint32_t A, uint8_t V);
+uint8_t VCE_ReadVDC(uint32_t A);
 
-	int INLINE GetScanlineNo(void)
-	{
-		return(scanline);
-	}
+int VCE_StateAction(StateMem *sm, int load, int data_only);
 
-	void Reset(const int32 timestamp);
-
-	void Write(uint32 A, uint8 V);
-	uint8 Read(uint32 A);
-
-	uint8 ReadVDC(uint32 A);
-	void WriteVDC(uint32 A, uint8 V);
-
-	void IRQChangeCheck(void);
-
-	bool WS_Hook(int32 vdc_cycles);
-
-	void SetCDEvent(const int32 cycles);
-
-	int32 SyncReal(const int32 timestamp);
-	
-	//
-	//
-	//
-	//
-	//
-	//
-
-private:
-
-	template<bool TA_SuperGrafx, bool TA_AwesomeMode>
-	void SyncSub(int32 clocks);
-
-	void MixVDCs(uint16 *out, const VDC_Span *spans, int32 count);
-
-	void FixPCache(int entry);
-	void SetVCECR(uint8 V);
-	
-	void write_scanline_info(void);
-	
-	int32 CalcNextEvent(void);
-	int32 child_event[2];
-
-	int32 cd_event;
-
-	bpp_t *fb;			// Pointer to the framebuffer.
-	uint16 pitch32;		// Pitch(in 16-bit pixels)
-	bool FrameDone;
-	bool ShowHorizOS;
-	bool sgfx;
-
-	bool skipframe;
-	unsigned chip_count;	// = 1 when sgfx is false, = 2 when sgfx is true
-
-	int32 clock_divider;
-
-	int32 scanline;
-	bpp_t *scanline_out_ptr;	// Pointer into fb
-	int32 pixel_offset;
-
-	int32 hblank_counter;
-	int32 vblank_counter;
-
-	bool hblank;	// true if in HBLANK, false if not.
-	bool vblank;	// true if in vblank, false if not
-
-	bool NeedSLReset;
-
-	uint8 CR;				// Control Register
-	bool lc263;     		// CR->263 line count if set, 262 if not
-	bool bw;        		// CR->Black and White
-	uint8 dot_clock;		// CR->Dot Clock(5, 7, or 10 MHz = 0, 1, 2/3)
-	int32 dot_clock_ratio;	// CR->Dot Clock ratio cache
-
-	int32 ws_counter;
-
-	int32 last_ts;
-
-	//
-	// SuperGrafx HuC6202 VPC state
-	//
-	int32 window_counter[2];
-	uint16 winwidths[2];
-	uint8 priority[2];
-	uint8 st_mode;
-
-	//
-	//
-	//
-	uint16 ctaddress;
-	bpp_t color_table_cache[0x200 * 2];	// * 2 for user layer disabling stuff.
-	uint16 pixel_buffer[2][2048];		// Only for pixels a VDC could not lend.
-	uint16 mix_buffer[2048];			// SuperGrafx only.
-	uint16 blank_line[2][2048];			// SuperGrafx only. What a VDC puts out in its borders.
-	uint16 color_table[0x200];
-	bpp_t surf_clut[2][512];
-
-	VDC vdc[2];
-};
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -24,14 +24,7 @@ ifeq ($(HAVE_CDROM), 1)
 					$(LIBRETRO_COMM_DIR)/vfs/vfs_implementation_cdrom.c
 endif
 
-ifneq ($(HAVE_GRIFFIN), 1)
-    SOURCES_CXX += \
-		$(CORE_DIR)/libretro.cpp \
-		$(CORE_EMU_DIR)/pce.cpp \
-		$(CORE_EMU_DIR)/vce.cpp \
-		$(MEDNAFEN_DIR)/hw_sound/pce_psg/pce_psg.cpp \
-		$(MEDNAFEN_DIR)/hw_video/huc6270/vdc.cpp
-endif
+SOURCES_CXX += $(CORE_DIR)/libretro.cpp
 
 ifeq ($(NEED_DEINTERLACER), 1)
     FLAGS += -DNEED_DEINTERLACER
@@ -98,8 +91,12 @@ ifneq ($(HAVE_GRIFFIN), 1)
 		$(CORE_EMU_DIR)/huc6280.c \
 		$(CORE_EMU_DIR)/input.c \
 		$(CORE_EMU_DIR)/mcgenjin.c \
+		$(CORE_EMU_DIR)/pce.c \
 		$(CORE_EMU_DIR)/pcecd.c \
+		$(CORE_EMU_DIR)/vce.c \
 		$(MEDNAFEN_DIR)/hw_misc/arcade_card/arcade_card.c \
+		$(MEDNAFEN_DIR)/hw_sound/pce_psg/pce_psg.c \
+		$(MEDNAFEN_DIR)/hw_video/huc6270/vdc.c \
 		$(MEDNAFEN_DIR)/settings.c \
 		$(MEDNAFEN_DIR)/state.c \
 		$(MEDNAFEN_DIR)/sound/okiadpcm.c \

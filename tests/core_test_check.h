@@ -711,6 +711,37 @@ static int check_first_disc(void)
    return ok;
 }
 
+/* Both of the values for the fastest dot clock give the same picture. */
+static int check_dot_clock(void)
+{
+   unsigned value;
+   unsigned widths[2];
+
+   for (value = 2; value < 4; value++)
+   {
+      tiny_begin();
+      tiny_op(0xa9, 0xff);
+      tiny_op(0x53, 0x08);             /* tam #$08 */
+      tiny_op(0xa9, value);
+      tiny_op(0x8d, 0x6400);
+      tiny_loop(tiny_pos);
+
+      opt_key[opt_count]   = "pce_h_overscan";
+      opt_val[opt_count++] = "auto";
+      if (!start("tiny.pce", tiny, BANK, "pce"))
+         return 0;
+      core.run();
+      core.run();
+      width_max         = 0;
+      core.run();
+      widths[value - 2] = width_max;
+      stop();
+      opt_count--;
+   }
+
+   return widths[0] == 512 && widths[1] == 512;
+}
+
 /* The timer's interrupt comes right after a branch to before $0000, which is
  * where the first bank of the ROM is mapped as well. */
 static int check_branch_below_0(void)
@@ -874,6 +905,8 @@ static int run_checks(void)
 
    failed += report("SuperGrafx by extension", check_supergrafx());
    failed += report("cheats", check_cheats());
+   failed += report("dot clock settings 2 and 3 are the same",
+         check_dot_clock());
    failed += report("interrupt after a branch below address 0",
          check_branch_below_0());
    failed += report("battery RAM of the Tsushin Booster",

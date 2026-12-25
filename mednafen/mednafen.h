@@ -15,20 +15,6 @@
 #define strcasecmp _stricmp
 #endif
 
-#ifdef __cplusplus
-template <typename T> 
-static INLINE T min_T(T x, T y) 
-{ 
-	return (x < y) ? x : y; 
-}
-
-template <typename T> 
-static INLINE T max_T(T x, T y) 
-{ 
-	return (x > y) ? x : y; 
-}
-#endif
-
 #include "settings.h"
 
 #ifdef __cplusplus

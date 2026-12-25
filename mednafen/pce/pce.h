@@ -17,6 +17,9 @@ extern "C" {
 
 extern uint8 BaseRAM[32768];
 
+/* Without a slash at the end. Set by the driver code */
+extern char retro_base_directory[];
+
 extern bool PCE_ACEnabled;	/* Arcade Card emulation enabled? */
 void PCE_Power(void);
 

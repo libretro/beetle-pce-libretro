@@ -867,7 +867,7 @@ static MDFN_Surface *surf = NULL;
 
 static bool failed_init = false;
 
-std::string retro_base_directory;
+char retro_base_directory[PATH_MAX_LENGTH];
 
 static void check_system_specs(void)
 {
@@ -924,13 +924,13 @@ void retro_init(void)
    if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir)
    {
       size_t last;
-      retro_base_directory = dir;
-      // Make sure that we don't have any lingering slashes, etc, as they break Windows.
-      last = retro_base_directory.find_last_not_of("/\\");
-      if (last != std::string::npos)
-         last++;
+      strlcpy(retro_base_directory, dir, sizeof(retro_base_directory));
 
-      retro_base_directory = retro_base_directory.substr(0, last);
+      /* Slashes at the end break Windows */
+      for (last = strlen(retro_base_directory); last && (
+               retro_base_directory[last - 1] == '/'
+            || retro_base_directory[last - 1] == '\\'); last--)
+         retro_base_directory[last - 1] = '\0';
    }
    else
    {

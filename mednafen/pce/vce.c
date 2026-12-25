@@ -1,0 +1,1130 @@
+/* Mednafen - Multi-system Emulator
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+ */
+
+
+/* VCE and VPC emulation */
+
+/*
+<_Ki>	So here is what I found today: the /Hblank signal is not affected (at all) by VCE's dot clock selection.
+  It seems to be completely fixed;  /HBlank-L-period = 237 x master clock cycles, and /HBlank-H-period = 1128, and
+  that makes h-period = 1365 x master clock cycles as a whole.
+*/
+
+#include <math.h>
+#include <string.h>
+
+#include "../mednafen.h"
+#include "../hw_video/huc6270/vdc.h"
+#include "../hw_video/huc6270/pixels.h"
+#include "huc.h"
+#include "huc6280.h"
+#include "pcecd.h"
+#include "vce.h"
+
+/* Of a line of the picture, with what is not visible of it */
+#define LINE_PIXELS 2048
+
+#define FRAME_LINES 263
+
+/* How many cycles the CPU can wait for a VDC in a frame */
+#define WAIT_LIMIT (455 * 64)
+
+vce_resolution_t vce_resolution;
+
+static const int32_t vce_ratios[4] = { 4, 3, 2, 2 };
+
+/* 65536 / ratio, rounded up */
+static const uint32_t vce_reciprocals[4] = { 16384, 21846, 32768, 32768 };
+
+/* When the dot clock or the width was written, at most once per line */
+static struct
+{
+   int rate;
+   int line;
+} scanline_info[FRAME_LINES + 1];
+static int scanline_info_count;
+
+/* Of the lines since the last vertical blank. That can be before a frame ends,
+ * if the CPU was in the middle of a long wait. */
+static struct
+{
+   int rate;            /* The highest dot clock, and what goes with it: */
+   int start;           /* In tiles, as in the registers */
+   int width;
+   bool seen[3];        /* Which of the widths: 256, 341 and 512 */
+} resolution;
+
+static struct
+{
+   int32_t last_ts;
+   int32_t child_event[2];      /* In dots */
+   int32_t cd_event;
+   int32_t hblank_counter;
+   int32_t vblank_counter;
+   int32_t clock_divider;
+   int32_t dot_clock_ratio;
+   int32_t scanline;
+   int32_t pixel_offset;
+   int32_t pitch32;
+   int32_t ws_counter;          /* How many cycles the CPU has waited */
+   int32_t scanline_start;      /* The settings for the frame */
+   int32_t scanline_end;
+   int32_t frame_line;          /* The one that ends the frame */
+
+   bpp_t *fb;                   /* NULL while skipping */
+   bpp_t *scanline_out_ptr;
+
+   bool sgfx;
+   bool skipframe;
+   bool hires;
+   bool FrameDone;
+   bool ShowHorizOS;
+   bool hblank;
+   bool vblank;
+   bool NeedSLReset;
+
+   uint8_t CR;                  /* Control Register */
+   uint8_t dot_clock;           /* 5, 7 or 10 MHz for 0, 1 or 2 and 3 */
+   bool lc263;                  /* 263 lines, or else 262 */
+   bool bw;                     /* Black and white */
+
+   /* The VPC of the SuperGrafx */
+   int32_t window_counter[2];
+   uint16_t winwidths[2];
+   uint8_t priority[2];
+   uint8_t st_mode;
+
+   uint16_t ctaddress;
+   uint16_t color_table[0x200];
+   bpp_t color_table_cache[VDC_OUT_COLORS];
+   bpp_t surf_clut[2][512];
+
+   uint16_t pixel_buffer[2][LINE_PIXELS];       /* Only for pixels that a VDC could not lend */
+   uint16_t mix_buffer[LINE_PIXELS];
+   uint16_t blank_line[2][LINE_PIXELS];         /* What a VDC puts out in its borders */
+} vce;
+
+static int32_t calc_next_event(void)
+{
+   int32_t next_event = vce.hblank_counter;
+   int32_t dots       = vce.child_event[0];
+
+   if (vce.sgfx && dots > vce.child_event[1])
+      dots = vce.child_event[1];
+
+   dots = dots * vce.dot_clock_ratio - vce.clock_divider;
+
+   if (next_event > dots)
+      next_event = dots;
+   if (next_event > vce.vblank_counter)
+      next_event = vce.vblank_counter;
+   if (next_event > vce.cd_event)
+      next_event = vce.cd_event;
+
+   return (next_event < 1) ? 1 : next_event;
+}
+
+int VCE_WaitState(void)
+{
+   int ret       = 1;
+   int32_t steal = calc_next_event();
+
+   if (steal > WAIT_LIMIT - vce.ws_counter)
+   {
+      steal = WAIT_LIMIT - vce.ws_counter;
+      ret   = 0;
+   }
+
+   if (steal > 0)
+   {
+      HuC6280_StealCycles(steal);
+      vce.ws_counter += steal;
+   }
+
+   return ret;
+}
+
+void VCE_IRQChanged(void)
+{
+   /* That of a chip that is not there is always 0 */
+   if ((VDC[0].status | VDC[1].status) & VDC_STATUS_IRQ)
+      HuCPU.IRQlow |= HUC6280_IRQ1;
+   else
+      HuCPU.IRQlow &= ~HUC6280_IRQ1;
+}
+
+/* With a change of the dot clock, and at both ends of a frame */
+static void note_resolution(void)
+{
+   int index = scanline_info_count;
+
+   if (vce.NeedSLReset || !index)
+   {
+      index = 0;
+      memset(&resolution, 0, sizeof(resolution));
+   }
+
+   /* The last write on a line is the one that counts. */
+   if (index > 0 && (scanline_info[index - 1].line == vce.scanline
+            || index == FRAME_LINES + 1))
+      index--;
+
+   scanline_info[index].rate = vce.dot_clock;
+   scanline_info[index].line = vce.scanline;
+   scanline_info_count       = index + 1;
+
+   if (vce.dot_clock > resolution.rate || !resolution.width)
+   {
+      resolution.seen[(vce.dot_clock > 2) ? 2 : vce.dot_clock] = true;
+      resolution.rate  = vce.dot_clock;
+      resolution.start = (VDC[0].HSR >> 8) & 0x7f;
+      resolution.width = VDC[0].HDR & 0x7f;
+   }
+}
+
+static void set_line_ptr(void)
+{
+   vce.scanline_out_ptr = vce.fb
+      ? vce.fb + (vce.scanline % FRAME_LINES) * vce.pitch32 : NULL;
+}
+
+void VCE_StartFrame(MDFN_Surface *surface, MDFN_Rect *DisplayRect, bool skip)
+{
+   vce.FrameDone      = false;
+   vce.hires          = setting_pce_scaling == 2;
+   vce.scanline_start = setting_pce_initial_scanline;
+   vce.scanline_end   = setting_pce_last_scanline;
+   vce.frame_line     = 14 + ((vce.scanline_end + 1 > 240)
+         ? vce.scanline_end + 1 : 240);
+   vce.skipframe      = skip;
+   vce.pitch32        = 0;
+   vce.fb             = NULL;
+
+   if (!skip)
+   {
+      DisplayRect->x  = 0;
+      DisplayRect->w  = 1365;
+      DisplayRect->y  = 14 + vce.scanline_start;
+      DisplayRect->h  = vce.scanline_end - vce.scanline_start + 1;
+
+      vce.pitch32     = surface->pitch;
+      vce.fb          = surface->pixels;
+   }
+
+   set_line_ptr();
+}
+
+/* Writes "count" pixels of one line, "repeat" times each. "offset" starts left
+ * of the visible area by wrapping around the line. */
+static void emit_pixels(uint32_t offset, const uint16_t *pixels, int32_t count,
+      int32_t repeat)
+{
+   const bpp_t *clut = vce.color_table_cache;
+   bpp_t *line       = vce.scanline_out_ptr;
+
+   while (count > 0)
+   {
+      bpp_t *out;
+      int32_t i;
+      int32_t run;
+
+      offset &= LINE_PIXELS - 1;
+      out     = line + offset;
+      run     = LINE_PIXELS - offset;
+
+      if (repeat == 1)
+      {
+         if (run > count)
+            run = count;
+
+         for (i = 0; i < run - 3; i += 4)
+         {
+            const bpp_t a = clut[pixels[i]];
+            const bpp_t b = clut[pixels[i + 1]];
+            const bpp_t c = clut[pixels[i + 2]];
+            const bpp_t d = clut[pixels[i + 3]];
+            out[i]        = a;
+            out[i + 1]    = b;
+            out[i + 2]    = c;
+            out[i + 3]    = d;
+         }
+         for (; i < run; i++)
+            out[i] = clut[pixels[i]];
+
+         offset += run;
+      }
+      else if (run >= count * repeat)
+      {
+         run     = count;
+         offset += run * repeat;
+
+         for (i = 0; i < run; i++, out += repeat)
+         {
+            /* 2 to 4 times */
+            const bpp_t pix    = clut[pixels[i]];
+            out[0]             = pix;
+            out[1]             = pix;
+            out[repeat - 1]    = pix;
+            out[repeat >> 1]   = pix;
+         }
+      }
+      else
+      {
+         /* It crosses the end of the line */
+         const bpp_t pix = clut[pixels[0]];
+
+         for (i = 0; i < repeat; i++)
+            line[(offset + i) & (LINE_PIXELS - 1)] = pix;
+
+         run     = 1;
+         offset += repeat;
+      }
+
+      pixels += run;
+      count  -= run;
+   }
+}
+
+static void emit_fill(uint32_t offset, uint16_t fill, int32_t count)
+{
+   const bpp_t pix = vce.color_table_cache[fill];
+
+   while (count > 0)
+   {
+      bpp_t *out;
+      int32_t i;
+      int32_t run;
+
+      offset &= LINE_PIXELS - 1;
+      out     = vce.scanline_out_ptr + offset;
+      run     = LINE_PIXELS - offset;
+      if (run > count)
+         run = count;
+
+      for (i = 0; i < run; i++)
+         out[i] = pix;
+
+      offset += run;
+      count  -= run;
+   }
+}
+
+/* HuC6202: picks between the two VDCs for every pixel. The window setting holds
+ * for whole stretches of the line, so it is resolved per stretch. */
+static void mix_vdcs(uint16_t *out, const VDC_Span *spans, int32_t count)
+{
+   static const uint8_t prio_select[4]       = { 1, 1, 0, 0 };
+   static const uint8_t prio_shift[4]        = { 4, 0, 4, 0 };
+   static const enum pixels_mix mix_modes[4] =
+   {
+      PIXELS_FIRST, PIXELS_SPRITES_2, PIXELS_BACKGROUND_2, PIXELS_FIRST
+   };
+   const uint16_t *pixels[2];
+   unsigned chip;
+
+   for (chip = 0; chip < 2; chip++)
+   {
+      uint16_t *blank = vce.blank_line[chip];
+
+      pixels[chip]    = spans[chip].pixels;
+
+      if (!pixels[chip])
+      {
+         /* It is the same one all the time */
+         if (blank[0] != spans[chip].fill)
+         {
+            unsigned i;
+            for (i = 0; i < LINE_PIXELS; i++)
+               blank[i] = spans[chip].fill;
+         }
+         pixels[chip] = blank;
+      }
+   }
+
+   while (count > 0)
+   {
+      int32_t run   = count;
+      int in_window = 0;
+      uint8_t pb;
+
+      for (chip = 0; chip < 2; chip++)
+      {
+         const int32_t left = vce.window_counter[chip] - 0x40;
+
+         if (left > 0)
+         {
+            in_window |= 1 << chip;
+            if (run > left)
+               run = left;
+         }
+      }
+
+      for (chip = 0; chip < 2; chip++)
+         if (in_window & (1 << chip))
+            vce.window_counter[chip] -= run;
+
+      pb = (vce.priority[prio_select[in_window]] >> prio_shift[in_window]) & 0xF;
+
+      switch (pb & 3)
+      {
+         case 0:
+            memset(out, 0, run * sizeof(uint16_t));
+            break;
+
+         case 1:
+            /* A transparent pixel falls through to the other, disabled chip */
+            pixels_single(out, pixels[0], run, 1);
+            break;
+
+         case 2:
+            pixels_single(out, pixels[1], run, 0);
+            break;
+
+         case 3:
+            /* Dai MakaiMura uses setting 1, and expects VDC #2 sprites in front
+             * of VDC #1 background, but behind VDC #1's sprites. */
+            pixels_mix(out, pixels[0], pixels[1], run, mix_modes[pb >> 2]);
+            break;
+      }
+
+      out       += run;
+      pixels[0] += run;
+      pixels[1] += run;
+      count     -= run;
+   }
+}
+
+static void run_dots(int32_t dots)
+{
+   VDC_Span spans[2];
+   const bool skip      = vce.skipframe
+      || vce.scanline < 14 + vce.scanline_start
+      || vce.scanline > 14 + vce.scanline_end;
+   const int32_t repeat = vce.hires ? vce.dot_clock_ratio : 1;
+
+   vce.child_event[0]    = VDC_Run(&VDC[0], dots, vce.pixel_buffer[0], skip,
+         &spans[0]);
+   if (vce.sgfx)
+      vce.child_event[1] = VDC_Run(&VDC[1], dots, vce.pixel_buffer[1], skip,
+            &spans[1]);
+
+   if (skip)
+      return;
+
+   if (vce.sgfx)
+   {
+      mix_vdcs(vce.mix_buffer, spans, dots);
+      spans[0].pixels = vce.mix_buffer;
+   }
+
+   if (spans[0].pixels)
+      emit_pixels(vce.pixel_offset, spans[0].pixels, dots, repeat);
+   else
+      emit_fill(vce.pixel_offset, spans[0].fill, dots * repeat);
+
+   vce.pixel_offset += dots * repeat;
+}
+
+static void start_line(void)
+{
+   if (vce.sgfx)
+   {
+      const int add         = 8 + ((vce.dot_clock == 1) ? 38 : 24);
+      vce.window_counter[0] = vce.winwidths[0] + add;
+      vce.window_counter[1] = vce.winwidths[1] + add;
+   }
+
+   if (vce.NeedSLReset)
+   {
+      vce.scanline = 0;
+      note_resolution();
+      vce.NeedSLReset = false;
+   }
+   else
+      vce.scanline++;
+
+   if (vce.scanline == vce.frame_line)
+      vce.FrameDone = true;
+
+   if (vce.scanline == vce.frame_line || vce.scanline == 123)
+      HuCPU.IRQlow |= HUC6280_EXIT;
+
+   set_line_ptr();
+   vce.pixel_offset = 0;
+
+   if (!vce.skipframe)
+   {
+      static const uint8_t offsets[2][2][4] =
+      {
+         {
+            { 8 + 24,      8 + 38,      8 + 96,      8 + 96 },
+            { 8 + 24 - 12, 8 + 38 - 16, 8 + 96 - 24, 8 + 96 - 24 }
+         },
+         {
+            { 128,         136,         208,         208 },
+            { 128 - 48,    136 - 48,    208 - 48,    208 - 48 }
+         }
+      };
+
+      vce.pixel_offset = LINE_PIXELS
+         - offsets[vce.hires ? 1 : 0][vce.ShowHorizOS ? 1 : 0][vce.dot_clock];
+   }
+}
+
+static int32_t MDFN_FASTCALL sync_to(const int32_t timestamp)
+{
+   int32_t clocks = timestamp - vce.last_ts;
+
+   vce.cd_event  -= clocks;
+   if (vce.cd_event <= 0)
+      vce.cd_event = PCECD_Run(timestamp);
+
+   while (clocks > 0)
+   {
+      int32_t dots;
+      int32_t chunk = vce.child_event[0];
+
+      if (vce.sgfx && chunk > vce.child_event[1])
+         chunk = vce.child_event[1];
+
+      chunk = chunk * vce.dot_clock_ratio - vce.clock_divider;
+
+      if (chunk > clocks)
+         chunk = clocks;
+      if (chunk > vce.hblank_counter)
+         chunk = vce.hblank_counter;
+      if (chunk > vce.vblank_counter)
+         chunk = vce.vblank_counter;
+      if (MDFN_UNLIKELY(chunk <= 0))
+         chunk = 1;
+
+      /* Exact for the ratios in use up to 32767, and never more than 1365 + 3 */
+      vce.clock_divider  += chunk;
+      dots                = ((uint32_t)vce.clock_divider
+            * vce_reciprocals[vce.dot_clock]) >> 16;
+      vce.clock_divider  -= dots * vce.dot_clock_ratio;
+
+      /* Or else a VDC says when the next one is */
+      if (dots > 0)
+         run_dots(dots);
+
+      clocks             -= chunk;
+      vce.hblank_counter -= chunk;
+      vce.vblank_counter -= chunk;
+
+      if (vce.hblank_counter <= 0)
+      {
+         vce.hblank         = !vce.hblank;
+         vce.hblank_counter = vce.hblank ? 237 : 1128;
+
+         if (!vce.hblank)
+            start_line();
+
+         vce.child_event[0]    = VDC_HSync(&VDC[0], vce.hblank);
+         if (vce.sgfx)
+            vce.child_event[1] = VDC_HSync(&VDC[1], vce.hblank);
+      }
+
+      if (vce.vblank_counter <= 0)
+      {
+         vce.vblank         = !vce.vblank;
+         vce.vblank_counter = vce.vblank ? 4095
+            : (vce.lc263 ? 358995 : 357630) - 4095;
+
+         if (!vce.vblank)
+            vce.NeedSLReset = true;
+
+         vce.child_event[0]    = VDC_VSync(&VDC[0], vce.vblank);
+         if (vce.sgfx)
+            vce.child_event[1] = VDC_VSync(&VDC[1], vce.vblank);
+      }
+   }
+
+   vce.last_ts = timestamp;
+
+   return calc_next_event();
+}
+
+bool VCE_RunPartial(void)
+{
+   HuCPU.EventHandler = sync_to;
+
+   if (!PCE_IsCD)
+      vce.cd_event    = 0x3FFFFFFF;
+   vce.ws_counter     = 0;
+
+   HuC6280_Run();
+
+   if (PCE_IsCD)
+      VCE_SetCDEvent(PCECD_Run(HuCPU.timestamp));
+
+   HuC6280_SetEvent(sync_to(HuCPU.timestamp));
+
+   return vce.FrameDone;
+}
+
+void VCE_ResetTS(int32_t ts_base)
+{
+   vce.last_ts = ts_base;
+}
+
+/* This does not sync, so that cd_event and the event of the CPU count from
+ * different times. */
+void VCE_SetCDEvent(int32_t cycles)
+{
+   const int32_t time_behind = HuCPU.timestamp - vce.last_ts;
+
+   vce.cd_event = cycles + time_behind;
+   HuC6280_SetEvent(calc_next_event() - time_behind);
+}
+
+/* The first color of a palette is that of the background's or the sprites'
+ * first palette. */
+static void fix_color(unsigned entry)
+{
+   const bpp_t *clut = vce.surf_clut[vce.bw ? 1 : 0];
+
+   if (!(entry & 0xFF))
+   {
+      unsigned i;
+      for (i = 0; i < 16; i++)
+         vce.color_table_cache[entry + (i << 4)] = clut[vce.color_table[entry]];
+   }
+   else if (entry & 0xF)
+      vce.color_table_cache[entry] = clut[vce.color_table[entry]];
+}
+
+static void fix_all_colors(void)
+{
+   unsigned i;
+
+   for (i = 0; i < 0x200; i++)
+      fix_color(i);
+}
+
+static void set_cr(uint8_t V)
+{
+   const bool bw       = (V & 0x80) != 0;
+
+   if (bw != vce.bw)
+   {
+      vce.bw           = bw;
+      fix_all_colors();
+   }
+
+   vce.CR              = V;
+   vce.lc263           = (V & 0x04) != 0;
+   vce.dot_clock       = V & 0x3;
+   vce.dot_clock_ratio = vce_ratios[vce.dot_clock];
+
+   note_resolution();
+}
+
+void VCE_SetPixelFormat(const uint8_t *CustomColorMap, uint32_t CustomColorMapLen)
+{
+   unsigned x;
+
+   for (x = 0; x < 512; x++)
+   {
+      int r, g, b;
+      int bw_r, bw_g, bw_b;
+
+      if (CustomColorMap)
+      {
+         r = CustomColorMap[x * 3 + 0];
+         g = CustomColorMap[x * 3 + 1];
+         b = CustomColorMap[x * 3 + 2];
+      }
+      else
+      {
+         b = 36 * (x & 0x007);
+         r = 36 * ((x & 0x038) >> 3);
+         g = 36 * ((x & 0x1c0) >> 6);
+      }
+
+      if (CustomColorMap && CustomColorMapLen == 1024)
+      {
+         bw_r = CustomColorMap[(512 + x) * 3 + 0];
+         bw_g = CustomColorMap[(512 + x) * 3 + 1];
+         bw_b = CustomColorMap[(512 + x) * 3 + 2];
+      }
+      else
+         bw_r = bw_g = bw_b = (int)floor(0.5 + 0.300 * r + 0.589 * g + 0.111 * b);
+
+      vce.surf_clut[0][x] = MAKECOLOR(r, g, b, 0);
+      vce.surf_clut[1][x] = MAKECOLOR(bw_r, bw_g, bw_b, 0);
+   }
+
+   fix_all_colors();
+}
+
+uint8_t VCE_Read(uint32_t A)
+{
+   uint8_t ret = 0xFF;
+
+   sync_to(HuCPU.timestamp);
+
+   switch (A & 0x7)
+   {
+      case 4:
+         ret = vce.color_table[vce.ctaddress] & 0xFF;
+         break;
+
+      case 5:
+         ret = (vce.color_table[vce.ctaddress] >> 8) | 0xFE;
+         vce.ctaddress = (vce.ctaddress + 1) & 0x1FF;
+         break;
+   }
+
+   HuC6280_SetEvent(calc_next_event());
+
+   return ret;
+}
+
+void VCE_Write(uint32_t A, uint8_t V)
+{
+   uint16_t *color;
+
+   sync_to(HuCPU.timestamp);
+
+   color = &vce.color_table[vce.ctaddress];
+
+   switch (A & 0x7)
+   {
+      case 0:
+         /* FIXME: This is wrong. A total fix requires to change what
+          * clock_divider means. */
+         if ((V & 0x3) != vce.dot_clock)
+            vce.clock_divider = 0;
+         set_cr(V);
+         break;
+
+      case 2:
+         vce.ctaddress = (vce.ctaddress & 0x100) | V;
+         break;
+
+      case 3:
+         vce.ctaddress = (vce.ctaddress & 0x0FF) | ((V & 1) << 8);
+         break;
+
+      case 4:
+         *color = (*color & 0x100) | V;
+         fix_color(vce.ctaddress);
+         break;
+
+      case 5:
+         *color = (*color & 0x0FF) | ((V & 1) << 8);
+         fix_color(vce.ctaddress);
+         vce.ctaddress = (vce.ctaddress + 1) & 0x1FF;
+         break;
+   }
+
+   HuC6280_SetEvent(calc_next_event());
+}
+
+uint8_t VCE_ReadVDC(uint32_t A)
+{
+   uint8_t ret = 0;
+
+   sync_to(HuCPU.timestamp);
+
+   if (!vce.sgfx)
+      ret = VDC_Read(&VDC[0], A);
+   else if (A & 0x8)
+   {
+      switch (A & 0x1F)
+      {
+         case 0x8: ret = vce.priority[0];       break;
+         case 0x9: ret = vce.priority[1];       break;
+         case 0xA: ret = vce.winwidths[0];      break;
+         case 0xB: ret = vce.winwidths[0] >> 8; break;
+         case 0xC: ret = vce.winwidths[1];      break;
+         case 0xD: ret = vce.winwidths[1] >> 8; break;
+      }
+   }
+   else
+      ret = VDC_Read(&VDC[(A >> 4) & 1], A);
+
+   HuC6280_SetEvent(calc_next_event());
+
+   return ret;
+}
+
+void VCE_WriteVDC(uint32_t A, uint8_t V)
+{
+   sync_to(HuCPU.timestamp);
+
+   if (!vce.sgfx)
+      VDC_Write(&VDC[0], A, V);
+   else
+   {
+      if (A >> 31)
+         A |= vce.st_mode << 4;
+
+      switch (A & 0x1F)
+      {
+         case 0x8:
+         case 0x9:
+            vce.priority[A & 1] = V;
+            break;
+
+         case 0xA:
+         case 0xC:
+            vce.winwidths[(A >> 2) & 1] = (vce.winwidths[(A >> 2) & 1] & 0x300) | V;
+            break;
+
+         case 0xB:
+         case 0xD:
+            vce.winwidths[(A >> 2) & 1] = (vce.winwidths[(A >> 2) & 1] & 0x0FF)
+               | ((V & 3) << 8);
+            break;
+
+         case 0xE:
+            vce.st_mode = V & 1;
+            break;
+
+         default:
+            if (!(A & 0x8))
+               VDC_Write(&VDC[(A >> 4) & 1], A, V);
+            break;
+      }
+   }
+
+   HuC6280_SetEvent(calc_next_event());
+}
+
+void VCE_SetVDCUnlimitedSprites(bool nospritelimit)
+{
+   VDC[0].unlimited_sprites = nospritelimit;
+   VDC[1].unlimited_sprites = nospritelimit;
+}
+
+void VCE_SetShowHorizOS(bool show)
+{
+   vce.ShowHorizOS = show;
+}
+
+void VCE_Init(bool want_sgfx)
+{
+   memset(&vce, 0, sizeof(vce));
+
+   vce.sgfx           = want_sgfx;
+   vce.cd_event       = 1;
+   vce.child_event[0] = 1;
+   vce.child_event[1] = 1;
+
+   VDC_Init(&VDC[0]);
+   VDC_Init(&VDC[1]);
+}
+
+void VCE_Reset(void)
+{
+   unsigned i;
+
+   vce.last_ts           = 0;
+   vce.pixel_offset      = 0;
+   vce.clock_divider     = 0;
+   vce.ws_counter        = 0;
+   vce.scanline          = 0;
+   vce.CR                = 0;
+   vce.dot_clock         = 0;
+   vce.dot_clock_ratio   = vce_ratios[0];
+   vce.lc263             = false;
+   vce.bw                = false;
+   vce.ctaddress         = 0;
+   vce.hblank            = true;
+   vce.vblank            = true;
+   vce.NeedSLReset       = false;
+   vce.hblank_counter    = 237;
+   vce.vblank_counter    = 4095 + 30;
+
+   for (i = 0; i < 0x200; i++)
+      vce.color_table[i] = ((i ^ (i >> 3)) & 1) ? 0x000 : 0x1FF;
+   fix_all_colors();
+
+   vce.child_event[0]    = VDC_Reset(&VDC[0]);
+   if (vce.sgfx)
+      vce.child_event[1] = VDC_Reset(&VDC[1]);
+
+   vce.priority[0]       = 0x11;
+   vce.priority[1]       = 0x11;
+   vce.winwidths[0]      = 0;
+   vce.winwidths[1]      = 0;
+   vce.window_counter[0] = 0x40;
+   vce.window_counter[1] = 0x40;
+   vce.st_mode           = 0;
+
+   set_line_ptr();
+}
+
+static int32_t clamp(int32_t v, int32_t low, int32_t high)
+{
+   return (v < low) ? low : (v > high) ? high : v;
+}
+
+int VCE_StateAction(StateMem *sm, int load, int data_only)
+{
+   static SFORMAT VCE_StateRegs[] =
+   {
+      SFVARN(vce.CR, "VCECR"),
+      SFVARN(vce.ws_counter, "ws_counter"),
+      SFVARN(vce.ctaddress, "ctaddress"),
+      SFVARN(vce.color_table, "color_table"),
+      SFVARN(vce.clock_divider, "clock_divider"),
+      SFVARN(vce.child_event, "child_event"),
+      SFVARN(vce.scanline, "scanline"),
+      SFVARN(vce.pixel_offset, "pixel_offset"),
+      SFVARN(vce.hblank_counter, "hblank_counter"),
+      SFVARN(vce.vblank_counter, "vblank_counter"),
+      SFVARBN(vce.hblank, "hblank"),
+      SFVARBN(vce.vblank, "vblank"),
+      SFVARBN(vce.NeedSLReset, "NeedSLReset"),
+      SFEND
+   };
+
+   static SFORMAT VPC_StateRegs[] =
+   {
+      SFVARN(vce.priority, "priority"),
+      SFVARN(vce.winwidths, "winwidths"),
+      SFVARN(vce.st_mode, "st_mode"),
+      SFVARN(vce.window_counter, "window_counter"),
+      SFEND
+   };
+
+   int ret = MDFNSS_StateAction(sm, load, data_only, VCE_StateRegs, "VCE", false);
+
+   if (vce.sgfx)
+      ret &= MDFNSS_StateAction(sm, load, data_only, VPC_StateRegs, "VPC", false);
+
+   if (load)
+   {
+      unsigned i;
+
+      for (i = 0; i < 0x200; i++)
+         vce.color_table[i] &= 0x1FF;
+
+      vce.ctaddress        &= 0x1FF;
+      vce.st_mode          &= 1;
+      vce.scanline          = clamp(vce.scanline, 0, FRAME_LINES);
+      vce.hblank_counter    = clamp(vce.hblank_counter, 1, 1365);
+      vce.vblank_counter    = clamp(vce.vblank_counter, 1, 400000);
+      vce.child_event[0]    = clamp(vce.child_event[0], 1, 1024);
+      vce.child_event[1]    = clamp(vce.child_event[1], 1, 1024);
+      vce.window_counter[0] = clamp(vce.window_counter[0], 0, 4096);
+      vce.window_counter[1] = clamp(vce.window_counter[1], 0, 4096);
+      if (vce.cd_event < 1)
+         vce.cd_event       = 1;
+
+      set_cr(vce.CR);
+      vce.clock_divider     = (uint32_t)vce.clock_divider % vce.dot_clock_ratio;
+      fix_all_colors();
+   }
+
+   ret    &= VDC_StateAction(sm, load, data_only, 0);
+   if (vce.sgfx)
+      ret &= VDC_StateAction(sm, load, data_only, 1);
+
+   return ret;
+}
+
+/* Makes a line of a frame with more than one dot clock as wide as the widest */
+static void widen_line(bpp_t *line, int width, int scale)
+{
+   int i;
+
+   switch (scale)
+   {
+      case 4:
+         for (i = width - 1; i >= 0; i--)
+         {
+            const bpp_t pix = line[i];
+            line[i * 4 + 0] = pix;
+            line[i * 4 + 1] = pix;
+            line[i * 4 + 2] = pix;
+            line[i * 4 + 3] = pix;
+         }
+         break;
+
+      case 3:
+         for (i = width - 1; i >= 0; i--)
+         {
+            const bpp_t pix = line[i];
+            line[i * 3 + 0] = pix;
+            line[i * 3 + 1] = pix;
+            line[i * 3 + 2] = pix;
+         }
+         break;
+
+      case 2:
+         for (i = width - 1; i >= 0; i--)
+         {
+            const bpp_t pix = line[i];
+            line[i * 2 + 0] = pix;
+            line[i * 2 + 1] = pix;
+         }
+         break;
+   }
+}
+
+void VCE_EndFrame(MDFN_Rect *DisplayRect)
+{
+   static const int line_widths[2][4] =
+   {
+      { 256,      341,      512,      512 },
+      { 256 + 24, 341 + 32, 512 + 48, 512 + 48 }
+   };
+
+   const int *widths = line_widths[vce.ShowHorizOS ? 1 : 0];
+   bool scale_hires  = vce.hires;
+   int rate, width, start;
+
+   note_resolution();
+
+   if (!scale_hires
+         && resolution.seen[0] + resolution.seen[1] + resolution.seen[2] > 1)
+   {
+      int i;
+
+      for (i = 0; i < scanline_info_count - 1; i++)
+      {
+         int line;
+         int scale      = 0;
+         const int from = scanline_info[i].line;
+         const int to   = scanline_info[i + 1].line;
+
+         rate           = scanline_info[i].rate;
+
+         if (!resolution.seen[1])
+         {
+            /* 512 */
+            if (rate != 0)
+               continue;
+            scale       = 2;
+         }
+         else if (setting_pce_scaling == 1)
+         {
+            /* 341: centers those with 256 */
+            if (rate != 0)
+               continue;
+         }
+         else
+         {
+            /* 1024 */
+            scale       = vce_ratios[rate];
+            scale_hires = true;
+         }
+
+         if (vce.skipframe)
+            continue;
+
+         for (line = from; line < to; line++)
+         {
+            bpp_t *out = vce.fb + line * vce.pitch32;
+
+            if (scale)
+               widen_line(out, widths[rate], scale);
+            else
+            {
+               const int adjust = (widths[1] - widths[0]) / 2;
+
+               memmove(out + adjust, out, widths[0] * sizeof(*out));
+               memset(out, 0, adjust * sizeof(*out));
+               memset(out + widths[0] + adjust, 0, (adjust + 1) * sizeof(*out));
+            }
+         }
+      }
+   }
+
+   rate  = resolution.rate;
+   width = (resolution.width + 1) * 8;
+   start = resolution.start * 8;
+
+   if (setting_pce_crop_h_overscan)
+   {
+      static const int horiz_start[4] = { 16, 40, 80, 80 };
+      static const int horiz_width[4] = { 256, 320, 512, 512 };
+      static const int horiz_over[4]  = { 280, 376, 608, 608 };
+
+      /* Mednafen overscan: 256 - 341.3 - 512, 280 - 373.3 - 560 = clean 1024 dot clock scaling math */
+      static const int horiz_adjust[4] = { 32 - 24, (59 - 32) + 2, (160 - 48) + 16, (160 - 48) + 16 };
+
+      /*
+      Horizontal Overscan
+      2  2 31 3 `` 16 256 16 = 288 `` 12 256 12 = 280    Bonk's Adventure
+      2  2 31 4 `` 16 256 16 = 288 `` 12 256 12 = 280    240p test suite (*)
+      2  3 31 4 `` 24 256  8 = 288 `` 20 256  4 = 280    Super Darius
+        -----------------------------------------------    Final Blaster
+
+
+      3  6 37 7 `` 48 304 48 = 400 `` 34 304 35 = 373    Wizardry
+      3  5 39 6 `` 40 320 40 = 400 `` 26 320 27 = 373    240p test suite (*)
+      3  4 41 6 `` 32 336 32 = 400 `` 18 336 19 = 373    R-Type I (U)
+      3  3 43 6 `` 24 352 24 = 400 `` 10 352 11 = 373    Ninja Spirit
+      2  3 43 3 `` 24 352 24 = 400 `` 10 352 11 = 373    TV Sports Basketball  (16px left/right crop)
+      9  4 43 4 `` 32 352 16 = 400 `` xx 352 xx = 373    Addams Family         (376 + overdraw)
+      2  5 43 6 `` 40 352  8 = 400 `` xx 352 xx = 373    Asuka 120% dialogue   (376 + overdraw)
+      2  4 45 6 `` 32 368  0 = 400 ``  2 368  3 = 373    Asuka 120% logo       (376 + overdraw)
+
+
+      5 10 63 8 `` 80 512 80 = 672 `` 24 512 24 = 560    240p test suite (*)
+      2 12 63 0 `` 96 512 64 = 672 `` 40 512  8 = 560    Asuka 120% multi-res
+      0  8 67 0 `` 64 544 64 = 672 ``  8 544  8 = 560    TV Sports Basketball
+      */
+
+      if (width >= horiz_width[rate])
+      {
+         if (width + start > horiz_over[rate])
+            width = horiz_over[rate] - start;
+
+         DisplayRect->x = start;
+         DisplayRect->w = width;
+      }
+      else
+      {
+         DisplayRect->x = horiz_start[rate];
+         DisplayRect->w = horiz_width[rate];
+      }
+
+      DisplayRect->x -= horiz_adjust[rate] / 2;
+
+      if (scale_hires)
+      {
+         DisplayRect->x *= vce_ratios[rate];
+         DisplayRect->w *= vce_ratios[rate];
+
+         if (rate == 1)
+            DisplayRect->x += 2;
+      }
+   }
+   else
+   {
+      DisplayRect->x = 0;
+
+      if (scale_hires)
+         DisplayRect->w = 1024 + (vce.ShowHorizOS ? 96 : 0);
+      else
+         DisplayRect->w = widths[rate] + ((rate == 1) ? 2 : 0);
+   }
+
+   vce_resolution.max_rate = scale_hires ? 4 : rate;
+   vce_resolution.res_256  = resolution.seen[0];
+   vce_resolution.res_352  = resolution.seen[1];
+   vce_resolution.res_512  = resolution.seen[2];
+
+   DisplayRect->y = 14 + vce.scanline_start;
+   DisplayRect->h = vce.scanline_end - vce.scanline_start + 1;
+}
