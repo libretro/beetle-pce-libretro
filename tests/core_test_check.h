@@ -711,6 +711,76 @@ static int check_first_disc(void)
    return ok;
 }
 
+/* The picture with overscan cropped to what the game shows, for a display that
+ * starts at a tile. Every line of the background has one color, and the next
+ * line has another. */
+static int check_display_start(unsigned tile)
+{
+   unsigned loop;
+   int ok;
+
+   memset(rom, 0xff, ROM_SIZE);
+   pc = 0;
+   op1(0x78);
+   op1(0xd4);
+   op2(0xa9, 0xff); op2(0x53, 0x01);
+   op2(0xa9, 0xf8); op2(0x53, 0x02);
+   op2(0xa2, 0xff); op1(0x9a);
+
+   /* All of the map is tile 64, which comes right after it. */
+   vdc_reg(0x05, 0x0000);
+   vdc_reg(0x00, 0x0000);
+   op2(0x03, 0x02);
+   op2(0xa0, 0x04);
+   op2(0xa2, 0x00);
+   loop = pc;
+   op2(0x13, 0x40);
+   op2(0x23, 0x00);
+   op1(0xca);
+   branch_back(0xd0, loop);
+   op1(0x88);
+   branch_back(0xd0, loop);
+   for (loop = 0; loop < 16; loop++)
+   {
+      op2(0x13, (loop < 8 && (loop & 1)) ? 0xff : 0x00);
+      op2(0x23, 0x00);
+   }
+
+   /* Color 1 is white. */
+   op2(0xa9, 0x01); op3(0x8d, 0x0402);
+   op3(0x9c, 0x0403);
+   op2(0xa9, 0xff); op3(0x8d, 0x0404);
+   op2(0xa9, 0x01); op3(0x8d, 0x0405);
+
+   vdc_reg(0x07, 0x0000);
+   vdc_reg(0x08, 0x0000);
+   vdc_reg(0x09, 0x0000);
+   vdc_reg(0x0a, (tile << 8) | 0x02);
+   vdc_reg(0x0b, 0x031f);
+   vdc_reg(0x0c, 0x0f02);
+   vdc_reg(0x0d, 0x00ef);
+   vdc_reg(0x0e, 0x0003);
+   vdc_reg(0x05, 0x0080);
+   loop = pc;
+   branch_back(0x80, loop);
+   vectors(0xe000 + loop, 0xe000 + loop, 0xe000 + loop, 0xe000);
+
+   opt_key[opt_count]   = "pce_h_overscan";
+   opt_val[opt_count++] = "auto";
+   ok          = start("rom.pce", rom, ROM_SIZE, "pce");
+   opt_count--;
+   if (!ok)
+      return 0;
+   run_frames(4);
+   width_max   = 0;
+   mixed_lines = 0;
+   count_mixed = 1;
+   run_frames(2);
+   count_mixed = 0;
+   stop();
+   return width_max == 256 && !mixed_lines;
+}
+
 /* Both of the values for the fastest dot clock give the same picture. */
 static int check_dot_clock(void)
 {
@@ -1026,6 +1096,10 @@ static int run_checks(void)
    failed += report("cheats", check_cheats());
    failed += report("dot clock settings 2 and 3 are the same",
          check_dot_clock());
+   failed += report("display that starts at the left edge",
+         check_display_start(0));
+   failed += report("display that starts past the right edge",
+         check_display_start(0x7f));
    failed += report("interrupt after a branch below address 0",
          check_branch_below_0());
    failed += report("timer while the VDC is read", check_timer());

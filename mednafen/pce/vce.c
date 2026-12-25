@@ -38,6 +38,9 @@
 /* Of a line of the picture, with what is not visible of it */
 #define LINE_PIXELS 2048
 
+/* As far as the picture can go; twice that with high resolution scaling */
+#define VISIBLE_PIXELS 608
+
 #define FRAME_LINES 263
 
 /* How many cycles the CPU can wait for a VDC in a frame */
@@ -85,7 +88,7 @@ static struct
    int32_t frame_line;          /* The one that ends the frame */
 
    bpp_t *fb;                   /* NULL while skipping */
-   bpp_t *scanline_out_ptr;
+   bpp_t *scanline_out_ptr;     /* At the left edge of the picture */
 
    bool sgfx;
    bool skipframe;
@@ -267,99 +270,50 @@ void VCE_StartFrame(MDFN_Surface *surface, MDFN_Rect *DisplayRect, bool skip)
    set_line_ptr();
 }
 
-/* Writes "count" pixels of one line, "repeat" times each. "offset" starts left
- * of the visible area by wrapping around the line. */
-static void emit_pixels(uint32_t offset, const uint16_t *pixels, int32_t count,
+/* Writes "count" pixels, "repeat" times each */
+static void emit_pixels(bpp_t *out, const uint16_t *pixels, int32_t count,
       int32_t repeat)
 {
    const bpp_t *clut = vce.color_table_cache;
-   bpp_t *line       = vce.scanline_out_ptr;
+   int32_t i;
 
-   while (count > 0)
+   if (repeat == 1)
    {
-      bpp_t *out;
-      int32_t i;
-      int32_t run;
-
-      offset &= LINE_PIXELS - 1;
-      out     = line + offset;
-      run     = LINE_PIXELS - offset;
-
-      if (repeat == 1)
+      for (i = 0; i < count - 3; i += 4)
       {
-         if (run > count)
-            run = count;
-
-         for (i = 0; i < run - 3; i += 4)
-         {
-            const bpp_t a = clut[pixels[i]];
-            const bpp_t b = clut[pixels[i + 1]];
-            const bpp_t c = clut[pixels[i + 2]];
-            const bpp_t d = clut[pixels[i + 3]];
-            out[i]        = a;
-            out[i + 1]    = b;
-            out[i + 2]    = c;
-            out[i + 3]    = d;
-         }
-         for (; i < run; i++)
-            out[i] = clut[pixels[i]];
-
-         offset += run;
+         const bpp_t a = clut[pixels[i]];
+         const bpp_t b = clut[pixels[i + 1]];
+         const bpp_t c = clut[pixels[i + 2]];
+         const bpp_t d = clut[pixels[i + 3]];
+         out[i]        = a;
+         out[i + 1]    = b;
+         out[i + 2]    = c;
+         out[i + 3]    = d;
       }
-      else if (run >= count * repeat)
+      for (; i < count; i++)
+         out[i] = clut[pixels[i]];
+   }
+   else
+   {
+      for (i = 0; i < count; i++, out += repeat)
       {
-         run     = count;
-         offset += run * repeat;
-
-         for (i = 0; i < run; i++, out += repeat)
-         {
-            /* 2 to 4 times */
-            const bpp_t pix    = clut[pixels[i]];
-            out[0]             = pix;
-            out[1]             = pix;
-            out[repeat - 1]    = pix;
-            out[repeat >> 1]   = pix;
-         }
+         /* 2 to 4 times */
+         const bpp_t pix  = clut[pixels[i]];
+         out[0]           = pix;
+         out[1]           = pix;
+         out[repeat - 1]  = pix;
+         out[repeat >> 1] = pix;
       }
-      else
-      {
-         /* It crosses the end of the line */
-         const bpp_t pix = clut[pixels[0]];
-
-         for (i = 0; i < repeat; i++)
-            line[(offset + i) & (LINE_PIXELS - 1)] = pix;
-
-         run     = 1;
-         offset += repeat;
-      }
-
-      pixels += run;
-      count  -= run;
    }
 }
 
-static void emit_fill(uint32_t offset, int32_t count)
+static void emit_border(bpp_t *out, int32_t count)
 {
    const bpp_t pix = vce.color_table_cache[VDC_BORDER];
+   int32_t i;
 
-   while (count > 0)
-   {
-      bpp_t *out;
-      int32_t i;
-      int32_t run;
-
-      offset &= LINE_PIXELS - 1;
-      out     = vce.scanline_out_ptr + offset;
-      run     = LINE_PIXELS - offset;
-      if (run > count)
-         run = count;
-
-      for (i = 0; i < run; i++)
-         out[i] = pix;
-
-      offset += run;
-      count  -= run;
-   }
+   for (i = 0; i < count; i++)
+      out[i] = pix;
 }
 
 /* HuC6202: picks between the two VDCs for every pixel. The window setting holds
@@ -456,48 +410,104 @@ static void mix_spans(VDC_Span *first, VDC_Span *second, int32_t count)
    }
 }
 
+/* The windows end at 0x40. */
+static void skip_windows(int32_t count)
+{
+   unsigned chip;
+
+   for (chip = 0; chip < 2; chip++)
+   {
+      const int32_t left = vce.window_counter[chip] - 0x40;
+
+      if (left > 0)
+         vce.window_counter[chip] -= (left < count) ? left : count;
+   }
+}
+
 static void run_dots(int32_t dots)
 {
    VDC_Span spans[2][VDC_MAX_SPANS];
-   unsigned i, count;
+   const VDC_Span *span = spans[0];
    const int32_t repeat = vce.hires ? vce.dot_clock_ratio : 1;
+   /* The part left of the picture is behind the end of the line before. */
+   const int32_t x      = vce.pixel_offset - LINE_PIXELS;
+   const bool on_line   = vce.scanline >= 14 + vce.scanline_start
+      && vce.scanline <= 14 + vce.scanline_end;
+   bpp_t *out;
+   int32_t room;
 
-   if (     vce.skipframe
-         || vce.scanline < 14 + vce.scanline_start
-         || vce.scanline > 14 + vce.scanline_end)
+   /* A frame can start in the middle of a line, after one that was skipped. */
+   if (on_line)
+      vce.pixel_offset += dots * repeat;
+
+   if (vce.skipframe || !on_line)
    {
       VDC_Run(&VDC[0], dots, NULL, NULL);
       if (vce.sgfx)
+      {
          VDC_Run(&VDC[1], dots, NULL, NULL);
+         if (on_line)
+            skip_windows(dots);
+      }
       return;
    }
 
-   count = VDC_Run(&VDC[0], dots, vce.pixel_buffer[0], spans[0]);
+   VDC_Run(&VDC[0], dots, vce.pixel_buffer[0], spans[0]);
    if (vce.sgfx)
-   {
       VDC_Run(&VDC[1], dots, vce.pixel_buffer[1], spans[1]);
-      mix_spans(spans[0], spans[1], dots);
-      emit_pixels(vce.pixel_offset, vce.mix_buffer, dots, repeat);
+
+   /* What is right of the picture is not needed. */
+   room = (vce.hires ? 2 * VISIBLE_PIXELS : VISIBLE_PIXELS) - x;
+   if (dots * repeat > room)
+   {
+      const int32_t shown = (room > 0) ? (room + repeat - 1) / repeat : 0;
+
+      if (vce.sgfx)
+      {
+         mix_spans(spans[0], spans[1], shown);
+         skip_windows(dots - shown);
+      }
+      dots = shown;
    }
+   else if (vce.sgfx)
+      mix_spans(spans[0], spans[1], dots);
+
+   out = vce.scanline_out_ptr + x;
+
+   if (vce.sgfx)
+      emit_pixels(out, vce.mix_buffer, dots, repeat);
    else
    {
-      uint32_t offset = vce.pixel_offset;
-
-      for (i = 0; i < count; i++)
+      for (; dots > 0; span++)
       {
-         if (spans[0][i].pixels)
-            emit_pixels(offset, spans[0][i].pixels, spans[0][i].count, repeat);
+         const int32_t run = (span->count < dots) ? span->count : dots;
+
+         if (span->pixels)
+            emit_pixels(out, span->pixels, run, repeat);
          else
-            emit_fill(offset, spans[0][i].count * repeat);
-         offset += spans[0][i].count * repeat;
+            emit_border(out, run * repeat);
+
+         out  += run * repeat;
+         dots -= run;
       }
    }
-
-   vce.pixel_offset += dots * repeat;
 }
 
 static void start_line(void)
 {
+   /* How far to the left of the picture it starts */
+   static const uint8_t offsets[2][2][4] =
+   {
+      {
+         { 8 + 24,      8 + 38,      8 + 96,      8 + 96 },
+         { 8 + 24 - 12, 8 + 38 - 16, 8 + 96 - 24, 8 + 96 - 24 }
+      },
+      {
+         { 128,         136,         208,         208 },
+         { 128 - 48,    136 - 48,    208 - 48,    208 - 48 }
+      }
+   };
+
    if (vce.sgfx)
    {
       const int add         = 8 + ((vce.dot_clock == 1) ? 38 : 24);
@@ -521,25 +531,8 @@ static void start_line(void)
       HuCPU.IRQlow |= HUC6280_EXIT;
 
    set_line_ptr();
-   vce.pixel_offset = 0;
-
-   if (!vce.skipframe)
-   {
-      static const uint8_t offsets[2][2][4] =
-      {
-         {
-            { 8 + 24,      8 + 38,      8 + 96,      8 + 96 },
-            { 8 + 24 - 12, 8 + 38 - 16, 8 + 96 - 24, 8 + 96 - 24 }
-         },
-         {
-            { 128,         136,         208,         208 },
-            { 128 - 48,    136 - 48,    208 - 48,    208 - 48 }
-         }
-      };
-
-      vce.pixel_offset = LINE_PIXELS
-         - offsets[vce.hires ? 1 : 0][vce.ShowHorizOS ? 1 : 0][vce.dot_clock];
-   }
+   vce.pixel_offset = LINE_PIXELS
+      - offsets[vce.hires ? 1 : 0][vce.ShowHorizOS ? 1 : 0][vce.dot_clock];
 }
 
 static void sync_to(const int32_t timestamp)
@@ -892,7 +885,7 @@ void VCE_Reset(void)
    unsigned i;
 
    vce.last_ts           = 0;
-   vce.pixel_offset      = 0;
+   vce.pixel_offset      = LINE_PIXELS;
    vce.clock_divider     = 0;
    vce.ws_counter        = 0;
    vce.scanline          = 0;
@@ -987,6 +980,8 @@ int VCE_StateAction(StateMem *sm, int load, int data_only)
       vce.ctaddress        &= 0x1FF;
       vce.st_mode          &= 1;
       vce.scanline          = clamp(vce.scanline, 0, FRAME_LINES);
+      vce.pixel_offset      = clamp(vce.pixel_offset, LINE_PIXELS - 208,
+            2 * LINE_PIXELS);
       vce.hblank_counter    = clamp(vce.hblank_counter, 1, 1365);
       vce.vblank_counter    = clamp(vce.vblank_counter, 1, 400000);
       vce.window_counter[0] = clamp(vce.window_counter[0], 0, 4096);
@@ -1150,7 +1145,7 @@ void VCE_EndFrame(MDFN_Rect *DisplayRect)
       0  8 67 0 `` 64 544 64 = 672 ``  8 544  8 = 560    TV Sports Basketball
       */
 
-      if (width >= horiz_width[rate])
+      if (width >= horiz_width[rate] && start < horiz_over[rate])
       {
          if (width + start > horiz_over[rate])
             width = horiz_over[rate] - start;
@@ -1165,6 +1160,12 @@ void VCE_EndFrame(MDFN_Rect *DisplayRect)
       }
 
       DisplayRect->x -= horiz_adjust[rate] / 2;
+
+      /* All lines go further to the left than that at their own dot clock, but
+       * not at another. */
+      if (DisplayRect->x < 0
+            && resolution.seen[0] + resolution.seen[1] + resolution.seen[2] > 1)
+         DisplayRect->x = 0;
 
       if (scale_hires)
       {

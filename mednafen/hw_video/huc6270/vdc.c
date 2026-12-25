@@ -248,55 +248,8 @@ static void find_sprites(vdc_t *vdc)
    vdc->sprite_lines_valid = true;
 }
 
-/* A half of 16 pixels. y is the line in the sprite, and right is 1 for the
- * second one. */
-static void add_sprite(vdc_t *vdc, unsigned i, uint32_t y, unsigned right)
-{
-   static const uint8_t height_masks[4] = { 0x00, 0x10, 0x30, 0x30 };
-
-   const uint16_t *sat     = &vdc->SAT[i * 4];
-   const uint32_t flags    = sat[3];
-   const unsigned wide     = (flags >> 8) & 1;
-   const unsigned rows     = height_masks[(flags >> 12) & 3];
-   uint32_t no             = (sat[2] >> 1) & 0x3FF;
-   vdc_sprite_t *spr       = &vdc->SpriteList[vdc->active_sprites++];
-   const uint16_t *pattern;
-
-   if (flags & SPRF_VFLIP)
-      y = (rows | 0xF) - y;
-
-   /* A larger one has the lines from bit 1 on, and the half in bit 0. */
-   no = (no & ~(uint32_t)(rows >> 3)) | ((y & 0x30) >> 3);
-   if (wide)
-      no = (no & ~(uint32_t)1) | (right ^ ((flags & SPRF_HFLIP) ? 1 : 0));
-
-   pattern              = &vdc->VRAM[no * 64 + (y & 15)];
-
-   spr->x               = (sat[1] & 0x3FF) + right * 16;
-   spr->flags           = flags | (i ? 0 : SPRF_SPRITE0);
-   spr->palette_index   = (flags & 0xF) << 4;
-
-   if ((vdc->MWR_cache & 0xC) == 4)
-   {
-      if (sat[2] & 1)
-         pattern       += 32;
-
-      spr->pattern_data[0] = pattern[0];
-      spr->pattern_data[1] = pattern[16];
-      spr->pattern_data[2] = 0;
-      spr->pattern_data[3] = 0;
-   }
-   else
-   {
-      spr->pattern_data[0] = pattern[0];
-      spr->pattern_data[1] = pattern[16];
-      spr->pattern_data[2] = pattern[32];
-      spr->pattern_data[3] = pattern[48];
-   }
-}
-
 /* Whether there is room for one more on the line */
-static int sprite_room(vdc_t *vdc)
+static bool sprite_room(vdc_t *vdc)
 {
    if (vdc->active_sprites == 16)
    {
@@ -305,7 +258,73 @@ static int sprite_room(vdc_t *vdc)
       return vdc->unlimited_sprites;
    }
 
-   return 1;
+   return true;
+}
+
+/* In halves of 16 pixels. y is the line in the sprite. Returns whether there was
+ * room for it. */
+static bool add_sprite(vdc_t *vdc, unsigned i, uint32_t y)
+{
+   static const uint8_t height_masks[4] = { 0x00, 0x10, 0x30, 0x30 };
+
+   const uint16_t *sat     = &vdc->SAT[i * 4];
+   const uint32_t flags    = sat[3];
+   const unsigned rows     = height_masks[(flags >> 12) & 3];
+   const bool two_planes   = (vdc->MWR_cache & 0xC) == 4;
+   uint32_t no             = (sat[2] >> 1) & 0x3FF;
+   uint32_t x              = sat[1] & 0x3FF;
+   uint32_t other          = 0;          /* To the pattern of the other half */
+   const uint16_t *pattern;
+
+   if (flags & SPRF_VFLIP)
+      y     = (rows | 0xF) - y;
+
+   /* A larger one has the lines from bit 1 on, and the half in bit 0. */
+   no       = (no & ~(uint32_t)(rows >> 3)) | ((y & 0x30) >> 3);
+   if (flags & 0x100)
+   {
+      no    = (no & ~(uint32_t)1) | ((flags & SPRF_HFLIP) ? 1 : 0);
+      other = 64;
+   }
+
+   pattern  = &vdc->VRAM[no * 64 + (y & 15)];
+
+   for (;;)
+   {
+      vdc_sprite_t *spr;
+
+      if (!sprite_room(vdc))
+         return false;
+
+      spr                = &vdc->SpriteList[vdc->active_sprites++];
+      spr->x             = x;
+      spr->flags         = flags | (i ? 0 : SPRF_SPRITE0);
+      spr->palette_index = (flags & 0xF) << 4;
+
+      if (two_planes)
+      {
+         const uint16_t *from = pattern + ((sat[2] & 1) ? 32 : 0);
+
+         spr->pattern_data[0] = from[0];
+         spr->pattern_data[1] = from[16];
+         spr->pattern_data[2] = 0;
+         spr->pattern_data[3] = 0;
+      }
+      else
+      {
+         spr->pattern_data[0] = pattern[0];
+         spr->pattern_data[1] = pattern[16];
+         spr->pattern_data[2] = pattern[32];
+         spr->pattern_data[3] = pattern[48];
+      }
+
+      if (!other)
+         return true;
+
+      x       += 16;
+      pattern  = (flags & SPRF_HFLIP) ? pattern - other : pattern + other;
+      other    = 0;
+   }
 }
 
 static void fetch_sprites(vdc_t *vdc)
@@ -329,16 +348,8 @@ static void fetch_sprites(vdc_t *vdc)
             const unsigned i  = word * 32 + compat_ctz(found);
             const uint32_t y  = line - (vdc->SAT[i * 4] & 0x3FF);
 
-            if (!sprite_room(vdc))
+            if (!add_sprite(vdc, i, y))
                goto full;
-            add_sprite(vdc, i, y, 0);
-
-            if (vdc->SAT[i * 4 + 3] & 0x100)
-            {
-               if (!sprite_room(vdc))
-                  goto full;
-               add_sprite(vdc, i, y, 1);
-            }
          }
       }
    }
@@ -719,7 +730,8 @@ static void draw_line(vdc_t *vdc, bool skip)
 
 static void next_hphase(vdc_t *vdc, bool skip)
 {
-   vdc->HPhase = (vdc->HPhase + 1) % HPHASE_COUNT;
+   if (++vdc->HPhase == HPHASE_COUNT)
+      vdc->HPhase = 0;
 
    switch (vdc->HPhase)
    {
@@ -798,6 +810,61 @@ static void test_sat_dma(vdc_t *vdc)
    }
 }
 
+/* What has to do with the time that VRAM is in use. Runs for as long as nothing
+ * changes, at most for "clocks", and returns that. */
+static int32_t run_accesses(vdc_t *vdc, int32_t clocks)
+{
+   int32_t chunk = VDC_NextEvent(vdc);
+
+   if (chunk > clocks)
+      chunk = clocks;
+
+   if (vdc->mystery_counter > 0)
+   {
+      if (chunk > vdc->mystery_counter)
+         chunk = vdc->mystery_counter;
+
+      vdc->mystery_counter -= chunk;
+      if (vdc->mystery_counter <= 0)
+      {
+         vdc->mystery_phase = !vdc->mystery_phase;
+         if (vdc->mystery_phase)
+            vdc->mystery_counter = 16;
+         else
+            commit_pending(vdc);
+      }
+   }
+
+   if (vdc->sprite_cg_fetch_counter > 0)
+   {
+      vdc->sprite_cg_fetch_counter -= chunk;
+      if (vdc->sprite_cg_fetch_counter <= 0)
+         commit_pending(vdc);
+   }
+
+   if (vdc->NeedSATDMATest && vdc->VPhase != VPHASE_VDW)
+      test_sat_dma(vdc);
+
+   if (vdc->DMAPending && vdc->burst_mode)
+   {
+      vdc->DMAPending        = false;
+      vdc->DMARunning        = true;
+      vdc->DMAReadWrite      = false;
+      vdc->VDMA_CycleCounter = 0;
+   }
+
+   if (vdc->sat_dma_counter > 0)
+      run_sat_dma(vdc, chunk);
+   else if (vdc->DMARunning)
+   {
+      const int32_t cycles   = vdc->VDMA_CycleCounter + chunk;
+      vdc->VDMA_CycleCounter = cycles & 1;
+      run_dma(vdc, cycles >> 1);
+   }
+
+   return chunk;
+}
+
 unsigned VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch,
       VDC_Span *spans)
 {
@@ -806,53 +873,15 @@ unsigned VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch,
 
    while (clocks > 0)
    {
-      int32_t chunk = VDC_NextEvent(vdc);
+      int32_t chunk = (clocks < vdc->HPhaseCounter)
+         ? clocks : vdc->HPhaseCounter;
 
-      if (chunk > clocks)
-         chunk = clocks;
-
-      if (vdc->mystery_counter > 0)
-      {
-         if (chunk > vdc->mystery_counter)
-            chunk = vdc->mystery_counter;
-
-         vdc->mystery_counter -= chunk;
-         if (vdc->mystery_counter <= 0)
-         {
-            vdc->mystery_phase = !vdc->mystery_phase;
-            if (vdc->mystery_phase)
-               vdc->mystery_counter = 16;
-            else
-               commit_pending(vdc);
-         }
-      }
-
-      if (vdc->sprite_cg_fetch_counter > 0)
-      {
-         vdc->sprite_cg_fetch_counter -= chunk;
-         if (vdc->sprite_cg_fetch_counter <= 0)
-            commit_pending(vdc);
-      }
-
-      if (vdc->NeedSATDMATest && vdc->VPhase != VPHASE_VDW)
-         test_sat_dma(vdc);
-
-      if (vdc->DMAPending && vdc->burst_mode)
-      {
-         vdc->DMAPending        = false;
-         vdc->DMARunning        = true;
-         vdc->DMAReadWrite      = false;
-         vdc->VDMA_CycleCounter = 0;
-      }
-
-      if (vdc->sat_dma_counter > 0)
-         run_sat_dma(vdc, chunk);
-      else if (vdc->DMARunning)
-      {
-         const int32_t cycles   = vdc->VDMA_CycleCounter + chunk;
-         vdc->VDMA_CycleCounter = cycles & 1;
-         run_dma(vdc, cycles >> 1);
-      }
+      /* Between these there are only the phases of the line. */
+      if (vdc->mystery_counter > 0 || vdc->sprite_cg_fetch_counter > 0
+            || vdc->sat_dma_counter > 0 || vdc->DMARunning
+            || (vdc->DMAPending && vdc->burst_mode)
+            || (vdc->NeedSATDMATest && vdc->VPhase != VPHASE_VDW))
+         chunk = run_accesses(vdc, chunk);
 
       if (vdc->pixel_copy_count > 0)
       {
