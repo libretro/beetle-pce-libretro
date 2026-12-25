@@ -882,16 +882,18 @@ static void retro_led_interface(void)
    }
 }
 
+static void RETRO_CALLCONV no_log(enum retro_log_level level, const char *fmt, ...)
+{
+}
+
 void retro_init(void)
 {
    struct retro_log_callback log;
    const char *dir = NULL;
-   if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log))
+   if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log) && log.log)
       log_cb = log.log;
    else
-      log_cb = NULL;
-
-   CDUtility_Init();
+      log_cb = no_log;
 
    if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir)
    {

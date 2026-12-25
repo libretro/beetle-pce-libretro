@@ -505,22 +505,6 @@ static void CommandCCError(int key, int asc = 0, int ascq = 0)
  SendStatusAndMessage(STATUS_CHECK_CONDITION, 0x00);
 }
 
-static bool ValidateRawDataSector(uint8_t *data, const uint32_t lba)
-{
- if(!Cur_CDIF->ValidateRawSector(data))
- {
-  MDFN_DispMessage(_("Uncorrectable data at sector %d"), lba);
-
-  din->Flush();
-  cd.data_transfer_done = false;
-
-  CommandCCError(SENSEKEY_MEDIUM_ERROR, AP_LEC_UNCORRECTABLE_ERROR);
-  return(false);
- }
-
- return(true);
-}
-
 static void DoMODESELECT6(const uint8_t *cdb)
 {
  if(cdb[4])
@@ -911,8 +895,6 @@ static void DoREADBase(uint32_t sa, uint32_t sc)
  SectorCount = sc;
  if(SectorCount)
  {
-  Cur_CDIF->HintReadSector(sa);	//, sa + sc);
-
   CDReadTimer = (uint64_t)3 * 2048 * System_Clock / CD_DATA_TRANSFER_RATE;
  }
  else
@@ -1296,6 +1278,7 @@ static INLINE void RunCDRead(uint32_t system_timestamp, int32_t run_time)
    else
    {
     uint8_t tmp_read_buf[2352 + 96];
+    int mode;
 
     if(TrayOpen)
     {
@@ -1312,20 +1295,26 @@ static INLINE void RunCDRead(uint32_t system_timestamp, int32_t run_time)
     {
      CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
     }
-    else if(!Cur_CDIF->ReadRawSector(tmp_read_buf, SectorAddr))	//, SectorAddr + SectorCount))
+    else if((mode = Cur_CDIF->ReadDataSector(tmp_read_buf, SectorAddr)) < 0)
     {
      cd.data_transfer_done = FALSE;
 
      CommandCCError(SENSEKEY_ILLEGAL_REQUEST);
     }
-    else if(ValidateRawDataSector(tmp_read_buf, SectorAddr))
+    else if(!mode)
+    {
+     MDFN_DispMessage(_("Uncorrectable data at sector %d"), SectorAddr);
+
+     din->Flush();
+     cd.data_transfer_done = false;
+
+     CommandCCError(SENSEKEY_MEDIUM_ERROR, AP_LEC_UNCORRECTABLE_ERROR);
+    }
+    else
     {
      memcpy(cd.SubPWBuf, tmp_read_buf + 2352, 96);
 
-     if(tmp_read_buf[12 + 3] == 0x2)
-      din->Write(tmp_read_buf + 24, 2048);
-     else
-      din->Write(tmp_read_buf + 16, 2048);
+     din->Write(tmp_read_buf + CDIF::DataOffset(mode), 2048);
 
      GenSubQFromSubPW();
 

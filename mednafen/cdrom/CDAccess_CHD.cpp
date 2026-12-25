@@ -268,8 +268,6 @@ bool CDAccess_CHD::Load(const std::string &path, bool image_memcache)
         Tracks[x].index[i] = INT32_MAX;
       else
         Tracks[x].index[i] = Tracks[x].LBA + (Tracks[x].index[i] - base);
-
-      assert(Tracks[x].index[i] >= 0);
     }
   }
 
@@ -314,7 +312,6 @@ const uint8_t *CDAccess_CHD::LendSector(int32_t lba, const CHDFILE_TRACK_INFO* t
 
 bool CDAccess_CHD::Read_Raw_Sector(uint8_t *buf, int32_t lba)
 {
-  uint8_t SimuQ[0xC];
   int32_t track;
   CHDFILE_TRACK_INFO *ct;
 
@@ -350,7 +347,6 @@ bool CDAccess_CHD::Read_Raw_Sector(uint8_t *buf, int32_t lba)
 
   memset(buf + 2352, 0, 96);
   track = MakeSubPQ(lba, buf + 2352);
-  subq_deinterleave(buf + 2352, SimuQ);
 
   ct = &Tracks[track];
 
@@ -433,6 +429,20 @@ bool CDAccess_CHD::Read_Raw_Sector(uint8_t *buf, int32_t lba)
   return true;
 }
 
+// The tracks and the gaps around them leave no holes
+int32_t CDAccess_CHD::FindTrack(int32_t lba) const
+{
+  int32_t track;
+
+  for (track = FirstTrack; track < LastTrack; track++)
+  {
+    if (lba >= (Tracks[track].LBA - Tracks[track].pregap_dv - Tracks[track].pregap) && lba < (Tracks[track].LBA + Tracks[track].sectors + Tracks[track].postgap))
+      break;
+  }
+
+  return track;
+}
+
 //
 // Note: this function makes use of the current contents(as in |=) in SubPWBuf.
 //
@@ -445,11 +455,7 @@ int32_t CDAccess_CHD::MakeSubPQ(int32_t lba, uint8_t *SubPWBuf) const
   uint32_t m, s, f;
   uint8_t pause_or = 0x00;
 
-  for (track = FirstTrack; track < (FirstTrack + NumTracks); track++)
-  {
-    if (lba >= (Tracks[track].LBA - Tracks[track].pregap_dv - Tracks[track].pregap) && lba < (Tracks[track].LBA + Tracks[track].sectors + Tracks[track].postgap))
-      break;
-  }
+  track = FindTrack(lba);
 
   if (lba < Tracks[track].LBA)
     lba_relative = Tracks[track].LBA - 1 - lba;
@@ -525,6 +531,30 @@ int32_t CDAccess_CHD::MakeSubPQ(int32_t lba, uint8_t *SubPWBuf) const
     SubPWBuf[i] |= (((buf[i >> 3] >> (7 - (i & 0x7))) & 1) ? 0x40 : 0x00) | pause_or;
 
   return track;
+}
+
+bool CDAccess_CHD::Read_Mode1_Data(uint8_t *buf, int32_t lba)
+{
+  const CHDFILE_TRACK_INFO *ct;
+  const uint8_t *sector;
+
+  if (lba >= total_sectors)
+    return false;
+
+  ct = &Tracks[FindTrack(lba)];
+
+  if (ct->DIFormat != DI_FORMAT_MODE1 || lba < (ct->LBA - ct->pregap_dv) || lba >= (ct->LBA + ct->sectors))
+    return false;
+
+  /* A sector that cannot be read is an error, not zeroes */
+  if (!(sector = LendSector(lba, ct)))
+    return false;
+
+  memcpy(buf + 16, sector, 2048);
+  memset(buf + 2352, 0, 96);
+  MakeSubPQ(lba, buf + 2352);
+
+  return true;
 }
 
 bool CDAccess_CHD::Fast_Read_Raw_PW_TSRE(uint8_t *pwbuf, int32_t lba)

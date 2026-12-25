@@ -877,6 +877,7 @@ static int report(const char *name, int ok)
    return ok ? 0 : 1;
 }
 
+#include "../mednafen/cdrom/sector_lec.h"
 #include "core_test_ogg.h"
 #include "core_test_disc.h"
 #include "core_test_check.h"

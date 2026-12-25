@@ -19,8 +19,6 @@
 
 #include "../mednafen.h"
 #include "CDUtility.h"
-#include "dvdisaster.h"
-#include "lec.h"
 
 #include <assert.h>
 
@@ -57,94 +55,6 @@ static uint16_t subq_crctab[256] =
    0xDF7C, 0xAF9B, 0xBFBA, 0x8FD9, 0x9FF8, 0x6E17, 0x7E36, 0x4E55, 0x5E74,
    0x2E93, 0x3EB2, 0x0ED1, 0x1EF0
 };
-
-
-static uint8_t scramble_table[2352 - 12];
-
-static bool CDUtility_Inited = false;
-
-static void InitScrambleTable(void)
-{
-   unsigned i;
-   unsigned cv = 1;
-
-   for(i = 12; i < 2352; i++)
-   {
-      unsigned b;
-      unsigned char z = 0;
-
-      for(b = 0; b < 8; b++)
-      {
-         z |= (cv & 1) << b;
-
-         int feedback = ((cv >> 1) & 1) ^ (cv & 1);
-         cv = (cv >> 1) | (feedback << 14);
-      }
-
-      scramble_table[i - 12] = z;
-   }
-}
-
-void CDUtility_Init(void)
-{
-   if(CDUtility_Inited)
-      return;
-
-   Init_LEC_Correct();
-
-   InitScrambleTable();
-
-   CDUtility_Inited = true;
-}
-
-void encode_mode0_sector(uint32_t aba, uint8_t *sector_data)
-{
-   CDUtility_Init();
-
-   lec_encode_mode0_sector(aba, sector_data);
-}
-
-void encode_mode1_sector(uint32_t aba, uint8_t *sector_data)
-{
-   CDUtility_Init();
-
-   lec_encode_mode1_sector(aba, sector_data);
-}
-
-void encode_mode2_sector(uint32_t aba, uint8_t *sector_data)
-{
-   CDUtility_Init();
-
-   lec_encode_mode2_sector(aba, sector_data);
-}
-
-void encode_mode2_form1_sector(uint32_t aba, uint8_t *sector_data)
-{
-   CDUtility_Init();
-
-   lec_encode_mode2_form1_sector(aba, sector_data);
-}
-
-void encode_mode2_form2_sector(uint32_t aba, uint8_t *sector_data)
-{
-   CDUtility_Init();
-
-   lec_encode_mode2_form2_sector(aba, sector_data);
-}
-
-bool edc_check(const uint8_t *sector_data, bool xa)
-{
-   CDUtility_Init();
-
-   return(CheckEDC(sector_data, xa));
-}
-
-bool edc_lec_check_and_correct(uint8_t *sector_data, bool xa)
-{
-   CDUtility_Init();
-
-   return(ValidateRawSector(sector_data, xa));
-}
 
 
 bool subq_check_checksum(const uint8_t *SubQBuf)
@@ -187,40 +97,30 @@ void subq_deinterleave(const uint8_t *SubPWBuf, uint8_t *qbuf)
 }
 
 
-// Deinterleaves 96 bytes of subchannel P-W data from 96 bytes of interleaved subchannel PW data.
-void subpw_deinterleave(const uint8_t *in_buf, uint8_t *out_buf)
-{
-   unsigned ch;
-   assert(in_buf != out_buf);
-
-   memset(out_buf, 0, 96);
-
-   for(ch = 0; ch < 8; ch++)
-   {
-      unsigned i;
-      for(i = 0; i < 96; i++)
-         out_buf[(ch * 12) + (i >> 3)] |= ((in_buf[i] >> (7 - ch)) & 0x1) << (7 - (i & 0x7));
-   }
-}
-
 // Interleaves 96 bytes of subchannel P-W data from 96 bytes of uninterleaved subchannel PW data.
 void subpw_interleave(const uint8_t *in_buf, uint8_t *out_buf)
 {
-   unsigned d;
-   assert(in_buf != out_buf);
+   unsigned d, i;
 
+   /* Each group of eight bytes out is a bit from each of eight bytes in: an
+    * 8x8 transpose */
    for(d = 0; d < 12; d++)
    {
-      unsigned bitpoodle;
-      for(bitpoodle = 0; bitpoodle < 8; bitpoodle++)
-      {
-         unsigned ch;
-         uint8_t rawb = 0;
+      uint64_t t;
+      uint64_t x = 0;
 
-         for(ch = 0; ch < 8; ch++)
-            rawb |= ((in_buf[ch * 12 + d] >> (7 - bitpoodle)) & 1) << (7 - ch);
-         out_buf[(d << 3) + bitpoodle] = rawb;
-      }
+      for(i = 0; i < 8; i++)
+         x = (x << 8) | in_buf[i * 12 + d];
+
+      t  = (x ^ (x >>  7)) & 0x00AA00AA00AA00AAULL;
+      x ^= t ^ (t <<  7);
+      t  = (x ^ (x >> 14)) & 0x0000CCCC0000CCCCULL;
+      x ^= t ^ (t << 14);
+      t  = (x ^ (x >> 28)) & 0x00000000F0F0F0F0ULL;
+      x ^= t ^ (t << 28);
+
+      for(i = 0; i < 8; i++)
+         out_buf[d * 8 + i] = (uint8_t)(x >> (56 - i * 8));
    }
 }
 
@@ -402,11 +302,4 @@ void synth_udapp_sector_lba(uint8_t mode, const TOC& toc, const int32_t lba, int
             break;
       }
    }
-}
-
-void scrambleize_data_sector(uint8_t *sector_data)
-{
-   unsigned i;
-   for(i = 12; i < 2352; i++)
-      sector_data[i] ^= scramble_table[i - 12];
 }

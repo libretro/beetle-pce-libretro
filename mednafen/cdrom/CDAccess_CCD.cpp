@@ -81,14 +81,14 @@ static T CCD_ReadInt(CCD_Section &s, const std::string &propname, const bool hav
 }
 
 
-CDAccess_CCD::CDAccess_CCD(const std::string& path, bool image_memcache) : img_stream(NULL), sub_data(NULL), img_numsectors(0)
+CDAccess_CCD::CDAccess_CCD(const std::string& path, bool image_memcache) : img_stream(NULL), sub_stream(NULL), sub_first(0), sub_count(0), img_numsectors(0)
 {
    Loaded = Load(path, image_memcache);
 }
 
 bool CDAccess_CCD::Load(const std::string& path, bool image_memcache)
 {
-   FileStream cf(path.c_str(), MODE_READ);
+   MemoryStream cf(new FileStream(path.c_str(), MODE_READ));
    std::map<std::string, CCD_Section> Sections;
    std::string linebuf;
    std::string cur_section_name;
@@ -287,16 +287,16 @@ bool CDAccess_CCD::Load(const std::string& path, bool image_memcache)
    // Open subchannel stream
    {
       std::string sub_path = MDFN_EvalFIP(dir_path, file_base + std::string(".") + std::string(sub_extsd), true);
-      FileStream sub_stream(sub_path.c_str(), MODE_READ);
 
-      if(sub_stream.size() != (uint64)img_numsectors * 96)
+      sub_stream = new FileStream(sub_path.c_str(), MODE_READ);
+      if(image_memcache)
+         sub_stream = new MemoryStream(sub_stream);
+
+      if(sub_stream->size() != (int64)img_numsectors * 96)
       {
          log_cb(RETRO_LOG_ERROR, "CCD SUB file size mismatch.\n");
          return false;
       }
-
-      sub_data = new uint8_t[(uint64)img_numsectors * 96];
-      sub_stream.read(sub_data, (uint64)img_numsectors * 96);
    }
 
    CheckSubQSanity();
@@ -320,32 +320,22 @@ bool CDAccess_CCD::CheckSubQSanity(void)
 
    for(size_t s = 0; s < img_numsectors; s++)
    {
-      union
-      {
-         uint8_t full[96];
-         struct
-         {
-            uint8_t pbuf[12];
-            uint8_t qbuf[12];
-         };
-      } buf;
+      const uint8_t *qbuf = LendSub(s) + 12;
 
-      memcpy(buf.full, &sub_data[s * 96], 96);
-
-      if(subq_check_checksum(buf.qbuf))
+      if(subq_check_checksum(qbuf))
       {
-         uint8_t adr = buf.qbuf[0] & 0xF;
+         uint8_t adr = qbuf[0] & 0xF;
 
          if(adr == 0x01)
          {
-            uint8_t track_bcd = buf.qbuf[1];
-            uint8_t index_bcd = buf.qbuf[2];
-            uint8_t rm_bcd = buf.qbuf[3];
-            uint8_t rs_bcd = buf.qbuf[4];
-            uint8_t rf_bcd = buf.qbuf[5];
-            uint8_t am_bcd = buf.qbuf[7];
-            uint8_t as_bcd = buf.qbuf[8];
-            uint8_t af_bcd = buf.qbuf[9];
+            uint8_t track_bcd = qbuf[1];
+            uint8_t index_bcd = qbuf[2];
+            uint8_t rm_bcd = qbuf[3];
+            uint8_t rs_bcd = qbuf[4];
+            uint8_t rf_bcd = qbuf[5];
+            uint8_t am_bcd = qbuf[7];
+            uint8_t as_bcd = qbuf[8];
+            uint8_t af_bcd = qbuf[9];
 
             if(!BCD_is_valid(track_bcd) || !BCD_is_valid(index_bcd) || !BCD_is_valid(rm_bcd) || !BCD_is_valid(rs_bcd) || !BCD_is_valid(rf_bcd) ||
                   !BCD_is_valid(am_bcd) || !BCD_is_valid(as_bcd) || !BCD_is_valid(af_bcd) ||
@@ -391,10 +381,32 @@ bool CDAccess_CCD::CheckSubQSanity(void)
 
 CDAccess_CCD::~CDAccess_CCD()
 {
-   if (img_stream)
-      delete img_stream;
-   if (sub_data)
-      delete[] sub_data;
+   delete img_stream;
+   delete sub_stream;
+}
+
+const uint8_t *CDAccess_CCD::LendSub(size_t sector)
+{
+   uint8_t *cached = sub_stream->map();
+
+   if(cached)
+      return cached + sector * 96;
+
+   if(sector < sub_first || sector - sub_first >= sub_count)
+   {
+      size_t len;
+
+      sub_first = sector;
+      sub_count = sizeof(sub_window) / 96;
+      if(sub_count > img_numsectors - sector)
+         sub_count = img_numsectors - sector;
+
+      len       = sub_stream->read_at(sub_window, sub_count * 96, (int64)sector * 96);
+      if(len < sub_count * 96)
+         memset(sub_window + len, 0, sub_count * 96 - len);
+   }
+
+   return sub_window + (sector - sub_first) * 96;
 }
 
 bool CDAccess_CCD::Read_Raw_Sector(uint8_t *buf, int32_t lba)
@@ -411,9 +423,11 @@ bool CDAccess_CCD::Read_Raw_Sector(uint8_t *buf, int32_t lba)
       return true; /* TODO/FIXME - see if we need to return false here? */
    }
 
-   img_stream->read_at(buf, 2352, (int64)lba * 2352);
+   uint64 got = img_stream->read_at(buf, 2352, (int64)lba * 2352);
+   if(got < 2352)
+      memset(buf + got, 0, 2352 - got);
 
-   subpw_interleave(&sub_data[lba * 96], buf + 2352);
+   subpw_interleave(LendSub(lba), buf + 2352);
 
    return true;
 }
@@ -432,7 +446,7 @@ bool CDAccess_CCD::Fast_Read_Raw_PW_TSRE(uint8_t* pwbuf, int32_t lba)
       return true;
    }
 
-   subpw_interleave(&sub_data[lba * 96], pwbuf);
+   subpw_interleave(LendSub(lba), pwbuf);
 
    return true;
 }

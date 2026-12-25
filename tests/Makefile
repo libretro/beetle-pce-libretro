@@ -16,11 +16,12 @@ endif
 CC     ?= gcc
 CFLAGS ?= -O2 -Wall
 TARGET := core_test$(EXE)
+LEC    := ../mednafen/cdrom/sector_lec
 
 all: $(TARGET)
 
-$(TARGET): core_test.c core_test_disc.h core_test_check.h core_test_ogg.h
-	$(CC) -std=gnu89 $(CFLAGS) -I../libretro-common/include -o $@ core_test.c $(LIBS)
+$(TARGET): core_test.c core_test_disc.h core_test_check.h core_test_ogg.h $(LEC).c $(LEC).h
+	$(CC) -std=gnu89 $(CFLAGS) -I../libretro-common/include -o $@ core_test.c $(LEC).c $(LIBS)
 
 check: $(TARGET)
 	./$(TARGET) $(CORE) check

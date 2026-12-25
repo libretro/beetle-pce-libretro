@@ -264,12 +264,24 @@ static int run_checks(void)
    failed   += report("CHD opened through the frontend file system",
          ok && vfs_opens >= 2);
 
+   ok      = session(&b, disc_raw_cue, "cue", 400);
+   failed += report("damaged raw sectors are corrected",
+         ok && a.video == b.video && a.audio == b.audio);
+   ok      = session(&b, disc_ccd, "ccd", 400);
+   failed += report("ccd/img/sub",
+         ok && a.video == b.video && a.audio == b.audio);
+   ok      = session(&b, disc_wav_cue, "cue", 400);
+   failed += report("WAV track",
+         ok && a.video == b.video && a.audio == b.audio);
+
    ok      = session(&b, disc_ogg_cue, "cue", 400);
    failed += report("Ogg Vorbis track",
          ok && a.video == b.video && b.audio && a.audio != b.audio);
    failed += report("CD state replay, Ogg Vorbis",
          check_replay(disc_ogg_cue, "cue"));
    ok      = 1;
+   remove(disc_sub);
+   ok      = ok && check_missing(disc_ccd, "ccd");
    remove(disc_ogg);
    ok      = ok && check_missing(disc_ogg_cue, "cue");
    write_file(disc_ogg, disc_bin, sizeof(disc_bin));

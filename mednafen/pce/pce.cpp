@@ -379,7 +379,8 @@ static MDFN_COLD int LoadCommon(void)
 
 static bool DetectGECD(CDIF *cdiface)	// Very half-assed detection until(if) we get ISO-9660 reading code.
 {
-	uint8 sector_buffer[2048];
+	uint8 raw_sector[2352 + 96];
+	const uint8 *sector_buffer = raw_sector + CDIF::DataOffset(1);
 	TOC toc;
 
 	cdiface->ReadTOC(&toc);
@@ -388,14 +389,14 @@ static bool DetectGECD(CDIF *cdiface)	// Very half-assed detection until(if) we 
 	// data track.
 	if(toc.first_track == 1 && (toc.tracks[1].control & 0x4))
 	{
-		if(cdiface->ReadSector(sector_buffer, 0x10, 1) == 0x1)
+		if(cdiface->ReadDataSector(raw_sector, 0x10) == 1)
 		{
 			if(!memcmp((char *)sector_buffer + 0x8, "HACKER CD ROM SYSTEM", 0x14))
 				return(true);
 
 			if(!memcmp((char *)sector_buffer + 0x01, "CD001", 0x5))
 			{
-				if(cdiface->ReadSector(sector_buffer, 0x14, 1) == 0x1)
+				if(cdiface->ReadDataSector(raw_sector, 0x14) == 1)
 				{
 					static const uint32 known_crcs[] =
 					{
@@ -421,10 +422,9 @@ static MDFN_COLD bool DetectSGXCD(std::vector<CDIF*>* CDInterfaces)
 {
 	CDIF *cdiface = (*CDInterfaces)[0];
 	TOC toc;
-	uint8 sector_buffer[2048];
+	uint8 raw_sector[2352 + 96];
+	const uint8 *sector_buffer = raw_sector + CDIF::DataOffset(1);
 	bool ret = false;
-
-	memset(sector_buffer, 0, sizeof(sector_buffer));
 
 	cdiface->ReadTOC(&toc);
 
@@ -433,7 +433,7 @@ static MDFN_COLD bool DetectSGXCD(std::vector<CDIF*>* CDInterfaces)
 	{
 		if(toc.tracks[track].control & 0x4)
 		{
-			if(cdiface->ReadSector(sector_buffer, toc.tracks[track].lba + 1, 1) != 0x1)
+			if(cdiface->ReadDataSector(raw_sector, toc.tracks[track].lba + 1) != 1)
 				continue;
 
 			if(MDFN_de64msb(&sector_buffer[0x6A]) == 0x4D65646E6166656EULL && MDFN_de64msb(&sector_buffer[0x6A + 8]) == 0x74AB901942627DE6ULL)

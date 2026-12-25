@@ -14,6 +14,12 @@ static char disc_bios[600];
 static char disc_ogg[600];
 static char disc_ogg_cue[600];
 static char disc_ogg_bin[600];
+static char disc_raw_cue[600];
+static char disc_wav_cue[600];
+static char disc_wav[600];
+static char disc_ccd[600];
+static char disc_img[600];
+static char disc_sub[600];
 
 static int make_work_dir(void)
 {
@@ -38,6 +44,12 @@ static int make_work_dir(void)
    sprintf(disc_ogg,  "%s%saudio.ogg",    sys_dir, DIR_SEP);
    sprintf(disc_ogg_cue, "%s%sogg.cue",   sys_dir, DIR_SEP);
    sprintf(disc_ogg_bin, "%s%sogg.bin",   sys_dir, DIR_SEP);
+   sprintf(disc_raw_cue, "%s%sraw.cue",   sys_dir, DIR_SEP);
+   sprintf(disc_wav_cue, "%s%swav.cue",   sys_dir, DIR_SEP);
+   sprintf(disc_wav,     "%s%saudio.wav", sys_dir, DIR_SEP);
+   sprintf(disc_ccd,     "%s%sclone.ccd", sys_dir, DIR_SEP);
+   sprintf(disc_img,     "%s%sclone.img", sys_dir, DIR_SEP);
+   sprintf(disc_sub,     "%s%sclone.sub", sys_dir, DIR_SEP);
    return 1;
 }
 
@@ -56,6 +68,12 @@ static void remove_work_dir(void)
    remove(disc_ogg);
    remove(disc_ogg_cue);
    remove(disc_ogg_bin);
+   remove(disc_raw_cue);
+   remove(disc_wav_cue);
+   remove(disc_wav);
+   remove(disc_ccd);
+   remove(disc_img);
+   remove(disc_sub);
 #ifdef _WIN32
    _rmdir(sys_dir);
 #else
@@ -403,6 +421,149 @@ static void write_ogg_cue(const uint8_t *bin, size_t bin_size)
    free(ogg);
 }
 
+static unsigned to_bcd(unsigned v)
+{
+   return ((v / 10) << 4) | (v % 10);
+}
+
+/* The Q subchannel of a sector, in the 96 bytes that .sub files keep */
+static void write_sub(uint8_t *sub, unsigned lba)
+{
+   unsigned track = lba < TRACK2_LBA ? 0 : lba < TRACK2_LBA + T2_SECTORS
+      ? 1 : 2;
+   unsigned rel   = lba - (track == 0 ? 0 : track == 1 ? TRACK2_LBA
+         : TRACK2_LBA + T2_SECTORS);
+   unsigned aba   = lba + 150;
+   unsigned crc   = 0;
+   unsigned i, j;
+   uint8_t *q     = sub + 12;
+
+   memset(sub, 0, 96);
+   q[0] = track == 1 ? 0x41 : 0x01;
+   q[1] = (uint8_t)(track + 1);
+   q[2] = 1;
+   q[3] = (uint8_t)to_bcd(rel / 4500);
+   q[4] = (uint8_t)to_bcd(rel / 75 % 60);
+   q[5] = (uint8_t)to_bcd(rel % 75);
+   q[7] = (uint8_t)to_bcd(aba / 4500);
+   q[8] = (uint8_t)to_bcd(aba / 75 % 60);
+   q[9] = (uint8_t)to_bcd(aba % 75);
+   for (i = 0; i < 10; i++)
+   {
+      crc ^= (unsigned)q[i] << 8;
+      for (j = 0; j < 8; j++)
+         crc = ((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0)) & 0xffff;
+   }
+   put_be(q + 10, crc ^ 0xffff, 2);
+}
+
+/* The same disc with whole sectors of 2352 bytes, by a CloneCD control file
+ * and by a cue sheet. Every data sector is damaged in a few places, within
+ * what its parity can correct. */
+static void write_raw(const uint8_t *bin)
+{
+   static const char cue[] =
+      "FILE \"clone.img\" BINARY\n"
+      "  TRACK 01 AUDIO\n"
+      "    INDEX 01 00:00:00\n"
+      "  TRACK 02 MODE1/2352\n"
+      "    INDEX 01 00:02:00\n"
+      "  TRACK 03 AUDIO\n"
+      "    INDEX 01 00:05:00\n";
+   static const unsigned entries[6][5] = {
+      /* point, control, minute, second, lba */
+      { 0xa0, 0, 1, 0,  0 },
+      { 0xa1, 0, 3, 0,  0 },
+      { 0xa2, 0, 0, 13, T1_SECTORS + T2_SECTORS + T3_SECTORS },
+      { 1,    0, 0, 2,  0 },
+      { 2,    4, 0, 4,  TRACK2_LBA },
+      { 3,    0, 0, 7,  TRACK2_LBA + T2_SECTORS }
+   };
+   unsigned sectors = T1_SECTORS + T2_SECTORS + T3_SECTORS;
+   uint8_t *img     = (uint8_t*)malloc((size_t)sectors * 2352);
+   uint8_t *sub     = (uint8_t*)malloc((size_t)sectors * 96);
+   char ccd[1200];
+   char *text       = ccd;
+   unsigned i, j;
+
+   for (i = 0; i < sectors; i++)
+   {
+      uint8_t *sector = img + (size_t)i * 2352;
+      write_sub(sub + (size_t)i * 96, i);
+      if (i >= TRACK2_LBA && i < TRACK2_LBA + T2_SECTORS)
+      {
+         memcpy(sector + 16, bin, 2048);
+         bin += 2048;
+         encode_mode1_sector(i + 150, sector);
+         for (j = 0; j < 6; j++)
+            sector[16 + (i * 131 + j * 397) % 2336] ^= (uint8_t)(1 + i + j);
+      }
+      else
+      {
+         memcpy(sector, bin, 2352);
+         bin += 2352;
+      }
+   }
+
+   text += sprintf(text, "[CloneCD]\nVersion=3\n[Disc]\nTocEntries=6\n"
+         "Sessions=1\nDataTracksScrambled=0\n");
+   for (i = 0; i < 6; i++)
+      text += sprintf(text, "[Entry %u]\nSession=1\nPoint=0x%02x\nADR=0x01\n"
+            "Control=0x%02x\nPMin=%u\nPSec=%u\nPLBA=%u\n", i, entries[i][0],
+            entries[i][1], entries[i][2], entries[i][3], entries[i][4]);
+
+   write_file(disc_img, img, (size_t)sectors * 2352);
+   write_file(disc_sub, sub, (size_t)sectors * 96);
+   write_file(disc_ccd, ccd, (size_t)(text - ccd));
+   write_file(disc_raw_cue, cue, sizeof(cue) - 1);
+   free(img);
+   free(sub);
+}
+
+static void put_le(uint8_t *p, unsigned long v, unsigned bytes)
+{
+   while (bytes--)
+   {
+      *p++ = (uint8_t)v;
+      v  >>= 8;
+   }
+}
+
+/* The same disc with track 3 in a WAV file, that has more after the samples */
+static void write_wav_cue(const uint8_t *samples, size_t size)
+{
+   static const char cue[] =
+      "FILE \"ogg.bin\" BINARY\n"
+      "  TRACK 01 AUDIO\n"
+      "    INDEX 01 00:00:00\n"
+      "  TRACK 02 MODE1/2048\n"
+      "    INDEX 01 00:02:00\n"
+      "FILE \"audio.wav\" WAVE\n"
+      "  TRACK 03 AUDIO\n"
+      "    INDEX 01 00:00:00\n";
+   uint8_t *wav = (uint8_t*)calloc(1, size + 44 + 3000);
+
+   memcpy(wav, "RIFF", 4);
+   put_le(wav + 4, (unsigned long)size + 36 + 3000, 4);
+   memcpy(wav + 8, "WAVEfmt ", 8);
+   put_le(wav + 16, 16, 4);
+   put_le(wav + 20, 1, 2);
+   put_le(wav + 22, 2, 2);
+   put_le(wav + 24, 44100, 4);
+   put_le(wav + 28, 44100 * 4, 4);
+   put_le(wav + 32, 4, 2);
+   put_le(wav + 34, 16, 2);
+   memcpy(wav + 36, "data", 4);
+   put_le(wav + 40, (unsigned long)size, 4);
+   memcpy(wav + 44, samples, size);
+   memcpy(wav + 44 + size, "LIST", 4);
+   put_le(wav + 48 + size, 2992, 4);
+
+   write_file(disc_wav, wav, size + 44 + 3000);
+   write_file(disc_wav_cue, cue, sizeof(cue) - 1);
+   free(wav);
+}
+
 static void write_disc(unsigned seed)
 {
    static const char cue[] =
@@ -441,5 +602,7 @@ static void write_disc(unsigned seed)
    write_file(disc_m3u, "disc.cue\n", 9);
    write_chd(bin);
    write_ogg_cue(bin, audio1 + data);
+   write_raw(bin);
+   write_wav_cue(bin + audio1 + data, audio3);
    free(bin);
 }

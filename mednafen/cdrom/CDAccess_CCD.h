@@ -40,12 +40,19 @@ class CDAccess_CCD : public CDAccess
  private:
 
  bool Load(const std::string& path, bool image_memcache);
- void Cleanup(void);
 
  bool CheckSubQSanity(void);
 
  Stream *img_stream;
- uint8_t *sub_data;
+
+ // Lends the subchannels of a sector, until the next call
+ const uint8_t *LendSub(size_t sector);
+
+ // They are read a few sectors at a time
+ Stream *sub_stream;
+ size_t sub_first;
+ size_t sub_count;
+ uint8_t sub_window[64 * 96];
 
  size_t img_numsectors;
  TOC tocd;

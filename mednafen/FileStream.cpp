@@ -41,9 +41,11 @@ FileStream::~FileStream()
 
 uint64_t FileStream::read(void *data, uint64_t count)
 {
-   if (!fp)
+   int64_t ret;
+
+   if (!fp || (ret = filestream_read(fp, data, count)) < 0)
       return 0;
-   return filestream_read(fp, data, count);
+   return ret;
 }
 
 void FileStream::write(const void *data, uint64_t count)

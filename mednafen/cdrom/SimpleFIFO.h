@@ -4,6 +4,7 @@
 #include <vector>
 #include <assert.h>
 
+#include "../mednafen.h"
 #include "../math_ops.h"
 
 template<typename T>

@@ -57,9 +57,6 @@ static void DoNEC_PCE_SAPSP(const uint8_t *cdb)
   cdda.CDDAStatus = CDDASTATUS_PLAYING;
  }
 
- if(read_sec < toc.tracks[100].lba)
-  Cur_CDIF->HintReadSector(read_sec);
-
  SendStatusAndMessage(STATUS_GOOD, 0x00);
  CDIRQ(SCSICD_IRQ_DATA_TRANSFER_DONE);
 }

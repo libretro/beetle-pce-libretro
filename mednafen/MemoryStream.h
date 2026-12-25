@@ -29,18 +29,13 @@ class MemoryStream : public Stream
  public:
 
  MemoryStream();
- MemoryStream(uint64 size_hint);
  MemoryStream(Stream *stream);	// Will create a MemoryStream equivalent of the contents of "stream", and then "delete stream".
 				// Will only work if stream->tell() == 0, or if "stream" is seekable.
 				// stream will be deleted even if this constructor throws.
 
- MemoryStream(const MemoryStream &zs);
- MemoryStream & operator=(const MemoryStream &zs);
-
  virtual ~MemoryStream();
 
  virtual uint8 *map(void);
- virtual void unmap(void);
 
  virtual uint64 read(void *data, uint64 count);
  virtual void write(const void *data, uint64 count);
@@ -53,6 +48,9 @@ class MemoryStream : public Stream
  virtual int get_line(std::string &str);
 
  private:
+ MemoryStream(const MemoryStream &zs);	// No copy constructor.
+ MemoryStream & operator=(const MemoryStream &zs);	// No assignment operator.
+
  uint8 *data_buffer;
  uint64 data_buffer_size;
  uint64 data_buffer_alloced;

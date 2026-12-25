@@ -18,18 +18,14 @@
 #ifndef __MDFN_CDROM_CDROMIF_H
 #define __MDFN_CDROM_CDROMIF_H
 
-#include "CDUtility.h"
 #include "CDAccess.h"
-#include <mednafen/Stream.h>
-
-#include <queue>
 
 class CDIF
 {
  public:
 
  CDIF(CDAccess *cda);
- virtual ~CDIF();
+ ~CDIF();
 
  static const int32_t LBA_Read_Minimum = -150;
  static const int32_t LBA_Read_Maximum = 449849;	// 100 * 75 * 60 - 150 - 1
@@ -39,24 +35,23 @@ class CDIF
   *read_target = disc_toc;
  }
 
- virtual void HintReadSector(int32_t lba) = 0;
- virtual bool ReadRawSector(uint8_t *buf, int32_t lba) = 0;		// Reads 2352+96 bytes of data into buf.
- virtual bool ReadRawSectorPWOnly(uint8_t* pwbuf, int32_t lba, bool hint_fullread) = 0;	// Reads 96 bytes(of raw subchannel PW data) into pwbuf.
+ // Reads 2352+96 bytes of data into buf.
+ bool ReadRawSector(uint8_t *buf, int32_t lba);
 
- // Call for mode 1 or mode 2 form 1 only.
- bool ValidateRawSector(uint8_t *buf);
+ // Reads a mode 1 or mode 2 form 1 sector into buf, which must hold 2352+96 bytes. Only the subchannels(at 2352) and the 2048
+ // bytes of user data(at DataOffset()) are sure to be filled in.
+ // Returns the mode, 0 if the sector is of another kind or damaged beyond correction, or -1 if it is not on the disc.
+ int ReadDataSector(uint8_t *buf, int32_t lba);
 
- // Utility/Wrapped functions
- // Reads mode 1 and mode2 form 1 sectors(2048 bytes per sector returned)
- // Will return the type(1, 2) of the first sector read to the buffer supplied, 0 on error
- int ReadSector(uint8_t* buf, int32_t lba, uint32_t sector_count, bool suppress_uncorrectable_message = false);
+ static inline unsigned DataOffset(int mode)
+ {
+  return mode == 2 ? 24 : 16;
+ }
 
- // For Mode 1, or Mode 2 Form 1.
- // No reference counting or whatever is done, so if you destroy the CDIF object before you destroy the returned Stream, things will go BOOM.
- Stream *MakeStream(int32_t lba, uint32_t sector_count);
+ private:
+ CDIF(const CDIF&);	// No copy constructor.
+ CDIF& operator=(const CDIF&); // No assignment operator.
 
- protected:
- bool UnrecoverableError;
  TOC disc_toc;
  CDAccess *disc_cdaccess;
 };

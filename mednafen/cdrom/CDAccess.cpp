@@ -36,6 +36,11 @@ CDAccess::~CDAccess()
 
 }
 
+bool CDAccess::Read_Mode1_Data(uint8_t *buf, int32_t lba)
+{
+   return false;
+}
+
 CDAccess* CDAccess_Open(const std::string& path, bool image_memcache)
 {
    CDAccess *ret = NULL;

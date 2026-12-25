@@ -163,80 +163,148 @@ static size_t UnQuotify(const std::string &src, size_t source_offset, std::strin
    return source_offset;
 }
 
-uint32_t CDAccess_Image::GetSectorCount(CDRFILE_TRACK_INFO *track)
+/* The samples of a WAV file. Other files are taken as they are. */
+static void FindWAVData(CDRFILE_FILE *file)
 {
-   if(track->DIFormat == DI_FORMAT_AUDIO)
+   uint8_t hdr[16];
+   bool known  = false;
+   int64_t pos = 12;
+
+   if(file->fp->read_at(hdr, 12, 0) != 12 || memcmp(hdr, "RIFF", 4) || memcmp(hdr + 8, "WAVE", 4))
+      return;
+
+   while(file->fp->read_at(hdr, 8, pos) == 8)
    {
-      if(track->AReader)
-         return(((track->AReader->FrameCount() * 4) - track->FileOffset) / 2352);
-      else
+      uint32_t size = MDFN_de32lsb(hdr + 4);
+
+      pos += 8;
+
+      if(!memcmp(hdr, "fmt ", 4) && size >= 16 && file->fp->read_at(hdr, 16, pos) == 16)
+         known = MDFN_de16lsb(hdr + 2) == 2 && MDFN_de32lsb(hdr + 4) == 44100 && MDFN_de16lsb(hdr + 14) == 16;
+      else if(!memcmp(hdr, "data", 4))
       {
-         const int64_t size = track->fp->size();
-         if(track->SubchannelMode)
-            return((size - track->FileOffset) / (2352 + 96));
-         return((size - track->FileOffset) / 2352);
+         if(!known)
+            log_cb(RETRO_LOG_WARN, "\"%s\" is not 16-bit stereo at 44100 Hz, it will not sound right.\n", file->name.c_str());
+
+         file->wav   = true;
+         file->start = pos;
+         if(size < file->end - pos)
+            file->end = pos + size;
+         return;
       }
-   }
-   else
-   {
-      const int64_t size = track->fp->size();
 
-      return((size - track->FileOffset) / DI_Size_Table[track->DIFormat]);
+      pos += (int64_t)size + (size & 1);
    }
-
-   return(0);
 }
 
-bool CDAccess_Image::ParseTOCFileLineInfo(CDRFILE_TRACK_INFO *track, const int tracknum, const std::string &filename, const char *binoffset, const char *msfoffset, const char *length, bool image_memcache, std::map<std::string, Stream*> &toc_streamcache)
+/* Files stay open, and are shared by the tracks in them. Returns NULL if the file cannot be used. */
+const CDRFILE_FILE *CDAccess_Image::OpenFile(const std::string &path, bool image_memcache, bool decode)
 {
-   long offset = 0; // In bytes!
+   CDRFILE_FILE *file;
+
+   if(NumFiles == (int32_t)(sizeof(Files) / sizeof(Files[0])))
+   {
+      log_cb(RETRO_LOG_ERROR, "Too many files.\n");
+      return NULL;
+   }
+
+   file          = &Files[NumFiles++];
+   file->name    = path;
+   file->AReader = NULL;
+   file->start   = 0;
+   file->wav     = false;
+   file->fp      = new FileStream(path.c_str(), MODE_READ);
+   file->end     = file->fp->size();
+
+   /* Far more than a disc holds. A directory can report such a size. */
+   if(file->end > INT32_MAX)
+      file->end  = 0;
+
+   if(image_memcache && file->end > 0)
+   {
+      file->fp   = new MemoryStream(file->fp);
+      file->end  = file->fp->size();
+   }
+
+   if(file->end <= 0)
+   {
+      log_cb(RETRO_LOG_ERROR, "Cannot open \"%s\".\n", path.c_str());
+      return NULL;
+   }
+
+   FindWAVData(file);
+
+   if(decode && !file->wav && !(file->AReader = CDAFR_Open(file->fp)))
+   {
+      log_cb(RETRO_LOG_ERROR, "Unsupported audio track file format: %s\n", path.c_str());
+      return NULL;
+   }
+
+   return file;
+}
+
+/* Reads from the file, and clears what is not there */
+static void ReadPadded(const CDRFILE_FILE *file, uint8_t *buf, uint32_t len, int64_t pos)
+{
+   uint64_t got = 0;
+
+   if(pos >= 0 && pos < file->end)
+      got = file->fp->read_at(buf, std::min<int64_t>(len, file->end - pos), pos);
+
+   if(got < len)
+      memset(buf + got, 0, len - got);
+}
+
+int32_t CDAccess_Image::GetSectorCount(const CDRFILE_TRACK_INFO *track) const
+{
+   int64_t size        = track->file->end;
+   int64_t sector_size = DI_Size_Table[track->DIFormat];
+
+   if(track->DIFormat == DI_FORMAT_AUDIO && track->file->AReader)
+      size = track->file->AReader->FrameCount() * 4;
+
+   if(track->SubchannelMode)
+      sector_size += 96;
+
+   return std::max<int64_t>(size - track->FileOffset, 0) / sector_size;
+}
+
+bool CDAccess_Image::ParseTOCFileLineInfo(CDRFILE_TRACK_INFO *track, const int tracknum, const std::string &filename, const char *binoffset, const char *msfoffset, const char *length, bool image_memcache)
+{
+   int64_t offset = 0; // In bytes!
    long tmp_long;
    int m, s, f;
    uint32_t sector_mult;
    long sectors;
-   std::map<std::string, Stream*>::iterator ribbit = toc_streamcache.find(filename);
+   const std::string efn = MDFN_EvalFIP(base_dir, filename);
 
-   if(ribbit != toc_streamcache.end())
+   if(tracknum < 0)
    {
-      track->FirstFileInstance = 0;
-
-      track->fp = ribbit->second;
+      log_cb(RETRO_LOG_ERROR, "File \"%s\" is outside of a TRACK definition!\n", filename.c_str());
+      return false;
    }
-   else
+
+   track->file              = NULL;
+   track->FirstFileInstance = false;
+
+   for(int32_t i = 0; i < NumFiles; i++)
    {
-      std::string efn;
+      if(Files[i].name == efn)
+         track->file = &Files[i];
+   }
 
-      track->FirstFileInstance = 1;
+   if(!track->file)
+   {
+      const bool audio = filename.length() >= 4 && !strcasecmp(filename.c_str() + filename.length() - 4, ".wav");
 
-      efn = MDFN_EvalFIP(base_dir, filename);
-
-      if(image_memcache)
-         track->fp = new MemoryStream(new FileStream(efn.c_str(), MODE_READ));
-      else
-         track->fp = new FileStream(efn.c_str(), MODE_READ);
-
-      if(track->fp->size() <= 0)
-      {
-         log_cb(RETRO_LOG_ERROR, "Cannot open \"%s\".\n", efn.c_str());
-         delete track->fp;
-         track->fp = NULL;
-         track->FirstFileInstance = 0;
+      if(!(track->file = OpenFile(efn, image_memcache, audio)))
          return false;
-      }
 
-      toc_streamcache[filename] = track->fp;
+      track->FirstFileInstance = true;
    }
 
-   if(filename.length() >= 4 && !strcasecmp(filename.c_str() + filename.length() - 4, ".wav"))
-   {
-      track->AReader = CDAFR_Open(track->fp);
-
-      if(!track->AReader)
-      {
-         log_cb(RETRO_LOG_ERROR, "TODO ERROR\n");
-         return false;
-      }
-   }
+   if(track->file->wav)
+      track->RawAudioMSBFirst = false;
 
    sector_mult = DI_Size_Table[track->DIFormat];
 
@@ -253,7 +321,13 @@ bool CDAccess_Image::ParseTOCFileLineInfo(CDRFILE_TRACK_INFO *track, const int t
       offset += ((m * 60 + s) * 75 + f) * sector_mult;
    }
 
-   track->FileOffset = offset; // Make sure this is set before calling GetSectorCount()!
+   if(offset < 0)
+   {
+      log_cb(RETRO_LOG_ERROR, "Offset specified in TOC file for track %d is negative!\n", tracknum);
+      return false;
+   }
+
+   track->FileOffset = track->file->start + offset; // Make sure this is set before calling GetSectorCount()!
    sectors = GetSectorCount(track);
 
    if(length)
@@ -283,7 +357,7 @@ bool CDAccess_Image::ParseTOCFileLineInfo(CDRFILE_TRACK_INFO *track, const int t
          log_cb(RETRO_LOG_ERROR, "Length specified in TOC file for track %d is too large by %ld sectors!\n", tracknum, (long)(tmp_long - sectors));
          return false;
       }
-      sectors = tmp_long;
+      sectors = std::max<long>(tmp_long, 0);
    }
 
    track->sectors = sectors;
@@ -308,22 +382,16 @@ bool CDAccess_Image::LoadSBI(const std::string& sbi_path)
    uint8_t header[4];
    uint8_t ed[4 + 10];
    uint8_t tmpq[12];
-   RFILE *sbiFile;
 
    log_cb(RETRO_LOG_INFO, "Loading SBI file \"%s\"...\n", sbi_path.c_str());
 
-   sbiFile = filestream_open(sbi_path.c_str(), RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE);
-      /* SBI file not available, but don't error out. */
-   if (!sbiFile)
-      return true;
-
-   filestream_close(sbiFile);
-
    FileStream sbis(sbi_path.c_str(), MODE_READ);
 
-   sbis.read(header, 4);
+   /* SBI file not available, but don't error out. */
+   if(sbis.size() < 0)
+      return true;
 
-   if(memcmp(header, "SBI\0", 4))
+   if(sbis.read(header, 4) != 4 || memcmp(header, "SBI\0", 4))
    {
       log_cb(RETRO_LOG_ERROR, "Not recognized a valid SBI file.");
       return false;
@@ -388,7 +456,6 @@ bool CDAccess_Image::ImageOpen(const std::string& path, bool image_memcache)
    int32_t AutoTrackInc = 1; // For TOC
    CDRFILE_TRACK_INFO TmpTrack;
    std::string file_base, file_ext;
-   std::map<std::string, Stream*> toc_streamcache;
 
    disc_type = DISC_TYPE_CDDA_OR_M1;
    memset(&TmpTrack, 0, sizeof(TmpTrack));
@@ -538,7 +605,7 @@ bool CDAccess_Image::ImageOpen(const std::string& path, bool image_memcache)
                msfoffset = args[1].c_str();
                length = args[2].c_str();
             }
-            if (!ParseTOCFileLineInfo(&TmpTrack, active_track, args[0], binoffset, msfoffset, length, image_memcache, toc_streamcache))
+            if (!ParseTOCFileLineInfo(&TmpTrack, active_track, args[0], binoffset, msfoffset, length, image_memcache))
                return false;
          }
          else if(cmdbuf == "DATAFILE")
@@ -554,7 +621,7 @@ bool CDAccess_Image::ImageOpen(const std::string& path, bool image_memcache)
             else
                length = args[1].c_str();
 
-            if (!ParseTOCFileLineInfo(&TmpTrack, active_track, args[0], binoffset, NULL, length, image_memcache, toc_streamcache))
+            if (!ParseTOCFileLineInfo(&TmpTrack, active_track, args[0], binoffset, NULL, length, image_memcache))
                return false;
          }
          else if(cmdbuf == "INDEX")
@@ -655,45 +722,20 @@ bool CDAccess_Image::ImageOpen(const std::string& path, bool image_memcache)
             else
                efn = args[0];
 
-            TmpTrack.fp = new FileStream(efn.c_str(), MODE_READ);
+            const char *type = args[1].c_str();
+            const bool raw   = !strcasecmp(type, "BINARY") || !strcasecmp(type, "WAVE") || !strcasecmp(type, "WAV");
+
+            if(!raw && strcasecmp(type, "OGG") && strcasecmp(type, "VORBIS") && strcasecmp(type, "PCM")
+                  && strcasecmp(type, "MPC") && strcasecmp(type, "MP+"))
+            {
+               log_cb(RETRO_LOG_ERROR, "Unsupported track format: %s\n", type);
+               return false;
+            }
+
+            if(!(TmpTrack.file = OpenFile(efn, image_memcache, !raw)))
+               return false;
+
             TmpTrack.FirstFileInstance = 1;
-
-            if(image_memcache)
-               TmpTrack.fp = new MemoryStream(TmpTrack.fp);
-
-            if(TmpTrack.fp->size() <= 0)
-            {
-               log_cb(RETRO_LOG_ERROR, "Cannot open \"%s\".\n", efn.c_str());
-               delete TmpTrack.fp;
-               return false;
-            }
-
-            if(!strcasecmp(args[1].c_str(), "BINARY"))
-            {
-               //TmpTrack.Format = TRACK_FORMAT_DATA;
-               //struct stat stat_buf;
-               //fstat(fileno(TmpTrack.fp), &stat_buf);
-               //TmpTrack.sectors = stat_buf.st_size; // / 2048;
-            }
-            else if(!strcasecmp(args[1].c_str(), "WAVE") || !strcasecmp(args[1].c_str(), "WAV"))
-            {
-               // Make it work with WAVE / WAV file type names in the cue sheet, previously .wav was working only with BINARY
-            }
-            else if(!strcasecmp(args[1].c_str(), "OGG") || !strcasecmp(args[1].c_str(), "VORBIS") || !strcasecmp(args[1].c_str(), "PCM")
-                  || !strcasecmp(args[1].c_str(), "MPC") || !strcasecmp(args[1].c_str(), "MP+"))
-            {
-               TmpTrack.AReader = CDAFR_Open(TmpTrack.fp);
-               if(!TmpTrack.AReader)
-               {
-                  log_cb(RETRO_LOG_ERROR, "Unsupported audio track file format: %s\n", args[0].c_str());
-                  return false;
-               }
-            }
-            else
-            {
-               log_cb(RETRO_LOG_ERROR, "Unsupported track format: %s\n", args[1].c_str());
-               return false;
-            }
          }
          else if(cmdbuf == "TRACK")
          {
@@ -841,14 +883,14 @@ bool CDAccess_Image::ImageOpen(const std::string& path, bool image_memcache)
    NumTracks = 1 + LastTrack - FirstTrack;
 
    int32_t RunningLBA = 0;
-   long FileOffset = 0;
+   int64_t FileOffset = 0;
 
    RunningLBA -= 150;
    Tracks[FirstTrack].pregap += 150;
 
    for(int x = FirstTrack; x < (FirstTrack + NumTracks); x++)
    {
-      if(!Tracks[x].fp && !Tracks[x].AReader)
+      if(!Tracks[x].file)
       {
          log_cb(RETRO_LOG_ERROR, "Missing track %u.\n", x);
          return false;
@@ -891,14 +933,14 @@ bool CDAccess_Image::ImageOpen(const std::string& path, bool image_memcache)
       else // else handle CUE sheet...
       {
          if(Tracks[x].FirstFileInstance) 
-            FileOffset = 0;
+            FileOffset = Tracks[x].file->start;
 
          RunningLBA += Tracks[x].pregap;
 
          Tracks[x].pregap_dv = 0;
 
          if(Tracks[x].index[0] != -1)
-            Tracks[x].pregap_dv = Tracks[x].index[1] - Tracks[x].index[0];
+            Tracks[x].pregap_dv = std::max<int32_t>(Tracks[x].index[1] - Tracks[x].index[0], 0);
 
          FileOffset += Tracks[x].pregap_dv * DI_Size_Table[Tracks[x].DIFormat];
 
@@ -921,6 +963,9 @@ bool CDAccess_Image::ImageOpen(const std::string& path, bool image_memcache)
                Tracks[x].sectors = Tracks[x + 1].index[1] - Tracks[x].index[1];
             else
                Tracks[x].sectors = Tracks[x + 1].index[0] - Tracks[x].index[1];	//Tracks[x + 1].index - Tracks[x].index;
+
+            // Indexes that go backwards leave nothing
+            Tracks[x].sectors = std::max<int32_t>(Tracks[x].sectors, 0);
          }
 
          RunningLBA += Tracks[x].sectors;
@@ -945,8 +990,6 @@ bool CDAccess_Image::ImageOpen(const std::string& path, bool image_memcache)
             Tracks[x].index[i] = INT32_MAX;
          else
             Tracks[x].index[i] = Tracks[x].LBA + (Tracks[x].index[i] - base);
-
-         assert(Tracks[x].index[i] >= 0);
       }
    }
 
@@ -975,30 +1018,7 @@ bool CDAccess_Image::ImageOpen(const std::string& path, bool image_memcache)
    return true;
 }
 
-void CDAccess_Image::Cleanup(void)
-{
-   for(int32_t track = 0; track < 100; track++)
-   {
-      CDRFILE_TRACK_INFO *this_track = &Tracks[track];
-
-      if(this_track->FirstFileInstance)
-      {
-         if(Tracks[track].AReader)
-         {
-            delete Tracks[track].AReader;
-            Tracks[track].AReader = NULL;
-         }
-
-         if(this_track->fp)
-         {
-            delete this_track->fp;
-            this_track->fp = NULL;
-         }
-      }
-   }
-}
-
-CDAccess_Image::CDAccess_Image(const std::string& path, bool image_memcache) : NumTracks(0), FirstTrack(0), LastTrack(0), total_sectors(0)
+CDAccess_Image::CDAccess_Image(const std::string& path, bool image_memcache) : NumTracks(0), FirstTrack(0), LastTrack(0), total_sectors(0), NumFiles(0)
 {
    memset(Tracks, 0, sizeof(Tracks));
 
@@ -1007,12 +1027,15 @@ CDAccess_Image::CDAccess_Image(const std::string& path, bool image_memcache) : N
 
 CDAccess_Image::~CDAccess_Image()
 {
-   Cleanup();
+   for(int32_t i = 0; i < NumFiles; i++)
+   {
+      delete Files[i].AReader;
+      delete Files[i].fp;
+   }
 }
 
 bool CDAccess_Image::Read_Raw_Sector(uint8_t *buf, int32_t lba)
 {
-   uint8_t SimuQ[0xC];
    int32_t track;
    CDRFILE_TRACK_INFO *ct;
 
@@ -1051,7 +1074,6 @@ bool CDAccess_Image::Read_Raw_Sector(uint8_t *buf, int32_t lba)
 
    memset(buf + 2352, 0, 96);
    track = MakeSubPQ(lba, buf + 2352);
-   subq_deinterleave(buf + 2352, SimuQ);
 
    ct = &Tracks[track];
 
@@ -1094,13 +1116,11 @@ bool CDAccess_Image::Read_Raw_Sector(uint8_t *buf, int32_t lba)
    }
    else
    {
-      if(ct->AReader)
+      if(ct->file->AReader)
       {
          /* Decoded in place: the sector buffer is as good as any other */
          int16_t *audio       = (int16_t*)buf;
-         uint64_t frames_read = ct->AReader->Read((ct->FileOffset / 4) + (lba - ct->LBA) * 588, audio, 588);
-
-         ct->LastSamplePos += frames_read;
+         uint64_t frames_read = ct->file->AReader->Read((ct->FileOffset / 4) + (lba - ct->LBA) * 588, audio, 588);
 
          if(frames_read > 588)	// This shouldn't happen.
             frames_read = 0;
@@ -1114,7 +1134,7 @@ bool CDAccess_Image::Read_Raw_Sector(uint8_t *buf, int32_t lba)
       }
       else	// Binary, woo.
       {
-         long SeekPos = ct->FileOffset;
+         int64_t SeekPos = ct->FileOffset;
          long LBARelPos = lba - ct->LBA;
 
          SeekPos += LBARelPos * DI_Size_Table[ct->DIFormat];
@@ -1127,25 +1147,25 @@ bool CDAccess_Image::Read_Raw_Sector(uint8_t *buf, int32_t lba)
          switch(ct->DIFormat)
          {
             case DI_FORMAT_AUDIO:
-               ct->fp->read_at(buf, DataLen, SeekPos);
+               ReadPadded(ct->file, buf, DataLen, SeekPos);
 
                if(ct->RawAudioMSBFirst)
                   Endian_A16_Swap(buf, 588 * 2);
                break;
 
             case DI_FORMAT_MODE1:
-               ct->fp->read_at(buf + 16, DataLen, SeekPos);
+               ReadPadded(ct->file, buf + 16, DataLen, SeekPos);
                encode_mode1_sector(lba + 150, buf);
                break;
 
             case DI_FORMAT_MODE1_RAW:
             case DI_FORMAT_MODE2_RAW:
             case DI_FORMAT_CDI_RAW:
-               ct->fp->read_at(buf, DataLen, SeekPos);
+               ReadPadded(ct->file, buf, DataLen, SeekPos);
                break;
 
             case DI_FORMAT_MODE2:
-               ct->fp->read_at(buf + 16, DataLen, SeekPos);
+               ReadPadded(ct->file, buf + 16, DataLen, SeekPos);
                encode_mode2_sector(lba + 150, buf);
                break;
 
@@ -1153,21 +1173,42 @@ bool CDAccess_Image::Read_Raw_Sector(uint8_t *buf, int32_t lba)
                // FIXME: M2F1, M2F2, does sub-header come before or after user data(standards say before, but I wonder
                // about cdrdao...).
             case DI_FORMAT_MODE2_FORM1:
-               ct->fp->read_at(buf + 24, DataLen, SeekPos);
+               memset(buf, 0, 24);
+               ReadPadded(ct->file, buf + 24, DataLen, SeekPos);
                //encode_mode2_form1_sector(lba + 150, buf);
                break;
 
             case DI_FORMAT_MODE2_FORM2:
-               ct->fp->read_at(buf + 24, DataLen, SeekPos);
+               memset(buf, 0, 24);
+               ReadPadded(ct->file, buf + 24, DataLen, SeekPos);
                //encode_mode2_form2_sector(lba + 150, buf);
                break;
 
          }
 
          if(ct->SubchannelMode)
-            ct->fp->read_at(buf + 2352, 96, SeekPos + DataLen);
+            ReadPadded(ct->file, buf + 2352, 96, SeekPos + DataLen);
       }
    } // end if audible part of audio track read.
+
+   return true;
+}
+
+bool CDAccess_Image::Read_Mode1_Data(uint8_t *buf, int32_t lba)
+{
+   const CDRFILE_TRACK_INFO *ct;
+
+   if(lba >= total_sectors)
+      return false;
+
+   ct = &Tracks[FindTrack(lba)];
+
+   if(ct->DIFormat != DI_FORMAT_MODE1 || ct->SubchannelMode || lba < (ct->LBA - ct->pregap_dv) || lba >= (ct->LBA + ct->sectors))
+      return false;
+
+   memset(buf + 2352, 0, 96);
+   MakeSubPQ(lba, buf + 2352);
+   ReadPadded(ct->file, buf + 16, 2048, ct->FileOffset + (int64_t)(lba - ct->LBA) * 2048);
 
    return true;
 }
@@ -1194,6 +1235,20 @@ bool CDAccess_Image::Fast_Read_Raw_PW_TSRE(uint8_t* pwbuf, int32_t lba)
    return(true);
 }
 
+// The tracks and the gaps around them leave no holes
+int32_t CDAccess_Image::FindTrack(int32_t lba) const
+{
+   int32_t track;
+
+   for(track = FirstTrack; track < LastTrack; track++)
+   {
+      if(lba >= (Tracks[track].LBA - Tracks[track].pregap_dv - Tracks[track].pregap) && lba < (Tracks[track].LBA + Tracks[track].sectors + Tracks[track].postgap))
+         break;
+   }
+
+   return track;
+}
+
 //
 // Note: this function makes use of the current contents(as in |=) in SubPWBuf.
 //
@@ -1206,11 +1261,7 @@ int32_t CDAccess_Image::MakeSubPQ(int32_t lba, uint8_t *SubPWBuf) const
    uint32_t m, s, f;
    uint8_t pause_or = 0x00;
 
-   for(track = FirstTrack; track < (FirstTrack + NumTracks); track++)
-   {
-      if(lba >= (Tracks[track].LBA - Tracks[track].pregap_dv - Tracks[track].pregap) && lba < (Tracks[track].LBA + Tracks[track].sectors + Tracks[track].postgap))
-         break;
-   }
+   track = FindTrack(lba);
 
    if(lba < Tracks[track].LBA)
       lba_relative = Tracks[track].LBA - 1 - lba;

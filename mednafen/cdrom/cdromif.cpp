@@ -16,191 +16,21 @@
  */
 
 #include "../mednafen.h"
-#include <string.h>
-#include <sys/types.h>
 #include "cdromif.h"
-#include "../general.h"
+#include "sector_lec.h"
 
-#include <algorithm>
-
-#include <boolean.h>
-#include <retro_miscellaneous.h>
-
-enum
+CDIF::CDIF(CDAccess *cda) : disc_cdaccess(cda)
 {
-   /* Status/Error messages */
-   CDIF_MSG_DONE = 0,		   /* Read -> emu. args: No args. */
-   CDIF_MSG_INFO,			      /* Read -> emu. args: str_message */
-   CDIF_MSG_FATAL_ERROR,		/* Read -> emu. args: *TODO ARGS* */
-
-   /* Command messages. */
-   CDIF_MSG_DIEDIEDIE,		   /* Emu -> read */
-
-   CDIF_MSG_READ_SECTOR		   /* Emu -> read
-                              args[0] = lba
-                              */
-};
-
-class CDIF_Message
-{
-   public:
-
-      CDIF_Message();
-      CDIF_Message(unsigned int message_, uint32_t arg0 = 0, uint32_t arg1 = 0, uint32_t arg2 = 0, uint32_t arg3 = 0);
-      CDIF_Message(unsigned int message_, const std::string &str);
-      ~CDIF_Message();
-
-      unsigned int message;
-      uint32_t args[4];
-      void *parg;
-      std::string str_message;
-};
-
-typedef struct
-{
-   bool valid;
-   bool error;
-   int32_t lba;
-   uint8_t data[2352 + 96];
-} CDIF_Sector_Buffer;
-
-// TODO: prohibit copy constructor
-class CDIF_ST : public CDIF
-{
-   public:
-
-      CDIF_ST(CDAccess *cda);
-      virtual ~CDIF_ST();
-
-      virtual void HintReadSector(int32_t lba);
-      virtual bool ReadRawSector(uint8_t *buf, int32_t lba);
-      virtual bool ReadRawSectorPWOnly(uint8_t* pwbuf, int32_t lba, bool hint_fullread);
-};
-
-CDIF::CDIF(CDAccess *cda) : UnrecoverableError(false), disc_cdaccess(cda)
-{
-
+   disc_cdaccess->Read_TOC(&disc_toc);
 }
 
 CDIF::~CDIF()
 {
-   if (disc_cdaccess)
-      delete disc_cdaccess;
+   delete disc_cdaccess;
 }
 
-
-CDIF_Message::CDIF_Message()
+bool CDIF::ReadRawSector(uint8_t *buf, int32_t lba)
 {
-   message = 0;
-
-   memset(args, 0, sizeof(args));
-}
-
-CDIF_Message::CDIF_Message(unsigned int message_, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3)
-{
-   message = message_;
-   args[0] = arg0;
-   args[1] = arg1;
-   args[2] = arg2;
-   args[3] = arg3;
-}
-
-CDIF_Message::CDIF_Message(unsigned int message_, const std::string &str)
-{
-   message = message_;
-   str_message = str;
-}
-
-CDIF_Message::~CDIF_Message()
-{
-
-}
-
-bool CDIF::ValidateRawSector(uint8_t *buf)
-{
-   int mode = buf[12 + 3];
-
-   if(mode != 0x1 && mode != 0x2)
-      return(false);
-
-   if(!edc_lec_check_and_correct(buf, mode == 2))
-      return(false);
-
-   return(true);
-}
-
-int CDIF::ReadSector(uint8_t* buf, int32_t lba, uint32_t sector_count, bool suppress_uncorrectable_message)
-{
-   int ret = 0;
-
-   if(UnrecoverableError)
-      return 0;
-
-   while(sector_count--)
-   {
-      uint8_t tmpbuf[2352 + 96];
-
-      if(!ReadRawSector(tmpbuf, lba))
-         return 0;
-
-      if(!ValidateRawSector(tmpbuf))
-      {
-         if(!suppress_uncorrectable_message)
-            MDFN_DispMessage("Uncorrectable data at sector %d", lba);
-
-         return 0;
-      }
-
-      const int mode = tmpbuf[12 + 3];
-
-      if(!ret)
-         ret = mode;
-
-      if(mode == 1)
-         memcpy(buf, &tmpbuf[12 + 4], 2048);
-      else if(mode == 2)
-         memcpy(buf, &tmpbuf[12 + 4 + 8], 2048);
-      else
-         return 0;
-
-      buf += 2048;
-      lba++;
-   }
-
-   return ret;
-}
-
-//
-//
-// Single-threaded implementation follows.
-//
-//
-
-CDIF_ST::CDIF_ST(CDAccess *cda) : CDIF(cda)
-{
-   UnrecoverableError = false;
-
-   disc_cdaccess->Read_TOC(&disc_toc);
-}
-
-CDIF_ST::~CDIF_ST()
-{
-
-}
-
-void CDIF_ST::HintReadSector(int32_t lba)
-{
-   // TODO: disc_cdaccess seek hint? (probably not, would require asynchronousitycamel)
-}
-
-bool CDIF_ST::ReadRawSector(uint8_t *buf, int32_t lba)
-{
-   if(UnrecoverableError)
-   {
-      memset(buf, 0, 2352 + 96);
-      return false;
-   }
-
    if(lba < LBA_Read_Minimum || lba > LBA_Read_Maximum)
    {
       memset(buf, 0, 2352 + 96);
@@ -212,30 +42,24 @@ bool CDIF_ST::ReadRawSector(uint8_t *buf, int32_t lba)
    return true;
 }
 
-bool CDIF_ST::ReadRawSectorPWOnly(uint8_t* pwbuf, int32_t lba, bool hint_fullread)
+int CDIF::ReadDataSector(uint8_t *buf, int32_t lba)
 {
-   if(UnrecoverableError)
-   {
-      memset(pwbuf, 0, 96);
-      return false;
-   }
+   int mode;
 
    if(lba < LBA_Read_Minimum || lba > LBA_Read_Maximum)
-   {
-      memset(pwbuf, 0, 96);
-      return false;
-   }
+      return -1;
 
-   if (!disc_cdaccess->Fast_Read_Raw_PW_TSRE(pwbuf, lba))
-   {
-      uint8_t tmpbuf[2352 + 96];
-      bool ret = ReadRawSector(tmpbuf, lba);
-      memcpy(pwbuf, tmpbuf + 2352, 96);
+   if(disc_cdaccess->Read_Mode1_Data(buf, lba))
+      return 1;
 
-      return ret;
-   }
+   disc_cdaccess->Read_Raw_Sector(buf, lba);
 
-   return(true);
+   mode = buf[12 + 3];
+
+   if((mode != 1 && mode != 2) || !sector_lec_validate(buf, mode == 2))
+      return 0;
+
+   return mode;
 }
 
 CDIF *CDIF_Open(const std::string& path, bool image_memcache)
@@ -245,5 +69,5 @@ CDIF *CDIF_Open(const std::string& path, bool image_memcache)
    if(!cda)
       return NULL;
 
-   return new CDIF_ST(cda);
+   return new CDIF(cda);
 }

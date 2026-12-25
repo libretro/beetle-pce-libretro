@@ -3,11 +3,12 @@
 
 #include <string.h>
 
+#include "sector_lec.h"
+
  // Call once at app startup before creating any threads that could potentially cause re-entrancy to these functions.
  // It will also be called automatically if needed for the first time a function in this namespace that requires
  // the initialization function to be called is called, for potential
  // usage in constructors of statically-declared objects.
- void CDUtility_Init(void);
 
  // Quick definitions here:
  //
@@ -159,17 +160,6 @@
   return(true);
  }
 
- //
- // Sector data encoding functions(to full 2352 bytes raw sector).
- //
- //  sector_data must be able to contain at least 2352 bytes.
- void encode_mode0_sector(uint32_t aba, uint8_t *sector_data);
- void encode_mode1_sector(uint32_t aba, uint8_t *sector_data);	// 2048 bytes of user data at offset 16
- void encode_mode2_sector(uint32_t aba, uint8_t *sector_data);	// 2336 bytes of user data at offset 16 
- void encode_mode2_form1_sector(uint32_t aba, uint8_t *sector_data);	// 2048+8 bytes of user data at offset 16
- void encode_mode2_form2_sector(uint32_t aba, uint8_t *sector_data);	// 2324+8 bytes of user data at offset 16
-
-
  // User data area pre-pause(MSF 00:00:00 through 00:01:74), lba -150 through -1
  // out_buf must be able to contain 2352+96 bytes.
  // "mode" is not used if the area is to be encoded as audio.
@@ -182,26 +172,6 @@
  // pass 0xFF for "mode" for "don't know", and to make guess based on the TOC.
  void synth_leadout_sector_lba(uint8_t mode, const TOC& toc, const int32_t lba, uint8_t* out_buf);
  void subpw_synth_leadout_lba(const TOC& toc, const int32_t lba, uint8_t* SubPWBuf);
-
-
- //
- // User data error detection and correction
- //
-
- // Check EDC of a mode 1 or mode 2 form 1 sector.
- //  Returns "true" if checksum is ok(matches).
- //  Returns "false" if checksum mismatch.
- //  sector_data should contain 2352 bytes of raw sector data.
- bool edc_check(const uint8_t *sector_data, bool xa);
-
- // Check EDC and L-EC data of a mode 1 or mode 2 form 1 sector, and correct bit errors if any exist.
- //  Returns "true" if errors weren't detected, or they were corrected succesfully.
- //  Returns "false" if errors couldn't be corrected.
- //  sector_data should contain 2352 bytes of raw sector data.
- //
- //  Note: mode 2 form 1 L-EC data can't correct errors in the 4-byte sector header(address + mode),
- //  but the error(s) will still be detected by EDC.
- bool edc_lec_check_and_correct(uint8_t *sector_data, bool xa);
 
  //
  // Subchannel(Q in particular) functions
@@ -217,9 +187,6 @@
  // Deinterleaves 12 bytes of subchannel Q data from 96 bytes of interleaved subchannel PW data.
  void subq_deinterleave(const uint8_t *subpw_buf, uint8_t *subq_buf);
 
- // Deinterleaves 96 bytes of subchannel P-W data from 96 bytes of interleaved subchannel PW data.
- void subpw_deinterleave(const uint8_t *in_buf, uint8_t *out_buf);
-
  // Interleaves 96 bytes of subchannel P-W data from 96 bytes of uninterleaved subchannel PW data.
  void subpw_interleave(const uint8_t *in_buf, uint8_t *out_buf);
 
@@ -228,8 +195,5 @@
  // subq_input must pass subq_check_checksum().
  // TODO
  //void subq_extrapolate(const uint8_t *subq_input, int32_t position_delta, uint8_t *subq_output);
-
- // (De)Scrambles data sector.
- void scrambleize_data_sector(uint8_t *sector_data);
 
 #endif

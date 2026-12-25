@@ -16,6 +16,10 @@ class CDAccess
 
  virtual bool Read_Raw_Sector(uint8_t *buf, int32_t lba) = 0;
 
+ // Fills in the user data(at 16) and the subchannels(at 2352) of a mode 1 sector that the image keeps without its header and
+ // parity. Returns false for any other sector.
+ virtual bool Read_Mode1_Data(uint8_t *buf, int32_t lba);
+
  // Returns false if the read wouldn't be "fast"(i.e. reading from a disk),
  // or if the read can't be done in a thread-safe re-entrant manner.
  //

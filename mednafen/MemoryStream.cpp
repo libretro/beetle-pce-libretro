@@ -23,14 +23,6 @@ MemoryStream::MemoryStream() : data_buffer(NULL), data_buffer_size(0), data_buff
  data_buffer = (uint8*)realloc(data_buffer, data_buffer_alloced);
 }
 
-MemoryStream::MemoryStream(uint64 size_hint) : data_buffer(NULL), data_buffer_size(0), data_buffer_alloced(0), position(0)
-{
- data_buffer_size = 0;
- data_buffer_alloced = (size_hint > SIZE_MAX) ? SIZE_MAX : size_hint;
-
- data_buffer = (uint8*)realloc(data_buffer, data_buffer_alloced);
-}
-
 MemoryStream::MemoryStream(Stream *stream) : data_buffer(NULL), data_buffer_size(0), data_buffer_alloced(0), position(0)
 {
    if((position = stream->tell()) != 0)
@@ -55,17 +47,6 @@ MemoryStream::MemoryStream(Stream *stream) : data_buffer(NULL), data_buffer_size
    delete stream;
 }
 
-MemoryStream::MemoryStream(const MemoryStream &zs)
-{
- data_buffer_size = zs.data_buffer_size;
- data_buffer_alloced = zs.data_buffer_alloced;
- data_buffer = (uint8*)malloc(data_buffer_alloced);
-
- memcpy(data_buffer, zs.data_buffer, data_buffer_size);
-
- position = zs.position;
-}
-
 MemoryStream::~MemoryStream()
 {
  if(data_buffer)
@@ -79,12 +60,6 @@ uint8 *MemoryStream::map(void)
 {
  return data_buffer;
 }
-
-void MemoryStream::unmap(void)
-{
-
-}
-
 
 INLINE void MemoryStream::grow_if_necessary(uint64 new_required_size)
 {

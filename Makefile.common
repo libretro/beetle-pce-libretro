@@ -88,10 +88,6 @@ ifneq ($(HAVE_GRIFFIN),1)
 		$(CDROM_DIR)/CDAFReader_Vorbis.cpp \
 		$(CDROM_DIR)/cdromif.cpp \
 		$(CDROM_DIR)/CDUtility.cpp \
-		$(CDROM_DIR)/lec.cpp \
-		$(CDROM_DIR)/galois.cpp \
-		$(CDROM_DIR)/recover-raw.cpp \
-		$(CDROM_DIR)/edc_crc32.cpp \
 		$(CDROM_DIR)/scsicd.cpp
 endif
 FLAGS += -DNEED_CD
@@ -114,6 +110,7 @@ ifeq ($(HAVE_CHD), 1)
 endif
 
 SOURCES_C += \
+	$(CDROM_DIR)/sector_lec.c \
 	$(CDROM_DIR)/vorbis_file.c \
 	$(LIBRETRO_COMM_DIR)/formats/vorbis/rvorbis.c
 
