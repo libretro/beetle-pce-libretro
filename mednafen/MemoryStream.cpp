@@ -36,11 +36,20 @@ MemoryStream::MemoryStream(Stream *stream) : data_buffer(NULL), data_buffer_size
    if((position = stream->tell()) != 0)
       stream->seek(0, SEEK_SET);
 
-   data_buffer_size = stream->size();
-   data_buffer_alloced = data_buffer_size;
-   data_buffer = (uint8*)realloc(data_buffer, data_buffer_alloced);
+   /* A stream that could not be opened reports a negative size */
+   if(stream->size() > 0)
+   {
+      data_buffer_size = stream->size();
+      data_buffer_alloced = data_buffer_size;
+      data_buffer = (uint8*)malloc(data_buffer_alloced);
 
-   stream->read(data_buffer, data_buffer_size);
+      if(data_buffer)
+         data_buffer_size = stream->read(data_buffer, data_buffer_size);
+      else
+         data_buffer_size = data_buffer_alloced = 0;
+   }
+   else
+      position = 0;
 
    stream->close();
    delete stream;

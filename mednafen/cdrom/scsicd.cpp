@@ -1716,12 +1716,10 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 
  if(load)
  {
-  din->in_count &= din->size - 1;
+  if(din->in_count > din->size)
+   din->in_count = din->size;
   din->read_pos &= din->size - 1;
   din->write_pos = (din->read_pos + din->in_count) & (din->size - 1);
-
-  if(load < 0x0935)
-   cdda.CDDADiv /= 2;
 
   if(cdda.CDDADiv <= 0)
    cdda.CDDADiv = 1;

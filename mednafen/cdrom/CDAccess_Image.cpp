@@ -215,6 +215,15 @@ bool CDAccess_Image::ParseTOCFileLineInfo(CDRFILE_TRACK_INFO *track, const int t
       else
          track->fp = new FileStream(efn.c_str(), MODE_READ);
 
+      if(track->fp->size() <= 0)
+      {
+         log_cb(RETRO_LOG_ERROR, "Cannot open \"%s\".\n", efn.c_str());
+         delete track->fp;
+         track->fp = NULL;
+         track->FirstFileInstance = 0;
+         return false;
+      }
+
       toc_streamcache[filename] = track->fp;
    }
 
@@ -652,6 +661,13 @@ bool CDAccess_Image::ImageOpen(const std::string& path, bool image_memcache)
             if(image_memcache)
                TmpTrack.fp = new MemoryStream(TmpTrack.fp);
 
+            if(TmpTrack.fp->size() <= 0)
+            {
+               log_cb(RETRO_LOG_ERROR, "Cannot open \"%s\".\n", efn.c_str());
+               delete TmpTrack.fp;
+               return false;
+            }
+
             if(!strcasecmp(args[1].c_str(), "BINARY"))
             {
                //TmpTrack.Format = TRACK_FORMAT_DATA;
@@ -986,7 +1002,7 @@ CDAccess_Image::CDAccess_Image(const std::string& path, bool image_memcache) : N
 {
    memset(Tracks, 0, sizeof(Tracks));
 
-   ImageOpen(path, image_memcache);
+   Loaded = ImageOpen(path, image_memcache);
 }
 
 CDAccess_Image::~CDAccess_Image()

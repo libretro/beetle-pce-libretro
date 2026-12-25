@@ -465,7 +465,12 @@ int32 PCECD_Power(uint32 timestamp)
 
 	memset(ADPCM.RAM, 0x00, 65536);
 
+	SubChannelFIFO.Flush();
+	memset(&SubChannelFIFO.data[0], 0, SubChannelFIFO.data.size());
+	RawPCMVolumeCache[0] = RawPCMVolumeCache[1] = 0;
+
 	ADPCM.ReadPending = ADPCM.WritePending = 0;
+	ADPCM.WritePendingValue = 0;
 	ADPCM.ReadBuffer = 0;
 	ADPCM.PlayBuffer = 0;
 

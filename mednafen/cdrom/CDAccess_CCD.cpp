@@ -81,9 +81,9 @@ static T CCD_ReadInt(CCD_Section &s, const std::string &propname, const bool hav
 }
 
 
-CDAccess_CCD::CDAccess_CCD(const std::string& path, bool image_memcache) : img_numsectors(0)
+CDAccess_CCD::CDAccess_CCD(const std::string& path, bool image_memcache) : img_stream(NULL), sub_data(NULL), img_numsectors(0)
 {
-   Load(path, image_memcache);
+   Loaded = Load(path, image_memcache);
 }
 
 bool CDAccess_CCD::Load(const std::string& path, bool image_memcache)
@@ -260,6 +260,12 @@ bool CDAccess_CCD::Load(const std::string& path, bool image_memcache)
          img_stream = new MemoryStream(new FileStream(image_path.c_str(), MODE_READ));
       else
          img_stream = new FileStream(image_path.c_str(), MODE_READ);
+
+      if(img_stream->size() <= 0)
+      {
+         log_cb(RETRO_LOG_ERROR, "Cannot open \"%s\".\n", image_path.c_str());
+         return false;
+      }
 
       uint64 ss = img_stream->size();
 

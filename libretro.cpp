@@ -669,7 +669,7 @@ static void ReadM3U(std::vector<std::string> &file_list, std::string path, unsig
             goto end;
          }
 
-         ReadM3U(file_list, efp, depth++);
+         ReadM3U(file_list, efp, depth + 1);
       }
       else
          file_list.push_back(efp);
@@ -681,6 +681,14 @@ end:
 
 static std::vector<CDIF *> CDInterfaces;   // FIXME: Cleanup on error out.
 // TODO: LoadCommon()
+
+static void CloseCDInterfaces(void)
+{
+   for(unsigned i = 0; i < CDInterfaces.size(); i++)
+      delete CDInterfaces[i];
+
+   CDInterfaces.clear();
+}
 
 static bool MDFNI_LoadCD(const char *path, const char *ext)
 {
@@ -698,10 +706,16 @@ static bool MDFNI_LoadCD(const char *path, const char *ext)
 
       ReadM3U(file_list, path);
 
-      for(unsigned i = 0; i < file_list.size(); i++)
+      ret = !file_list.empty();
+
+      for(unsigned i = 0; ret && i < file_list.size(); i++)
       {
          CDIF *cdif = CDIF_Open(file_list[i].c_str(), cdimagecache);
-         CDInterfaces.push_back(cdif);
+
+         if (cdif)
+            CDInterfaces.push_back(cdif);
+         else
+            ret = false;
       }
    }
    else
@@ -718,6 +732,7 @@ static bool MDFNI_LoadCD(const char *path, const char *ext)
    if (!ret)
    {
       log_cb(RETRO_LOG_ERROR, "Error opening CD.\n");
+      CloseCDInterfaces();
       return false;
    }
 
@@ -745,11 +760,9 @@ static bool MDFNI_LoadCD(const char *path, const char *ext)
 
    if(!(PCE_LoadCD(&CDInterfaces)))
    {
-      for(unsigned i = 0; i < CDInterfaces.size(); i++)
-         delete CDInterfaces[i];
-
-      CDInterfaces.clear();
-
+      PCE_CloseGame();
+      MDFNMP_Kill();
+      CloseCDInterfaces();
       return false;
    }
 
@@ -1447,20 +1460,23 @@ bool retro_load_game(const struct retro_game_info *info)
          content_data, content_size))
       return false;
 
-   surf = (MDFN_Surface*)calloc(1, sizeof(*surf));
-
+   /* Kept until retro_deinit, so a second load reuses it */
    if (!surf)
-      return false;
-
-   surf->width  = FB_WIDTH;
-   surf->height = FB_HEIGHT;
-   surf->pitch  = FB_WIDTH;
-   surf->pixels = (bpp_t*) calloc(sizeof(bpp_t), FB_WIDTH * FB_HEIGHT);
-
-   if (!surf->pixels)
    {
-      free(surf);
-      return false;
+      if (!(surf = (MDFN_Surface*)calloc(1, sizeof(*surf))))
+         return false;
+
+      surf->width  = FB_WIDTH;
+      surf->height = FB_HEIGHT;
+      surf->pitch  = FB_WIDTH;
+      surf->pixels = (bpp_t*) calloc(sizeof(bpp_t), FB_WIDTH * FB_HEIGHT);
+
+      if (!surf->pixels)
+      {
+         free(surf);
+         surf = NULL;
+         return false;
+      }
    }
 
    // Possible endian bug ...
@@ -1480,10 +1496,7 @@ void retro_unload_game(void)
 
    MDFNMP_Kill();
 
-   for(unsigned i = 0; i < CDInterfaces.size(); i++)
-      delete CDInterfaces[i];
-
-   CDInterfaces.clear();
+   CloseCDInterfaces();
 }
 
 static void update_input(void)
@@ -1868,6 +1881,14 @@ void retro_deinit()
    lastchar = 0;
    last_sound_rate = 0.0;
    failed_init = false;
+
+   memset(input_buf, 0, sizeof(input_buf));
+   memset(mousedata, 0, sizeof(mousedata));
+   memset(avpad6_enable, 0, sizeof(avpad6_enable));
+   memset(avpad6_toggle_down, 0, sizeof(avpad6_toggle_down));
+   memset(turbo_enable, 0, sizeof(turbo_enable));
+   memset(turbo_counter, 0, sizeof(turbo_counter));
+   memset(turbo_toggle_down, 0, sizeof(turbo_toggle_down));
 }
 
 unsigned retro_get_region(void)
@@ -2158,16 +2179,14 @@ void MDFN_DispMessage(const char *format, ...)
 {
    struct retro_message msg;
    va_list ap;
-   va_start(ap,format);
-   char *str        = (char*)malloc(4096 * sizeof(char));
-   const char *strc = NULL;
+   char str[1024];
 
-   vsnprintf(str, 4096, format,ap);
+   va_start(ap,format);
+   vsnprintf(str, sizeof(str), format,ap);
    va_end(ap);
-   strc = str;
 
    msg.frames = 180;
-   msg.msg    = strc;
+   msg.msg    = str;
 
    environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
 }

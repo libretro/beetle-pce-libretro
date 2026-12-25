@@ -269,11 +269,15 @@ static const struct
 
 MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, const char *ext)
 {
+	uint32 crc;
+
+	// Nothing but an optional copier header
+	if(!(size & ~(size_t)512))
+		return 0;
+
 	IsSGX = false;
 
 	LoadCommonPre();
-
-	uint32 crc;
 
 	crc = HuC_Load(data, size, MDFN_GetSettingB("pce.disable_bram_hucard"));
 

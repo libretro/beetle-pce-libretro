@@ -22,6 +22,8 @@
 #include <mednafen/FileStream.h>
 #include <mednafen/MemoryStream.h>
 
+#include <streams/file_stream.h>
+
 #include "CDAccess.h"
 #include <libchdr/chd.h>
 
@@ -88,6 +90,16 @@ class CDAccess_CHD : public CDAccess
   int num_sessions;
   //struct track tracks[DISC_MAX_TRACKS];
   int num_tracks;
+
+  /* The image is read through the frontend's file system */
+  core_file chd_io;
+  RFILE *chd_stream;
+  int64_t chd_pos;
+
+  static uint64_t chd_io_size(core_file *file);
+  static size_t chd_io_read(void *data, size_t size, size_t nmemb, core_file *file);
+  static int chd_io_close(core_file *file);
+  static int chd_io_seek(core_file *file, int64_t offset, int whence);
 
   chd_file *chd;
   /* hunk data cache */

@@ -24,6 +24,8 @@ class CDAccess
 
  virtual bool Read_TOC(TOC *toc) = 0;
 
+ bool Loaded;	// Set by the constructors when the image could be opened.
+
  private:
  CDAccess(const CDAccess&);	// No copy constructor.
  CDAccess& operator=(const CDAccess&); // No assignment operator.

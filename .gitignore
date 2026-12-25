@@ -8,3 +8,5 @@
 *.manifest
 /old
 
+/tests/core_test
+/tests/core_test.exe

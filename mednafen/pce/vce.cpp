@@ -47,7 +47,7 @@ static struct
 
 	int rate;
 	int line;
-} scanline_info[16];
+} scanline_info[264];	// At most one entry per line of the frame
 
 static int scanline_info_count;
 
@@ -105,6 +105,7 @@ void VCE::write_scanline_info()
 {
 	int HSR, HDR;
 	int HSW, HDS, HDW, HDE;
+	int index;
 
 
 	if(NeedSLReset || scanline_info_count == 0)
@@ -124,14 +125,20 @@ void VCE::write_scanline_info()
 	HDE = (HDR >> 8) & 0x7f;
 
 	
-	scanline_info[scanline_info_count].pulse = HSW;
-	scanline_info[scanline_info_count].start = HDS;
-	scanline_info[scanline_info_count].width = HDW;
-	scanline_info[scanline_info_count].end = HDE;
+	// The last write on a line is the one that counts
+	index = scanline_info_count;
+	if(index > 0 && (scanline_info[index - 1].line == scanline
+			|| index == (int)(sizeof(scanline_info) / sizeof(scanline_info[0]))))
+		index--;
 
-	scanline_info[scanline_info_count].rate = dot_clock;
-	scanline_info[scanline_info_count].line = scanline;
-	scanline_info_count++;
+	scanline_info[index].pulse = HSW;
+	scanline_info[index].start = HDS;
+	scanline_info[index].width = HDW;
+	scanline_info[index].end = HDE;
+
+	scanline_info[index].rate = dot_clock;
+	scanline_info[index].line = scanline;
+	scanline_info_count = index + 1;
 
 
 	if((dot_clock > vce_resolution.max_rate) || (vce_resolution.width == 0))
@@ -183,6 +190,8 @@ VCE::VCE(const bool want_sgfx, const uint32 vram_size)
 	chip_count  = sgfx ? 2 : 1;
 
 	cd_event    = 1;
+
+	child_event[0] = child_event[1] = 1;
 
 	fb          = NULL;
 	pitch32     = 0;
@@ -988,6 +997,8 @@ int VCE::StateAction(StateMem *sm, const unsigned load, const bool data_only)
 
 		if(scanline < 0)
 			scanline = 0;
+		else if(scanline > 263)
+			scanline = 263;
 
 		if(hblank_counter < 1)
 			hblank_counter = 1;

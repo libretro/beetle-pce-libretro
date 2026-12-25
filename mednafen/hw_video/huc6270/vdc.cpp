@@ -1384,8 +1384,8 @@ int32 VDC::Reset(void)
 	memset(SAT, 0, sizeof(SAT));
 	memset(SpriteList, 0, sizeof(SpriteList));
 
-	for(uint32 A = 0; A < 65536; A += 16)
-		FixTileCache(A);
+	memset(bg_tile_cache, 0, sizeof(bg_tile_cache));
+	memset(linebuf, 0, sizeof(linebuf));
 
 	pending_read = false;
 	pending_read_addr = 0xFFFF;

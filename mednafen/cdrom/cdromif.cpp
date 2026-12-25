@@ -242,5 +242,8 @@ CDIF *CDIF_Open(const std::string& path, bool image_memcache)
 {
    CDAccess *cda = CDAccess_Open(path, image_memcache);
 
+   if(!cda)
+      return NULL;
+
    return new CDIF_ST(cda);
 }

@@ -225,6 +225,7 @@ uint32 HuC_Load(const uint8_t *data, size_t size, bool DisableBRAM, SysCardType 
 	}
 
 	IsPopulous = 0;
+	IsTsushin = 0;
 	PCE_IsCD = 0;
 
 	if(syscard != SYSCARD_NONE)

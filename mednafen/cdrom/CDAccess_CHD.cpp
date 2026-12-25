@@ -52,16 +52,83 @@ static const int32_t DI_Size_Table[8] =
         2352  // CD-I RAW
 };
 
-CDAccess_CHD::CDAccess_CHD(const std::string &path, bool image_memcache) : NumTracks(0), total_sectors(0)
+uint64_t CDAccess_CHD::chd_io_size(core_file *file)
 {
-  Load(path, image_memcache);
+  CDAccess_CHD *self = (CDAccess_CHD*)file->argp;
+  return (uint64_t)filestream_get_size(self->chd_stream);
+}
+
+size_t CDAccess_CHD::chd_io_read(void *data, size_t size, size_t nmemb, core_file *file)
+{
+  CDAccess_CHD *self = (CDAccess_CHD*)file->argp;
+  int64_t len        = (int64_t)(size * nmemb);
+  int64_t ret        = filestream_read_at(self->chd_stream, data, len, self->chd_pos);
+
+  /* No positioned read on this stream */
+  if (ret < 0)
+  {
+    if (filestream_seek(self->chd_stream, self->chd_pos, RETRO_VFS_SEEK_POSITION_START) < 0)
+      return 0;
+    ret = filestream_read(self->chd_stream, data, len);
+    if (ret < 0)
+      return 0;
+  }
+
+  self->chd_pos += ret;
+  return size ? (size_t)ret / size : 0;
+}
+
+int CDAccess_CHD::chd_io_close(core_file *file)
+{
+  CDAccess_CHD *self = (CDAccess_CHD*)file->argp;
+  if (self->chd_stream)
+    filestream_close(self->chd_stream);
+  self->chd_stream = NULL;
+  return 0;
+}
+
+int CDAccess_CHD::chd_io_seek(core_file *file, int64_t offset, int whence)
+{
+  CDAccess_CHD *self = (CDAccess_CHD*)file->argp;
+
+  if (whence == SEEK_CUR)
+    offset += self->chd_pos;
+  else if (whence == SEEK_END)
+    offset += filestream_get_size(self->chd_stream);
+
+  if (offset < 0)
+    return -1;
+
+  self->chd_pos = offset;
+  return 0;
+}
+
+CDAccess_CHD::CDAccess_CHD(const std::string &path, bool image_memcache) : NumTracks(0), total_sectors(0), chd_stream(NULL), chd_pos(0), chd(NULL), hunkmem(NULL), oldhunk(-1)
+{
+  memset(Tracks, 0, sizeof(Tracks));
+
+  Loaded = Load(path, image_memcache);
 }
 
 bool CDAccess_CHD::Load(const std::string &path, bool image_memcache)
 {
-  chd_error err = chd_open(path.c_str(), CHD_OPEN_READ, NULL, &chd);
+  chd_error err     = CHDERR_FILE_NOT_FOUND;
+
+  chd_io.argp       = this;
+  chd_io.fsize      = chd_io_size;
+  chd_io.fread      = chd_io_read;
+  chd_io.fclose     = chd_io_close;
+  chd_io.fseek      = chd_io_seek;
+
+  chd_stream        = filestream_open(path.c_str(), RETRO_VFS_FILE_ACCESS_READ,
+        RETRO_VFS_FILE_ACCESS_HINT_NONE);
+
+  if (chd_stream)
+    err = chd_open_core_file(&chd_io, CHD_OPEN_READ, NULL, &chd);
+
   if (err != CHDERR_NONE)
   {
+    chd = NULL;
     log_cb(RETRO_LOG_ERROR, "Failed to load CHD image: %s", path.c_str());
     return false;
   }
@@ -180,6 +247,12 @@ bool CDAccess_CHD::Load(const std::string &path, bool image_memcache)
     toc.last_track = NumTracks;
   }
 
+  if (!NumTracks)
+  {
+    log_cb(RETRO_LOG_ERROR, "No tracks found in CHD image: %s\n", path.c_str());
+    return false;
+  }
+
   FirstTrack = 1;
   LastTrack = NumTracks;
   total_sectors = numsectors;
@@ -215,6 +288,8 @@ CDAccess_CHD::~CDAccess_CHD()
 {
   if (chd != NULL)
     chd_close(chd);
+  if (chd_stream != NULL)
+    filestream_close(chd_stream);
 
   if (hunkmem)
     free(hunkmem);

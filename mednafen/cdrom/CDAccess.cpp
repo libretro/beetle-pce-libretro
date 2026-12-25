@@ -26,7 +26,7 @@
 #include "CDAccess_CHD.h"
 #endif
 
-CDAccess::CDAccess()
+CDAccess::CDAccess() : Loaded(false)
 {
 
 }
@@ -52,6 +52,12 @@ CDAccess* CDAccess_Open(const std::string& path, bool image_memcache)
 #endif
    else
       ret = new CDAccess_Image(path, image_memcache);
+
+   if(!ret->Loaded)
+   {
+      delete ret;
+      return NULL;
+   }
 
    return ret;
 }

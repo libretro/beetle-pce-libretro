@@ -750,6 +750,7 @@ void PCE_PSG::Power(const int32 timestamp)
 	vol_pending = false;
 	vol_update_counter = 0;
 	vol_update_which = 0;
+	vol_update_vllatch = 0;
 }
 
 int PCE_PSG::StateAction(StateMem *sm, const unsigned load, const bool data_only)
