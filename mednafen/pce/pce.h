@@ -11,10 +11,6 @@
 #define PCE_MASTER_CLOCK	21477272.727273
 #define PCE_SOUND_RATE		44100
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 extern uint8 BaseRAM[32768];
 
 /* Without a slash at the end. Set by the driver code */
@@ -37,11 +33,6 @@ void PCE_CheatsChanged(void);
 MDFN_COLD void PCE_CloseGame(void);
 
 void Emulate(EmulateSpecStruct *espec);
-void DoSimpleCommand(int cmd);
 void SettingsChanged(void);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

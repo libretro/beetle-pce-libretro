@@ -1,5 +1,4 @@
-SOURCES_CXX :=
-SOURCES_C   :=
+SOURCES_C :=
 
 LIBRETRO_COMM_DIR := $(CORE_DIR)/libretro-common
 MEDNAFEN_DIR      := $(CORE_DIR)/mednafen
@@ -24,15 +23,7 @@ ifeq ($(HAVE_CDROM), 1)
 					$(LIBRETRO_COMM_DIR)/vfs/vfs_implementation_cdrom.c
 endif
 
-SOURCES_CXX += $(CORE_DIR)/libretro.cpp
-
-ifeq ($(NEED_DEINTERLACER), 1)
-    FLAGS += -DNEED_DEINTERLACER
-endif
-
-ifeq ($(NEED_BPP), 8)
-	FLAGS += -DWANT_8BPP
-endif
+SOURCES_C += $(CORE_DIR)/libretro.c
 
 ifeq ($(NEED_BPP), 16)
 	FLAGS += -DWANT_16BPP
@@ -42,19 +33,9 @@ ifeq ($(NEED_BPP), 32)
 	FLAGS += -DWANT_32BPP
 endif
 
-ifeq ($(NEED_STEREO_SOUND), 1)
-	FLAGS += -DWANT_STEREO_SOUND
-endif
-
 ifeq ($(FRONTEND_SUPPORTS_RGB565), 1)
 	FLAGS += -DFRONTEND_SUPPORTS_RGB565
 endif
-
-ifeq ($(CACHE_CD), 1)
-	FLAGS += -D__LIBRETRO_CACHE_CD__
-endif
-
-FLAGS += -DNEED_CD
 
 # The decoders are built for static linking as well: a frontend that has them
 # satisfies the references first, and one that does not needs them from here

@@ -6,10 +6,6 @@
 #include "../mednafen-types.h"
 #include "../state.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 typedef enum
 {
 	SYSCARD_NONE = 0,
@@ -44,9 +40,5 @@ extern uint8 *PopRAM;
 extern uint8 SaveRAM[2048];
 extern uint8 *CDRAM;		/* 64KB, NULL without a CD */
 extern uint8 *SysCardRAM;	/* 192KB, NULL if the system card has none */
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

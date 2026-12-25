@@ -7,10 +7,6 @@
 #include "../sound/mixer.h"
 #include "../state.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 typedef struct
 {
 	double CDDA_Volume;
@@ -31,9 +27,5 @@ int32_t MDFN_FASTCALL PCECD_Write(uint32_t timestamp, uint32_t A, uint8_t V) MDF
 void PCECD_ResetTS(uint32_t ts_base);
 bool PCECD_IsBRAMEnabled(void);
 int PCECD_StateAction(StateMem *sm, int load, int data_only);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

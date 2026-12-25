@@ -4,10 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* Mixes the PSG, ADPCM and CD audio at a twelfth of the master clock, and
  * brings the sum down to the output rate. */
 
@@ -45,9 +41,5 @@ size_t mixer_run(mixer_t *mixer, unsigned count, int16_t *out, size_t max);
 /* Ends a frame that nobody will hear. The next one goes on from what was last
  * put out, as if this had not been there, but at the level it leaves. */
 void mixer_skip(mixer_t *mixer, unsigned count);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

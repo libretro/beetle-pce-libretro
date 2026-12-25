@@ -4,10 +4,6 @@
 #include "../mednafen-types.h"
 #include "../state.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* type is "gamepad", "mouse", "tsushinkb", or anything else for none. ptr is
  * where the driver code keeps what it holds down:
  * gamepad:   16 bits, little endian
@@ -21,9 +17,5 @@ void INPUT_Write(int32_t timestamp, uint8_t V);
 void INPUT_Frame(bool start_frame);
 void INPUT_AdjustTS(int32_t delta_timestamp);
 int INPUT_StateAction(StateMem *sm, int32_t timestamp, int load, int data_only);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

@@ -4,10 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* Ogg Vorbis file as 16-bit stereo, with sample-exact seeking */
 typedef struct vorbis_file vorbis_file_t;
 
@@ -31,9 +27,5 @@ int vorbis_file_seek(vorbis_file_t *v, uint64_t frame);
 
 /* Returns the frames written, short only at the end or on an error */
 size_t vorbis_file_read(vorbis_file_t *v, int16_t *out, size_t frames);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

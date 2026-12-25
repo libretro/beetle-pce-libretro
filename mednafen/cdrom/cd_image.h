@@ -5,10 +5,6 @@
 
 #include "CDUtility.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* A disc image: cue, toc, ccd or chd */
 typedef struct cd_image cd_image_t;
 
@@ -33,9 +29,5 @@ void cd_image_read_raw(cd_image_t *cd, uint8_t *buf, int32_t lba);
  * correction, or -1 if it is not on the disc. */
 int cd_image_read_data(cd_image_t *cd, uint8_t *buf, int32_t lba,
       const uint8_t **data);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

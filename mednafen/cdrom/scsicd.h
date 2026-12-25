@@ -9,10 +9,6 @@
 #include "../state.h"
 #include "cd_image.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 typedef struct
 {
    uint8_t DB;
@@ -77,9 +73,5 @@ void CDIRQ(uint8_t irq, int set);
 
 /* The first two of the 98 per sector are the sync, at -2 and -1 */
 void StuffSubchannel(uint8_t value, int subindex);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

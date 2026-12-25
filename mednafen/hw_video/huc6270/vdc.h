@@ -4,10 +4,6 @@
 #include "../../mednafen-types.h"
 #include "../../state.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* Any of the interrupts, in status */
 #define VDC_STATUS_IRQ 0x3F
 
@@ -147,9 +143,5 @@ void VCE_IRQChanged(void);
 /* Lets the CPU wait up to the next event, and runs it. Returns 0 if it has
  * waited for too long. */
 int VCE_WaitState(void);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

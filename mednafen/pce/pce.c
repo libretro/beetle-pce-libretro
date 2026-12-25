@@ -596,17 +596,6 @@ void PCE_Power(void)
       VCE_SetCDEvent(PCECD_Power(HuCPU.timestamp));
 }
 
-void DoSimpleCommand(int cmd)
-{
-   switch (cmd)
-   {
-      case MDFN_MSC_RESET:
-      case MDFN_MSC_POWER:
-         PCE_Power();
-         break;
-   }
-}
-
 void SettingsChanged(void)
 {
    if (resamp_quality != setting_pce_resamp_quality)

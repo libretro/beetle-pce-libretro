@@ -4,10 +4,6 @@
 #include "../../mednafen-types.h"
 #include "../../state.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 enum
 {
    PSG_HUC6280 = 0,
@@ -24,9 +20,5 @@ void PSG_Update(int32_t timestamp);
 void PSG_ResetTS(int32_t ts_base);
 
 int PSG_StateAction(StateMem *sm, int load, int data_only);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

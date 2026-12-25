@@ -5,10 +5,6 @@
 #include "../state.h"
 #include "../video.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* What the last frame had */
 typedef struct
 {
@@ -50,9 +46,5 @@ void VCE_WriteVDC(uint32_t A, uint8_t V);
 uint8_t VCE_ReadVDC(uint32_t A);
 
 int VCE_StateAction(StateMem *sm, int load, int data_only);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

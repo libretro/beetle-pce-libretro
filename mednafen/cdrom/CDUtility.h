@@ -7,10 +7,6 @@
 
 #include "sector_lec.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* ABA - Absolute block address, the same as absolute MSF:
  *       (m * 60 + s) * 75 + f
  * LBA - Logical block address: ABA - 150, as there is a pregap of 2 seconds */
@@ -129,9 +125,5 @@ void subpw_from_q(const uint8_t *q, int pause, uint8_t *pw);
 
 /* The same from all eight channels, one after the other */
 void subpw_interleave(const uint8_t *in_buf, uint8_t *out_buf);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

@@ -5,10 +5,6 @@
 
 #include <retro_inline.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 typedef struct
 {
    uint32_t sample;     /* 12 bits */
@@ -28,9 +24,5 @@ static INLINE uint32_t okiadpcm_decode(okiadpcm_t *oki, unsigned nibble)
 
    return oki->sample;
 }
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

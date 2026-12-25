@@ -11,24 +11,12 @@
 #include "math_ops.h"
 #include "git.h"
 
-#ifdef _WIN32
-#define strcasecmp _stricmp
-#endif
-
 #include "settings.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* Power, and access to the CD */
 extern unsigned int pce_led_state[2];
 
 void MDFN_DispMessage(const char *format, ...);
-
-#ifdef __cplusplus
-}
-#endif
 
 #include "mednafen-endian.h"
 

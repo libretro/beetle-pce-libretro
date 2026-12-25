@@ -7,14 +7,6 @@
 #include "state.h"
 #include "video.h"
 
-/* Miscellaneous system/simple commands(power, reset, dip switch toggles, coin insert, etc.) */
-/* (for DoSimpleCommand() ) */
-enum
-{
- MDFN_MSC_RESET = 0x01,
- MDFN_MSC_POWER = 0x02
-};
-
 typedef struct
 {
 	/* Pitch(32-bit) must be equal to width and >= the "fb_width" specified in the MDFNGI struct for the emulated system. */
@@ -37,12 +29,6 @@ typedef struct
 	/* set VideoFormatChanged to true whenever the custom palette changes. */
 	const uint8 *CustomPalette;
 	uint32 CustomPaletteNumEntries;
-
-	/* Set(optionally) by emulation code.  If InterlaceOn is true, then assume field height is 1/2 DisplayRect.h, and */
-	/* only every other line in surface (with the start line defined by InterlacedField) has valid data */
-	/* (it's up to internal Mednafen code to deinterlace it). */
-	bool InterlaceOn;
-	bool InterlaceField;
 
 	/* Skip rendering this frame if true.  Set by the driver code. */
 	int skip;
@@ -74,16 +60,8 @@ static INLINE uint32 round_up_pow2(uint32 v)
    return(v);
 }
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 int StateAction(StateMem *sm, int load, int data_only);
 
 extern retro_log_printf_t log_cb;
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

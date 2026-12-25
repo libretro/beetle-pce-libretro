@@ -3,10 +3,6 @@
 
 #include <stddef.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* The discs that can go in the drive. None of them is opened here. */
 
 /* Takes a disc image, or the ones in an M3U playlist and in those it lists.
@@ -31,9 +27,5 @@ int disc_list_replace(unsigned index, const char *path);
 
 /* The ones after it move up */
 void disc_list_remove(unsigned index);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

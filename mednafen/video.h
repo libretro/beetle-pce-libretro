@@ -38,23 +38,10 @@ typedef uint16_t bpp_t;
 typedef uint16_t bpp_t;
 #endif
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 typedef struct
 {
  int32_t x, y, w, h;
 } MDFN_Rect;
-
-typedef struct
-{
-   unsigned int colorspace;
-   uint8_t r_shift;
-   uint8_t g_shift;
-   uint8_t b_shift;
-   uint8_t a_shift;
-} MDFN_PixelFormat;
 
 typedef struct
 {
@@ -63,9 +50,5 @@ typedef struct
    int32_t height;
    int32_t pitch;
 } MDFN_Surface;
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

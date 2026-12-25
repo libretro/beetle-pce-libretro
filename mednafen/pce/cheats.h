@@ -4,10 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* A byte that a cheat code holds at a value */
 typedef struct
 {
@@ -27,9 +23,5 @@ void cheats_clear(void);
 
 /* In the order they were set, until the next change */
 const cheat_patch_t *cheats_get(size_t *count);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

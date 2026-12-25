@@ -4,10 +4,6 @@
 #include "../mednafen-types.h"
 #include "../state.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 typedef void (MDFN_FASTCALL *huc6280_write_t)(uint32_t A, uint8_t V);
 typedef uint8_t (MDFN_FASTCALL *huc6280_read_t)(uint32_t A);
 typedef int32_t (MDFN_FASTCALL *huc6280_event_t)(const int32_t timestamp);
@@ -90,9 +86,5 @@ uint8_t HuC6280_IRQStatusRead(uint32_t A);
 void HuC6280_IRQStatusWrite(uint32_t A, uint8_t V);
 
 int HuC6280_StateAction(StateMem *sm, int load, int data_only);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

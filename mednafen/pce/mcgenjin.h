@@ -24,10 +24,6 @@
 #include "../mednafen-types.h"
 #include "../state.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* data has at least 8 KiB. lend says that it outlives this, and is a power of
  * 2 in size. Returns 0 if out of memory. */
 int MCGenjin_Load(const uint8_t *data, size_t size, bool lend);
@@ -42,9 +38,5 @@ uint8_t *MCGenjin_GetNV(size_t *size);
 /* Banks $00 to $7F */
 uint8_t MDFN_FASTCALL MCGenjin_Read(uint32_t A);
 void MDFN_FASTCALL MCGenjin_Write(uint32_t A, uint8_t V);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

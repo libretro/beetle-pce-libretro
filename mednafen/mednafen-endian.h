@@ -5,10 +5,6 @@
 #include <stdio.h>
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 
 void Endian_A16_Swap(void *src, uint32_t nelements);
 void Endian_A32_Swap(void *src, uint32_t nelements);
@@ -158,9 +154,5 @@ static INLINE uint64_t MDFN_de64msb(const uint8_t *morp)
 
  return(ret);
 }
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif
