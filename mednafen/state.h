@@ -32,6 +32,19 @@ int MDFNSS_LoadSM(StateMem *st);
 
 #define MDFNSTATE_BOOL		  0x08000000
 
+/* v is a state_lend_t */
+#define MDFNSTATE_LEND            0x04000000
+
+/* An array that is not copied when it is loaded, because there is something to
+ * do for what changes in it */
+typedef struct
+{
+   void *v;             /* What is saved */
+   const uint8_t *lent; /* Loading points this to the array in the state, in
+                           little endian and of any alignment. Only valid until
+                           the caller's StateAction() returns. */
+} state_lend_t;
+
 typedef struct
 {
    void *v;             /* The variable or array */
@@ -57,6 +70,10 @@ typedef struct
 
 #define SFARRAY16N(x, l, n) { (x), (uint32_t)((l) * sizeof(uint16_t)), MDFNSTATE_RLSB16, n }
 #define SFARRAY16(x, l) SFARRAY16N((x), (l), #x)
+
+/* The same for a state_lend_t */
+#define SFLENDN(x, l, n) { &(x), (uint32_t)(l), MDFNSTATE_LEND, n }
+#define SFLEND16N(x, l, n) { &(x), (uint32_t)((l) * sizeof(uint16_t)), MDFNSTATE_RLSB16 | MDFNSTATE_LEND, n }
 
 #define SFARRAY32N(x, l, n) { (x), (uint32_t)((l) * sizeof(uint32_t)), MDFNSTATE_RLSB32, n }
 #define SFARRAY32(x, l) SFARRAY32N((x), (l), #x)

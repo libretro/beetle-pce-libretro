@@ -72,19 +72,19 @@ static void smem_write32le(StateMem *st, uint32_t b)
 
 #ifdef MSB_FIRST
 /* To little endian and back are the same swap */
-static void swap_field(const SFORMAT *sf)
+static void swap_field(const SFORMAT *sf, void *v)
 {
    if (sf->flags & MDFNSTATE_RLSB64)
-      Endian_A64_NE_to_LE(sf->v, sf->size / sizeof(uint64_t));
+      Endian_A64_NE_to_LE(v, sf->size / sizeof(uint64_t));
    else if (sf->flags & MDFNSTATE_RLSB32)
-      Endian_A32_NE_to_LE(sf->v, sf->size / sizeof(uint32_t));
+      Endian_A32_NE_to_LE(v, sf->size / sizeof(uint32_t));
    else if (sf->flags & MDFNSTATE_RLSB16)
-      Endian_A16_NE_to_LE(sf->v, sf->size / sizeof(uint16_t));
+      Endian_A16_NE_to_LE(v, sf->size / sizeof(uint16_t));
    else if (sf->flags & MDFNSTATE_RLSB)
-      Endian_V_NE_to_LE(sf->v, sf->size);
+      Endian_V_NE_to_LE(v, sf->size);
 }
 #else
-#define swap_field(sf)
+#define swap_field(sf, v)
 #endif
 
 static void write_fields(StateMem *st, const SFORMAT *sf)
@@ -92,9 +92,13 @@ static void write_fields(StateMem *st, const SFORMAT *sf)
    for (; sf->name; sf++)
    {
       uint8_t name_len;
+      void *v = sf->v;
 
       if (!sf->size || !sf->v)
          continue;
+
+      if (sf->flags & MDFNSTATE_LEND)
+         v = ((state_lend_t*)v)->v;
 
       name_len = (uint8_t)strlen(sf->name);
 
@@ -102,7 +106,7 @@ static void write_fields(StateMem *st, const SFORMAT *sf)
       smem_write(st, sf->name, name_len);
       smem_write32le(st, sf->size);
 
-      swap_field(sf);
+      swap_field(sf, v);
 
       /* One byte each in a state, whatever they are here */
       if ((sf->flags & MDFNSTATE_BOOL) && sizeof(bool) != 1)
@@ -110,14 +114,14 @@ static void write_fields(StateMem *st, const SFORMAT *sf)
          uint32_t i;
          for (i = 0; i < sf->size; i++)
          {
-            uint8_t b = ((const bool*)sf->v)[i];
+            uint8_t b = ((const bool*)v)[i];
             smem_write(st, &b, 1);
          }
       }
       else
-         smem_write(st, sf->v, sf->size);
+         smem_write(st, v, sf->size);
 
-      swap_field(sf);
+      swap_field(sf, v);
    }
 }
 
@@ -191,6 +195,17 @@ static int read_fields(StateMem *st, const SFORMAT *list, uint32_t size)
          continue;
       }
 
+      if (sf->flags & MDFNSTATE_LEND)
+      {
+         ((state_lend_t*)sf->v)->lent = st->data + st->loc;
+         if (!smem_skip(st, recorded_size))
+         {
+            ((state_lend_t*)sf->v)->lent = NULL;
+            return 0;
+         }
+         continue;
+      }
+
       if (!smem_read(st, sf->v, recorded_size))
          return 0;
 
@@ -202,7 +217,7 @@ static int read_fields(StateMem *st, const SFORMAT *list, uint32_t size)
             ((bool*)sf->v)[i] = ((const uint8_t*)sf->v)[i] != 0;
       }
 
-      swap_field(sf);
+      swap_field(sf, sf->v);
    }
 
    return st->loc == end;

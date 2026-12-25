@@ -153,7 +153,57 @@ static int check_replay(const char *path, const char *ext)
    return ok;
 }
 
-/* The dot clock register rewritten hundreds of times in every frame */
+/* What a state shows does not depend on what was in VRAM before it is loaded:
+ * the game's own, that of a new session, and nothing at all */
+static int check_state_picture(const char *path, const char *ext)
+{
+   uint64_t video[3];
+   uint8_t *state = NULL, *blank;
+   size_t size    = 0;
+   unsigned i, pass;
+   int ok         = 1;
+
+   input_mask     = 0;
+   for (pass = 0; pass < 3; pass++)
+   {
+      if (pass < 2 && !start(path, rom, ROM_SIZE, ext))
+         return 0;
+      if (!pass)
+      {
+         size  = core.serialize_size();
+         state = (uint8_t*)malloc(size);
+         for (i = 0; i < 60; i++)
+            core.run();
+         ok    = core.serialize(state, size);
+      }
+      else
+      {
+         if (pass == 2)
+         {
+            blank = (uint8_t*)malloc(size);
+            memcpy(blank, state, size);
+            clear_field(blank, size, "VRAM", 65536);
+            ok    = ok && core.unserialize(blank, size);
+            free(blank);
+         }
+         core.run();
+         ok = ok && core.unserialize(state, size);
+      }
+
+      /* The rest of the frame that it was saved in */
+      core.run();
+      hashes.video = 0;
+      for (i = 0; i < 20; i++)
+         core.run();
+      video[pass] = hashes.video;
+      if (pass != 1)
+         stop();
+   }
+   input_mask     = 0xffff;
+   free(state);
+   return ok && video[0] == video[1] && video[0] == video[2];
+}
+
 /* Plays the same with and without running a frame ahead, where every frame is
  * run twice and heard once. What is thrown away must not be in what is heard. */
 static int check_run_ahead(const char *path, const char *ext)
@@ -210,6 +260,7 @@ static int check_run_ahead(const char *path, const char *ext)
    return ok;
 }
 
+/* The dot clock register rewritten hundreds of times in every frame */
 static int check_dot_clock_writes(void)
 {
    unsigned loop;
@@ -1086,6 +1137,8 @@ static int run_checks(void)
    build_rom(1, 1);
    failed += report("state replay, two VDCs",
          check_replay("rom.sgx", "sgx"));
+   failed += report("picture of a loaded state",
+         check_state_picture("rom.sgx", "sgx"));
    failed += report("sound with run-ahead", check_run_ahead("rom.sgx", "sgx"));
    failed += report("dot clock rewritten on every line",
          check_dot_clock_writes());

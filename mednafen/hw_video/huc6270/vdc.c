@@ -1195,9 +1195,38 @@ static void unpack_sprites(vdc_t *vdc, const uint8_t *p)
    }
 }
 
+/* Only takes the tiles that differ, which are few when a frontend rewinds or
+ * runs ahead */
+static void load_vram(vdc_t *vdc, const uint8_t *lent)
+{
+   uint32_t A, i;
+
+   for (A = 0; A < VRAM_SIZE; A += 16, lent += 32)
+   {
+#ifdef MSB_FIRST
+      uint16_t tile[16];
+      for (i = 0; i < 16; i++)
+         tile[i] = MDFN_de16lsb(lent + i * 2);
+#else
+      const uint8_t *tile = lent;
+#endif
+
+      if (!memcmp(&vdc->VRAM[A], tile, 32))
+         continue;
+
+      memcpy(&vdc->VRAM[A], tile, 32);
+      for (i = 0; i < 8; i++)
+         fix_tile_cache(vdc, A + i);
+   }
+}
+
 int VDC_StateAction(StateMem *sm, int load, int data_only, unsigned chip)
 {
-   static uint8_t sprites[64 * 2 * SPRITE_STATE_SIZE];
+   static state_lend_t vram[2] = {
+      { VDC[0].VRAM, NULL }, { VDC[1].VRAM, NULL }
+   };
+   static uint8_t packed[64 * 2 * SPRITE_STATE_SIZE];
+   static state_lend_t sprites = { packed, NULL };
 
 #define REG(n, field)        SFVARN(VDC[n].field, #field)
 #define FLAG(n, field)       SFVARBN(VDC[n].field, #field)
@@ -1236,7 +1265,7 @@ int VDC_StateAction(StateMem *sm, int load, int data_only, unsigned chip)
       REG(n, pending_write_latch), \
       REG(n, status), \
       SFARRAY16N(VDC[n].SAT, 0x100, "SAT"), \
-      SFARRAY16N(VDC[n].VRAM, VRAM_SIZE, "VRAM"), \
+      SFLEND16N(vram[n], VRAM_SIZE, "VRAM"), \
       REG(n, DMAReadBuffer), \
       FLAG(n, DMAReadWrite), \
       FLAG(n, DMARunning), \
@@ -1267,17 +1296,19 @@ int VDC_StateAction(StateMem *sm, int load, int data_only, unsigned chip)
       REG(n, mystery_counter), \
       FLAG(n, mystery_phase), \
       REG(n, active_sprites), \
-      SFARRAYN(sprites, sizeof(sprites), "ExtraState"), \
+      SFLENDN(sprites, sizeof(packed), "ExtraState"), \
       SFEND \
    }
 
    static SFORMAT StateRegs[2][72] = { REGS(0), REGS(1) };
 
    vdc_t *vdc = &VDC[chip];
-   uint32_t x;
    int ret;
 
-   pack_sprites(vdc, sprites);
+   vram[chip].lent = NULL;
+   sprites.lent    = NULL;
+   if (!load)
+      pack_sprites(vdc, packed);
 
    ret = MDFNSS_StateAction(sm, load, data_only, StateRegs[chip],
          chip ? "VDCB" : "VDC", false);
@@ -1308,12 +1339,12 @@ int VDC_StateAction(StateMem *sm, int load, int data_only, unsigned chip)
       if (vdc->active_sprites < 0 || vdc->active_sprites > 64 * 2)
          vdc->active_sprites = 0;
 
-      unpack_sprites(vdc, sprites);
+      if (sprites.lent)
+         unpack_sprites(vdc, sprites.lent);
       vdc->sprite_lines_valid = false;
 
-      /* Bit 3 of the address picks the plane pair of the same row */
-      for (x = 0; x < VRAM_SIZE; x += ((x & 7) == 7) ? 9 : 1)
-         fix_tile_cache(vdc, x);
+      if (vram[chip].lent)
+         load_vram(vdc, vram[chip].lent);
    }
 
    return ret;
