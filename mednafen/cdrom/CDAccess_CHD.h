@@ -24,8 +24,9 @@
 
 #include <streams/file_stream.h>
 
+#include <formats/rchd.h>
+
 #include "CDAccess.h"
-#include <libchdr/chd.h>
 
 struct CHDFILE_TRACK_INFO
 {
@@ -89,19 +90,16 @@ class CDAccess_CHD : public CDAccess
   //struct track tracks[DISC_MAX_TRACKS];
   int num_tracks;
 
-  /* The image is read through the frontend's file system */
-  core_file chd_io;
+  /* Does what a pending open or read asks for, until it is done */
+  bool Pump(bool opening);
+
+  /* The image is read through the frontend's file system, or comes from
+   * memory if it was cached */
   RFILE *chd_stream;
-  int64_t chd_pos;
+  uint8_t *image;
+  int64_t image_size;
 
-  static uint64_t chd_io_size(core_file *file);
-  static size_t chd_io_read(void *data, size_t size, size_t nmemb, core_file *file);
-  static int chd_io_close(core_file *file);
-  static int chd_io_seek(core_file *file, int64_t offset, int whence);
-
-  chd_file *chd;
-  /* hunk data cache */
-  uint8_t *hunkmem;
-  /* last hunknum read */
+  rchd_t *chd;
+  /* The hunk that chd holds decoded, -1 if none */
   int oldhunk;
 };

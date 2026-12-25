@@ -1,7 +1,6 @@
 SOURCES_CXX :=
 SOURCES_C   :=
 
-DEPS_DIR     	   := $(CORE_DIR)/deps
 LIBRETRO_COMM_DIR := $(CORE_DIR)/libretro-common
 MEDNAFEN_DIR      := $(CORE_DIR)/mednafen
 CORE_EMU_DIR      := $(MEDNAFEN_DIR)/pce
@@ -14,45 +13,6 @@ INCFLAGS := -I$(CORE_DIR) \
 			-I$(MEDNAFEN_DIR)/hw_cpu \
 			-I$(MEDNAFEN_DIR)/hw_misc \
 			-I$(LIBRETRO_COMM_DIR)/include
-
-LIBCHDR_INCFLAGS = \
-	-I$(DEPS_DIR)/lzma-19.00/include \
-	-I$(DEPS_DIR)/libchdr/include \
-	-I$(DEPS_DIR)/zstd/lib
-
-LIBCHDR_SOURCES_C = \
-	$(DEPS_DIR)/lzma-19.00/src/Alloc.c \
-	$(DEPS_DIR)/lzma-19.00/src/Bra86.c \
-	$(DEPS_DIR)/lzma-19.00/src/BraIA64.c \
-	$(DEPS_DIR)/lzma-19.00/src/CpuArch.c \
-	$(DEPS_DIR)/lzma-19.00/src/Delta.c \
-	$(DEPS_DIR)/lzma-19.00/src/LzFind.c \
-	$(DEPS_DIR)/lzma-19.00/src/Lzma86Dec.c \
-	$(DEPS_DIR)/lzma-19.00/src/LzmaDec.c \
-	$(DEPS_DIR)/lzma-19.00/src/LzmaEnc.c \
-	$(DEPS_DIR)/libchdr/src/libchdr_bitstream.c \
-	$(DEPS_DIR)/libchdr/src/libchdr_cdrom.c \
-	$(DEPS_DIR)/libchdr/src/libchdr_chd.c \
-	$(DEPS_DIR)/libchdr/src/libchdr_flac.c \
-	$(DEPS_DIR)/libchdr/src/libchdr_huffman.c \
-	$(DEPS_DIR)/zstd/lib/common/entropy_common.c \
-	$(DEPS_DIR)/zstd/lib/common/error_private.c \
-	$(DEPS_DIR)/zstd/lib/common/fse_decompress.c \
-	$(DEPS_DIR)/zstd/lib/common/zstd_common.c \
-	$(DEPS_DIR)/zstd/lib/common/xxhash.c \
-	$(DEPS_DIR)/zstd/lib/decompress/huf_decompress.c \
-	$(DEPS_DIR)/zstd/lib/decompress/zstd_ddict.c \
-	$(DEPS_DIR)/zstd/lib/decompress/zstd_decompress.c \
-	$(DEPS_DIR)/zstd/lib/decompress/zstd_decompress_block.c
-
-ZLIB_INCFLAGS = -I$(DEPS_DIR)/zlib-1.2.11
-ZLIB_SOURCES_C = \
-	$(DEPS_DIR)/zlib-1.2.11/adler32.c \
-	$(DEPS_DIR)/zlib-1.2.11/crc32.c \
-	$(DEPS_DIR)/zlib-1.2.11/inffast.c \
-	$(DEPS_DIR)/zlib-1.2.11/inflate.c \
-	$(DEPS_DIR)/zlib-1.2.11/inftrees.c \
-	$(DEPS_DIR)/zlib-1.2.11/zutil.c
 
 ifneq (,$(findstring msvc2003,$(platform)))
 	INCFLAGS += -I$(LIBRETRO_COMM_DIR)/include/compat/msvc
@@ -136,26 +96,21 @@ ifneq ($(HAVE_GRIFFIN),1)
 endif
 FLAGS += -DNEED_CD
 
+# The decoders are built for static linking as well: a frontend that has them
+# satisfies the references first, and one that does not needs them from here
 ifeq ($(HAVE_CHD), 1)
-	FLAGS += -DHAVE_CHD -D_7ZIP_ST -DZSTD_DISABLE_ASM
+	FLAGS += -DHAVE_CHD -DHAVE_RCHD_DEFLATE -DHAVE_RCHD_LZMA -DHAVE_RCHD_FLAC -DHAVE_RCHD_ZSTD
 
-	ifeq ($(SYSTEM_LIBCHDR), 1)
-		INCFLAGS += $(shell pkg-config --cflags libchdr)
-		LIBS += $(shell pkg-config --libs libchdr)
-	else
-		INCFLAGS += $(LIBCHDR_INCFLAGS)
-		SOURCES_C += $(LIBCHDR_SOURCES_C)
-	endif
+	SOURCES_C += \
+		$(LIBRETRO_COMM_DIR)/formats/chd/rchd.c \
+		$(LIBRETRO_COMM_DIR)/formats/7z/r7z_lzma.c \
+		$(LIBRETRO_COMM_DIR)/formats/flac/rflac.c \
+		$(LIBRETRO_COMM_DIR)/encodings/encoding_deflate.c \
+		$(LIBRETRO_COMM_DIR)/encodings/encoding_huffman.c \
+		$(LIBRETRO_COMM_DIR)/encodings/encoding_rzstd.c \
+		$(LIBRETRO_COMM_DIR)/encodings/encoding_xxh64.c
 
-    ifeq ($(SYSTEM_ZLIB), 1)
-       INCFLAGS += $(shell pkg-config --cflags zlib)
-       LIBS += $(shell pkg-config --libs zlib)
-    else
-       INCFLAGS += $(ZLIB_INCFLAGS)
-       SOURCES_C += $(ZLIB_SOURCES_C)
-    endif
-
-    SOURCES_CXX += $(CDROM_DIR)/CDAccess_CHD.cpp
+	SOURCES_CXX += $(CDROM_DIR)/CDAccess_CHD.cpp
 endif
 
 ifeq ($(NEED_TREMOR), 1)

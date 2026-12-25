@@ -52,136 +52,128 @@ static const int32_t DI_Size_Table[8] =
         2352  // CD-I RAW
 };
 
-uint64_t CDAccess_CHD::chd_io_size(core_file *file)
-{
-  CDAccess_CHD *self = (CDAccess_CHD*)file->argp;
-  return (uint64_t)filestream_get_size(self->chd_stream);
-}
-
-size_t CDAccess_CHD::chd_io_read(void *data, size_t size, size_t nmemb, core_file *file)
-{
-  CDAccess_CHD *self = (CDAccess_CHD*)file->argp;
-  int64_t len        = (int64_t)(size * nmemb);
-  int64_t ret        = filestream_read_at(self->chd_stream, data, len, self->chd_pos);
-
-  /* No positioned read on this stream */
-  if (ret < 0)
-  {
-    if (filestream_seek(self->chd_stream, self->chd_pos, RETRO_VFS_SEEK_POSITION_START) < 0)
-      return 0;
-    ret = filestream_read(self->chd_stream, data, len);
-    if (ret < 0)
-      return 0;
-  }
-
-  self->chd_pos += ret;
-  return size ? (size_t)ret / size : 0;
-}
-
-int CDAccess_CHD::chd_io_close(core_file *file)
-{
-  CDAccess_CHD *self = (CDAccess_CHD*)file->argp;
-  if (self->chd_stream)
-    filestream_close(self->chd_stream);
-  self->chd_stream = NULL;
-  return 0;
-}
-
-int CDAccess_CHD::chd_io_seek(core_file *file, int64_t offset, int whence)
-{
-  CDAccess_CHD *self = (CDAccess_CHD*)file->argp;
-
-  if (whence == SEEK_CUR)
-    offset += self->chd_pos;
-  else if (whence == SEEK_END)
-    offset += filestream_get_size(self->chd_stream);
-
-  if (offset < 0)
-    return -1;
-
-  self->chd_pos = offset;
-  return 0;
-}
-
-CDAccess_CHD::CDAccess_CHD(const std::string &path, bool image_memcache) : NumTracks(0), total_sectors(0), chd_stream(NULL), chd_pos(0), chd(NULL), hunkmem(NULL), oldhunk(-1)
+CDAccess_CHD::CDAccess_CHD(const std::string &path, bool image_memcache) : NumTracks(0), total_sectors(0), chd_stream(NULL), image(NULL), image_size(0), chd(NULL), oldhunk(-1)
 {
   memset(Tracks, 0, sizeof(Tracks));
 
   Loaded = Load(path, image_memcache);
 }
 
+bool CDAccess_CHD::Pump(bool opening)
+{
+  for (;;)
+  {
+    rchd_request_t rq;
+    int64_t got;
+    size_t avail;
+    uint8_t *buf;
+    int err = opening ? rchd_open_step(chd, &rq) : rchd_read_step(chd, &rq);
+
+    if (err == RCHD_OK)
+      return true;
+    if (err != RCHD_PENDING)
+      return false;
+
+    if (image)
+    {
+      if (rq.offset >= (uint64_t)image_size || rq.length > (uint64_t)image_size - rq.offset)
+        return false;
+      if (rchd_feed_borrow(chd, rq.offset, rq.source, image + rq.offset, rq.length) != RCHD_OK)
+        return false;
+      continue;
+    }
+
+    /* Straight into the decoder's input */
+    buf = rchd_feed_buffer(chd, &avail);
+    if (!buf || avail > rq.length)
+      return false;
+
+    got = filestream_read_at(chd_stream, buf, (int64_t)avail, (int64_t)rq.offset);
+    if (got < 0)
+    {
+      /* No positioned read on this stream */
+      if (filestream_seek(chd_stream, (int64_t)rq.offset, RETRO_VFS_SEEK_POSITION_START) < 0)
+        return false;
+      got = filestream_read(chd_stream, buf, (int64_t)avail);
+    }
+
+    if (got <= 0 || rchd_feed(chd, buf, (size_t)got) != RCHD_OK)
+      return false;
+  }
+}
+
 bool CDAccess_CHD::Load(const std::string &path, bool image_memcache)
 {
-  chd_error err     = CHDERR_FILE_NOT_FOUND;
+  const rchd_info_t *info;
 
-  chd_io.argp       = this;
-  chd_io.fsize      = chd_io_size;
-  chd_io.fread      = chd_io_read;
-  chd_io.fclose     = chd_io_close;
-  chd_io.fseek      = chd_io_seek;
-
-  chd_stream        = filestream_open(path.c_str(), RETRO_VFS_FILE_ACCESS_READ,
+  chd_stream = filestream_open(path.c_str(), RETRO_VFS_FILE_ACCESS_READ,
         RETRO_VFS_FILE_ACCESS_HINT_NONE);
 
-  if (chd_stream)
-    err = chd_open_core_file(&chd_io, CHD_OPEN_READ, NULL, &chd);
-
-  if (err != CHDERR_NONE)
+  if (chd_stream && image_memcache)
   {
+    image_size = filestream_get_size(chd_stream);
+
+    if (image_size > 0 && (uint64_t)image_size <= (size_t)-1)
+      image = (uint8_t *)malloc((size_t)image_size);
+
+    if (!image || filestream_read(chd_stream, image, image_size) != image_size)
+    {
+      log_cb(RETRO_LOG_ERROR, "Failed to pre-cache CHD image: %s\n", path.c_str());
+      return false;
+    }
+
+    filestream_close(chd_stream);
+    chd_stream = NULL;
+  }
+
+  if ((chd_stream || image) && (chd = rchd_new()) && !Pump(true))
+  {
+    rchd_free(chd);
     chd = NULL;
-    log_cb(RETRO_LOG_ERROR, "Failed to load CHD image: %s", path.c_str());
+  }
+
+  if (!chd)
+  {
+    log_cb(RETRO_LOG_ERROR, "Failed to load CHD image: %s\n", path.c_str());
     return false;
   }
 
-  if (image_memcache)
-  {
-    err = chd_precache(chd);
+  info = rchd_info(chd);
 
-    if (err != CHDERR_NONE)
-    {
-      log_cb(RETRO_LOG_ERROR, "Failed to pre-cache CHD image: %s", path.c_str());
-      return false;
-    }
+  if (info->has_parent || info->hunk_bytes < 2352 + 96 || info->hunk_bytes % (2352 + 96))
+  {
+    log_cb(RETRO_LOG_ERROR, "Not a standalone CD image: %s\n", path.c_str());
+    return false;
   }
 
-  /* allocate storage for sector reads */
-  const chd_header *head = chd_get_header(chd);
-  hunkmem = (uint8_t *)malloc(head->hunkbytes);
-  oldhunk = -1;
-
-  log_cb(RETRO_LOG_DEBUG, "chd_load '%s' hunkbytes=%d\n", path.c_str(), head->hunkbytes);
+  log_cb(RETRO_LOG_DEBUG, "chd_load '%s' hunkbytes=%u\n", path.c_str(), (unsigned)info->hunk_bytes);
 
   int plba = -150;
   int numsectors = 0;
   int fileOffset = 0;
-  while (1)
+  while (NumTracks < 99)
   {
-    int tkid = 0, frames = 0, pad = 0, pregap = 0, postgap = 0;
-    char type[64], subtype[32], pgtype[32], pgsub[32];
+    int tkid = 0, frames = 0, pregap = 0, postgap = 0;
+    char type[64] = "", subtype[32] = "", pgtype[32] = "", pgsub[32] = "";
     char tmp[512];
+    size_t len;
+    const rchd_metadata_t *meta = rchd_metadata_find(chd, RCHD_META_CDROM_TRACK2, NumTracks);
 
-    err = chd_get_metadata(chd, CDROM_TRACK_METADATA2_TAG, NumTracks, tmp, sizeof(tmp), NULL, NULL, NULL);
-    if (err == CHDERR_NONE)
-    {
-      sscanf(tmp, CDROM_TRACK_METADATA2_FORMAT, &tkid, type, subtype, &frames, &pregap, pgtype, pgsub, &postgap);
-    }
-    else
-    {
-      /* try to read the old v3/v4 metadata tag */
-      err = chd_get_metadata(chd, CDROM_TRACK_METADATA_TAG,
-                             NumTracks, tmp, sizeof(tmp), NULL, NULL,
-                             NULL);
-      if (err == CHDERR_NONE)
-      {
-        sscanf(tmp, CDROM_TRACK_METADATA_FORMAT, &tkid, type, subtype,
-               &frames);
-      }
-      else
-      {
-        /* if there's no valid metadata, this is the end of the TOC */
-        break;
-      }
-    }
+    /* try to read the old v3/v4 metadata tag */
+    if (!meta)
+      meta = rchd_metadata_find(chd, RCHD_META_CDROM_TRACK, NumTracks);
+
+    /* if there's no valid metadata, this is the end of the TOC */
+    if (!meta)
+      break;
+
+    len = meta->length < sizeof(tmp) - 1 ? meta->length : sizeof(tmp) - 1;
+    memcpy(tmp, meta->data, len);
+    tmp[len] = '\0';
+
+    /* the old tag stops after the frames */
+    sscanf(tmp, "TRACK:%d TYPE:%63s SUBTYPE:%31s FRAMES:%d PREGAP:%d PGTYPE:%31s PGSUB:%31s POSTGAP:%d",
+        &tkid, type, subtype, &frames, &pregap, pgtype, pgsub, &postgap);
 
     if (strcmp(type, "MODE1") && strcmp(type, "MODE1_RAW") && strcmp(type, "MODE2_RAW") &&
         strcmp(type, "AUDIO"))
@@ -286,41 +278,38 @@ bool CDAccess_CHD::Load(const std::string &path, bool image_memcache)
 
 CDAccess_CHD::~CDAccess_CHD()
 {
-  if (chd != NULL)
-    chd_close(chd);
+  /* Before what it may have borrowed from */
+  rchd_free(chd);
+  free(image);
+
   if (chd_stream != NULL)
     filestream_close(chd_stream);
-
-  if (hunkmem)
-    free(hunkmem);
 }
 
 /* Lends the sector in the decoded hunk, until the next call. NULL if the hunk
  * cannot be read. */
 const uint8_t *CDAccess_CHD::LendSector(int32_t lba, const CHDFILE_TRACK_INFO* track)
 {
-  const chd_header *head = chd_get_header(chd);
   int cad = lba - track->LBA + track->fileOffset;
-  int sph = head->hunkbytes / (2352 + 96);
+  int sph = rchd_info(chd)->hunk_bytes / (2352 + 96);
   int hunknum = cad / sph;
   int hunkofs = cad % sph;
 
   /* each hunk holds ~8 sectors, optimize when reading contiguous sectors */
   if (hunknum != oldhunk)
   {
-    int err = chd_read(chd, hunknum, hunkmem);
+    oldhunk = -1;
 
-    if (err != CHDERR_NONE)
+    if (rchd_read_hunk_begin(chd, hunknum, NULL) != RCHD_OK || !Pump(false))
     {
-      log_cb(RETRO_LOG_ERROR, "chd_read_sector failed lba=%d error=%d\n", lba, err);
-      oldhunk = -1;
+      log_cb(RETRO_LOG_ERROR, "chd_read_sector failed lba=%d\n", lba);
       return NULL;
     }
 
     oldhunk = hunknum;
   }
 
-  return hunkmem + hunkofs * (2352 + 96);
+  return rchd_hunk_cache(chd) + hunkofs * (2352 + 96);
 }
 
 bool CDAccess_CHD::Read_Raw_Sector(uint8_t *buf, int32_t lba)
