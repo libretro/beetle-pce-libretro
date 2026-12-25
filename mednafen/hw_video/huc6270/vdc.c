@@ -459,13 +459,13 @@ static void start_hds(vdc_t *vdc)
    vdc->HPhaseCounter = time_to_byr_latch(vdc);
 }
 
-int32_t VDC_HSync(vdc_t *vdc, bool hb)
+void VDC_HSync(vdc_t *vdc, bool hb)
 {
    /* The chip makes its own */
    if (vdc->CR & 0x30)
    {
       vdc->in_exhsync = false;
-      return VDC_NextEvent(vdc);
+      return;
    }
 
    vdc->in_exhsync = hb;
@@ -481,16 +481,14 @@ int32_t VDC_HSync(vdc_t *vdc, bool hb)
       vdc->HPhaseCounter    = 8;
       vdc->pixel_copy_count = 0;
    }
-
-   return VDC_NextEvent(vdc);
 }
 
-int32_t VDC_VSync(vdc_t *vdc, bool vb)
+void VDC_VSync(vdc_t *vdc, bool vb)
 {
    if (vdc->CR & 0x20)
    {
       vdc->in_exvsync = false;
-      return VDC_NextEvent(vdc);
+      return;
    }
 
    vdc->in_exvsync = vb;
@@ -503,8 +501,6 @@ int32_t VDC_VSync(vdc_t *vdc, bool vb)
       vdc->VPhase        = VPHASE_VSW;
       vdc->VPhaseCounter = vdc->VSW_cache + 1;
    }
-
-   return VDC_NextEvent(vdc);
 }
 
 int32_t VDC_QuietTime(const vdc_t *vdc)
@@ -802,24 +798,18 @@ static void test_sat_dma(vdc_t *vdc)
    }
 }
 
-int32_t VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch, bool skip,
-      VDC_Span *span)
+unsigned VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch,
+      VDC_Span *spans)
 {
-   uint16_t *pixels = NULL;
+   unsigned count = 0;
+   VDC_Span *lent = NULL;       /* The one that is in the line buffer */
 
    while (clocks > 0)
    {
-      const uint16_t *source = NULL;
-      int32_t chunk          = clocks;
+      int32_t chunk = VDC_NextEvent(vdc);
 
-      if (chunk > vdc->HPhaseCounter)
-         chunk = vdc->HPhaseCounter;
-
-      if (vdc->sat_dma_counter > 0 && chunk > vdc->sat_dma_counter)
-         chunk = vdc->sat_dma_counter;
-
-      if (vdc->sprite_cg_fetch_counter > 0 && chunk > vdc->sprite_cg_fetch_counter)
-         chunk = vdc->sprite_cg_fetch_counter;
+      if (chunk > clocks)
+         chunk = clocks;
 
       if (vdc->mystery_counter > 0)
       {
@@ -866,47 +856,47 @@ int32_t VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch, bool skip,
 
       if (vdc->pixel_copy_count > 0)
       {
-         source                 = &vdc->linebuf[vdc->pixel_desu];
+         if (lent)
+            lent->count        += chunk;
+         else if (spans)
+         {
+            lent                = &spans[count++];
+            lent->pixels        = &vdc->linebuf[vdc->pixel_desu];
+            lent->count         = chunk;
+         }
          vdc->pixel_desu       += chunk;
          vdc->pixel_copy_count -= chunk;
       }
-
-      if (skip)
+      else if (spans)
       {
-         /* Nobody will see them */
-      }
-      else if (!pixels && chunk == clocks)
-      {
-         span->pixels = source;
-         span->fill   = 0x100;
-      }
-      else
-      {
-         if (!pixels)
-         {
-            pixels       = scratch;
-            span->pixels = scratch;
-         }
-
-         if (source)
-            memcpy(pixels, source, chunk * sizeof(uint16_t));
+         if (count && !spans[count - 1].pixels)
+            spans[count - 1].count += chunk;
          else
          {
-            int32_t i;
-            for (i = 0; i < chunk; i++)
-               pixels[i] = 0x100;
+            spans[count].pixels     = NULL;
+            spans[count++].count    = chunk;
          }
-         pixels += chunk;
       }
 
       vdc->HPhaseCounter -= chunk;
       while (vdc->HPhaseCounter <= 0)
-         next_hphase(vdc, skip);
+      {
+         /* The next line is drawn there. Only one of its own that is shorter
+          * than that of the VCE gets here with pixels. */
+         if (lent && vdc->HPhase == HPHASE_HDS_PART3)
+         {
+            memcpy(scratch, lent->pixels, lent->count * sizeof(uint16_t));
+            lent->pixels = scratch;
+            scratch     += lent->count;
+            lent         = NULL;
+         }
+         next_hphase(vdc, !spans);
+      }
 
       clocks -= chunk;
    }
 
-   return VDC_NextEvent(vdc);
+   return count;
 }
 
 /* Until the last access to VRAM has gone through */
@@ -1074,7 +1064,7 @@ void VDC_Init(vdc_t *vdc)
    memset(vdc, 0, sizeof(*vdc));
 }
 
-int32_t VDC_Reset(vdc_t *vdc)
+void VDC_Reset(vdc_t *vdc)
 {
    /* What a reset leaves alone */
    const bool unlimited_sprites = vdc->unlimited_sprites;
@@ -1093,8 +1083,6 @@ int32_t VDC_Reset(vdc_t *vdc)
    vdc->pending_write_latch = 0xFFFF;
    vdc->HPhaseCounter       = 1;
    vdc->VPhaseCounter       = 1;
-
-   return VDC_NextEvent(vdc);
 }
 
 static void pack_sprites(const vdc_t *vdc, uint8_t *p)
@@ -1230,6 +1218,9 @@ int VDC_StateAction(StateMem *sm, int load, int data_only, unsigned chip)
       vdc->select            &= 0x1F;
       vdc->HPhase            %= HPHASE_COUNT;
       vdc->VPhase            %= VPHASE_COUNT;
+
+      /* The line buffer is not in the state. */
+      vdc->pixel_copy_count   = 0;
 
       if (vdc->HPhaseCounter < 1)
          vdc->HPhaseCounter = 1;

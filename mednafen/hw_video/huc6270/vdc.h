@@ -21,11 +21,18 @@ typedef struct
    uint16_t pattern_data[4];
 } vdc_sprite_t;
 
+/* What a chip puts out outside of its display */
+#define VDC_BORDER 0x100
+
+/* At least 32 pixels pass from one display to the next, and a line of the VCE
+ * has no more than 684. */
+#define VDC_MAX_SPANS 64
+
 /* Pixels lent by VDC_Run() */
 typedef struct
 {
-   const uint16_t *pixels;      /* NULL if all of them are fill */
-   uint16_t fill;
+   const uint16_t *pixels;      /* NULL if all of them are VDC_BORDER */
+   int32_t count;
 } VDC_Span;
 
 typedef struct
@@ -118,24 +125,22 @@ extern vdc_t VDC[2];
 
 void VDC_Init(vdc_t *vdc);
 
-/* All of these return the clocks to the next event. */
-int32_t VDC_Reset(vdc_t *vdc);
-int32_t VDC_HSync(vdc_t *vdc, bool hb);
-int32_t VDC_VSync(vdc_t *vdc, bool vb);
+void VDC_Reset(vdc_t *vdc);
+void VDC_HSync(vdc_t *vdc, bool hb);
+void VDC_VSync(vdc_t *vdc, bool vb);
 
-/* Produces "clocks" pixels. When they all come from one place they are lent
- * rather than copied: span->pixels points into the line buffer, valid until the
- * next call, or is NULL for a run of span->fill. Otherwise they are gathered in
- * "scratch". The span is not touched when skipping. */
-int32_t VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch, bool skip,
-      VDC_Span *span);
+/* Produces "clocks" pixels, no more than there are on a line of the VCE, and
+ * returns how many spans they are in. These are lent: they point into the line
+ * buffer or, if that is needed for more, into "scratch", and hold until the next
+ * call. Without spans no pixels are made. */
+unsigned VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch,
+      VDC_Span *spans);
 
 /* How many dots there are at least until it may raise an interrupt, unless a
  * register is written or it gets a sync signal */
 int32_t VDC_QuietTime(const vdc_t *vdc);
 
-/* The clocks to the next event, which only a write to a chip with DMAPending
- * set can change */
+/* How many dots there are until anything changes that an access can wait for */
 int32_t VDC_NextEvent(const vdc_t *vdc);
 
 void VDC_Write(vdc_t *vdc, uint32_t A, uint8_t V);

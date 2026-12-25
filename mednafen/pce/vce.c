@@ -71,7 +71,6 @@ static struct
 static struct
 {
    int32_t last_ts;
-   int32_t child_event[2];      /* In dots */
    int32_t cd_event;
    int32_t hblank_counter;
    int32_t vblank_counter;
@@ -116,16 +115,21 @@ static struct
 
    uint16_t pixel_buffer[2][LINE_PIXELS];       /* Only for pixels that a VDC could not lend */
    uint16_t mix_buffer[LINE_PIXELS];
-   uint16_t blank_line[2][LINE_PIXELS];         /* What a VDC puts out in its borders */
+   uint16_t blank_line[LINE_PIXELS];            /* A border */
 } vce;
 
 static int32_t calc_next_event(void)
 {
    int32_t next_event = vce.hblank_counter;
-   int32_t dots       = vce.child_event[0];
+   int32_t dots       = VDC_NextEvent(&VDC[0]);
 
-   if (vce.sgfx && dots > vce.child_event[1])
-      dots = vce.child_event[1];
+   if (vce.sgfx)
+   {
+      const int32_t other = VDC_NextEvent(&VDC[1]);
+
+      if (dots > other)
+         dots = other;
+   }
 
    dots = dots * vce.dot_clock_ratio - vce.clock_divider;
 
@@ -334,9 +338,9 @@ static void emit_pixels(uint32_t offset, const uint16_t *pixels, int32_t count,
    }
 }
 
-static void emit_fill(uint32_t offset, uint16_t fill, int32_t count)
+static void emit_fill(uint32_t offset, int32_t count)
 {
-   const bpp_t pix = vce.color_table_cache[fill];
+   const bpp_t pix = vce.color_table_cache[VDC_BORDER];
 
    while (count > 0)
    {
@@ -360,7 +364,8 @@ static void emit_fill(uint32_t offset, uint16_t fill, int32_t count)
 
 /* HuC6202: picks between the two VDCs for every pixel. The window setting holds
  * for whole stretches of the line, so it is resolved per stretch. */
-static void mix_vdcs(uint16_t *out, const VDC_Span *spans, int32_t count)
+static void mix_vdcs(uint16_t *out, const uint16_t *first,
+      const uint16_t *second, int32_t count)
 {
    static const uint8_t prio_select[4]       = { 1, 1, 0, 0 };
    static const uint8_t prio_shift[4]        = { 4, 0, 4, 0 };
@@ -368,27 +373,7 @@ static void mix_vdcs(uint16_t *out, const VDC_Span *spans, int32_t count)
    {
       PIXELS_FIRST, PIXELS_SPRITES_2, PIXELS_BACKGROUND_2, PIXELS_FIRST
    };
-   const uint16_t *pixels[2];
    unsigned chip;
-
-   for (chip = 0; chip < 2; chip++)
-   {
-      uint16_t *blank = vce.blank_line[chip];
-
-      pixels[chip]    = spans[chip].pixels;
-
-      if (!pixels[chip])
-      {
-         /* It is the same one all the time */
-         if (blank[0] != spans[chip].fill)
-         {
-            unsigned i;
-            for (i = 0; i < LINE_PIXELS; i++)
-               blank[i] = spans[chip].fill;
-         }
-         pixels[chip] = blank;
-      }
-   }
 
    while (count > 0)
    {
@@ -422,54 +407,91 @@ static void mix_vdcs(uint16_t *out, const VDC_Span *spans, int32_t count)
 
          case 1:
             /* A transparent pixel falls through to the other, disabled chip */
-            pixels_single(out, pixels[0], run, 1);
+            pixels_single(out, first, run, 1);
             break;
 
          case 2:
-            pixels_single(out, pixels[1], run, 0);
+            pixels_single(out, second, run, 0);
             break;
 
          case 3:
             /* Dai MakaiMura uses setting 1, and expects VDC #2 sprites in front
              * of VDC #1 background, but behind VDC #1's sprites. */
-            pixels_mix(out, pixels[0], pixels[1], run, mix_modes[pb >> 2]);
+            pixels_mix(out, first, second, run, mix_modes[pb >> 2]);
             break;
       }
 
-      out       += run;
-      pixels[0] += run;
-      pixels[1] += run;
-      count     -= run;
+      out    += run;
+      first  += run;
+      second += run;
+      count  -= run;
+   }
+}
+
+/* Both have as many pixels, but not the same spans. */
+static void mix_spans(VDC_Span *first, VDC_Span *second, int32_t count)
+{
+   uint16_t *out = vce.mix_buffer;
+
+   while (count > 0)
+   {
+      const int32_t run = (first->count < second->count)
+         ? first->count : second->count;
+
+      mix_vdcs(out, first->pixels ? first->pixels : vce.blank_line,
+            second->pixels ? second->pixels : vce.blank_line, run);
+
+      out   += run;
+      count -= run;
+
+      if (first->pixels)
+         first->pixels  += run;
+      if (second->pixels)
+         second->pixels += run;
+
+      if (!(first->count -= run))
+         first++;
+      if (!(second->count -= run))
+         second++;
    }
 }
 
 static void run_dots(int32_t dots)
 {
-   VDC_Span spans[2];
-   const bool skip      = vce.skipframe
-      || vce.scanline < 14 + vce.scanline_start
-      || vce.scanline > 14 + vce.scanline_end;
+   VDC_Span spans[2][VDC_MAX_SPANS];
+   unsigned i, count;
    const int32_t repeat = vce.hires ? vce.dot_clock_ratio : 1;
 
-   vce.child_event[0]    = VDC_Run(&VDC[0], dots, vce.pixel_buffer[0], skip,
-         &spans[0]);
-   if (vce.sgfx)
-      vce.child_event[1] = VDC_Run(&VDC[1], dots, vce.pixel_buffer[1], skip,
-            &spans[1]);
-
-   if (skip)
-      return;
-
-   if (vce.sgfx)
+   if (     vce.skipframe
+         || vce.scanline < 14 + vce.scanline_start
+         || vce.scanline > 14 + vce.scanline_end)
    {
-      mix_vdcs(vce.mix_buffer, spans, dots);
-      spans[0].pixels = vce.mix_buffer;
+      VDC_Run(&VDC[0], dots, NULL, NULL);
+      if (vce.sgfx)
+         VDC_Run(&VDC[1], dots, NULL, NULL);
+      return;
    }
 
-   if (spans[0].pixels)
-      emit_pixels(vce.pixel_offset, spans[0].pixels, dots, repeat);
+   count = VDC_Run(&VDC[0], dots, vce.pixel_buffer[0], spans[0]);
+   if (vce.sgfx)
+   {
+      VDC_Run(&VDC[1], dots, vce.pixel_buffer[1], spans[1]);
+      mix_spans(spans[0], spans[1], dots);
+      emit_pixels(vce.pixel_offset, vce.mix_buffer, dots, repeat);
+   }
    else
-      emit_fill(vce.pixel_offset, spans[0].fill, dots * repeat);
+   {
+      uint32_t offset = vce.pixel_offset;
+
+      for (i = 0; i < count; i++)
+      {
+         if (spans[0][i].pixels)
+            emit_pixels(offset, spans[0][i].pixels, spans[0][i].count, repeat);
+         else
+            emit_fill(offset, spans[0][i].count * repeat);
+         offset += spans[0][i].count * repeat;
+      }
+   }
 
    vce.pixel_offset += dots * repeat;
 }
@@ -531,21 +553,12 @@ static void sync_to(const int32_t timestamp)
    while (clocks > 0)
    {
       int32_t dots;
-      int32_t chunk = vce.child_event[0];
+      int32_t chunk = clocks;
 
-      if (vce.sgfx && chunk > vce.child_event[1])
-         chunk = vce.child_event[1];
-
-      chunk = chunk * vce.dot_clock_ratio - vce.clock_divider;
-
-      if (chunk > clocks)
-         chunk = clocks;
       if (chunk > vce.hblank_counter)
          chunk = vce.hblank_counter;
       if (chunk > vce.vblank_counter)
          chunk = vce.vblank_counter;
-      if (MDFN_UNLIKELY(chunk <= 0))
-         chunk = 1;
 
       /* Exact for the ratios in use up to 32767, and never more than 1365 + 3 */
       vce.clock_divider  += chunk;
@@ -553,7 +566,6 @@ static void sync_to(const int32_t timestamp)
             * vce_reciprocals[vce.dot_clock]) >> 16;
       vce.clock_divider  -= dots * vce.dot_clock_ratio;
 
-      /* Or else a VDC says when the next one is */
       if (dots > 0)
          run_dots(dots);
 
@@ -569,9 +581,9 @@ static void sync_to(const int32_t timestamp)
          if (!vce.hblank)
             start_line();
 
-         vce.child_event[0]    = VDC_HSync(&VDC[0], vce.hblank);
+         VDC_HSync(&VDC[0], vce.hblank);
          if (vce.sgfx)
-            vce.child_event[1] = VDC_HSync(&VDC[1], vce.hblank);
+            VDC_HSync(&VDC[1], vce.hblank);
       }
 
       if (vce.vblank_counter <= 0)
@@ -583,9 +595,9 @@ static void sync_to(const int32_t timestamp)
          if (!vce.vblank)
             vce.NeedSLReset = true;
 
-         vce.child_event[0]    = VDC_VSync(&VDC[0], vce.vblank);
+         VDC_VSync(&VDC[0], vce.vblank);
          if (vce.sgfx)
-            vce.child_event[1] = VDC_VSync(&VDC[1], vce.vblank);
+            VDC_VSync(&VDC[1], vce.vblank);
       }
    }
 
@@ -805,21 +817,12 @@ uint8_t VCE_ReadVDC(uint32_t A)
    return ret;
 }
 
-static void write_vdc(unsigned chip, uint32_t A, uint8_t V)
-{
-   VDC_Write(&VDC[chip], A, V);
-
-   /* A transfer that was asked for can end before anything else happens. */
-   if (VDC[chip].DMAPending)
-      vce.child_event[chip] = VDC_NextEvent(&VDC[chip]);
-}
-
 void VCE_WriteVDC(uint32_t A, uint8_t V)
 {
    sync_to(HuCPU.timestamp);
 
    if (!vce.sgfx)
-      write_vdc(0, A, V);
+      VDC_Write(&VDC[0], A, V);
    else
    {
       if (A >> 31)
@@ -849,7 +852,7 @@ void VCE_WriteVDC(uint32_t A, uint8_t V)
 
          default:
             if (!(A & 0x8))
-               write_vdc((A >> 4) & 1, A, V);
+               VDC_Write(&VDC[(A >> 4) & 1], A, V);
             break;
       }
    }
@@ -870,15 +873,18 @@ void VCE_SetShowHorizOS(bool show)
 
 void VCE_Init(bool want_sgfx)
 {
+   unsigned i;
+
    memset(&vce, 0, sizeof(vce));
 
    vce.sgfx           = want_sgfx;
    vce.cd_event       = 1;
-   vce.child_event[0] = 1;
-   vce.child_event[1] = 1;
 
    VDC_Init(&VDC[0]);
    VDC_Init(&VDC[1]);
+
+   for (i = 0; i < LINE_PIXELS; i++)
+      vce.blank_line[i] = VDC_BORDER;
 }
 
 void VCE_Reset(void)
@@ -906,9 +912,9 @@ void VCE_Reset(void)
       vce.color_table[i] = ((i ^ (i >> 3)) & 1) ? 0x000 : 0x1FF;
    fix_all_colors();
 
-   vce.child_event[0]    = VDC_Reset(&VDC[0]);
+   VDC_Reset(&VDC[0]);
    if (vce.sgfx)
-      vce.child_event[1] = VDC_Reset(&VDC[1]);
+      VDC_Reset(&VDC[1]);
 
    vce.priority[0]       = 0x11;
    vce.priority[1]       = 0x11;
@@ -928,6 +934,9 @@ static int32_t clamp(int32_t v, int32_t low, int32_t high)
 
 int VCE_StateAction(StateMem *sm, int load, int data_only)
 {
+   /* Only for versions that go by it */
+   static int32_t child_event[2] = { 1, 1 };
+
    static SFORMAT VCE_StateRegs[] =
    {
       SFVARN(vce.CR, "VCECR"),
@@ -935,7 +944,7 @@ int VCE_StateAction(StateMem *sm, int load, int data_only)
       SFVARN(vce.ctaddress, "ctaddress"),
       SFVARN(vce.color_table, "color_table"),
       SFVARN(vce.clock_divider, "clock_divider"),
-      SFVARN(vce.child_event, "child_event"),
+      SFVARN(child_event, "child_event"),
       SFVARN(vce.scanline, "scanline"),
       SFVARN(vce.pixel_offset, "pixel_offset"),
       SFVARN(vce.hblank_counter, "hblank_counter"),
@@ -955,7 +964,15 @@ int VCE_StateAction(StateMem *sm, int load, int data_only)
       SFEND
    };
 
-   int ret = MDFNSS_StateAction(sm, load, data_only, VCE_StateRegs, "VCE", false);
+   int ret;
+
+   if (!load)
+   {
+      child_event[0]    = VDC_NextEvent(&VDC[0]);
+      child_event[1]    = vce.sgfx ? VDC_NextEvent(&VDC[1]) : 1;
+   }
+
+   ret = MDFNSS_StateAction(sm, load, data_only, VCE_StateRegs, "VCE", false);
 
    if (vce.sgfx)
       ret &= MDFNSS_StateAction(sm, load, data_only, VPC_StateRegs, "VPC", false);
@@ -972,8 +989,6 @@ int VCE_StateAction(StateMem *sm, int load, int data_only)
       vce.scanline          = clamp(vce.scanline, 0, FRAME_LINES);
       vce.hblank_counter    = clamp(vce.hblank_counter, 1, 1365);
       vce.vblank_counter    = clamp(vce.vblank_counter, 1, 400000);
-      vce.child_event[0]    = clamp(vce.child_event[0], 1, 1024);
-      vce.child_event[1]    = clamp(vce.child_event[1], 1, 1024);
       vce.window_counter[0] = clamp(vce.window_counter[0], 0, 4096);
       vce.window_counter[1] = clamp(vce.window_counter[1], 0, 4096);
       if (vce.cd_event < 1)
