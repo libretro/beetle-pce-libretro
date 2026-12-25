@@ -102,6 +102,7 @@ typedef struct
    bool mystery_phase;
    bool unlimited_sprites;
    bool sprite_lines_valid;
+   bool busy_lines_valid;
 
    uint16_t SAT[0x100];
    uint16_t linebuf[1024 + 512];
@@ -112,6 +113,10 @@ typedef struct
    /* A bit for each sprite that is on a line, worked out from the SAT when it
     * is first needed after a change */
    uint32_t sprite_lines[VDC_SPRITE_LINES][2];
+
+   /* The first line from each one on with sprite 0 or more sprites than fit, as
+    * those can interrupt */
+   uint16_t busy_lines[VDC_SPRITE_LINES];
 
    /* Only the first half is there. The rest cannot be written to, and reads 0. */
    uint16_t VRAM[65536];
@@ -139,6 +144,10 @@ unsigned VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch,
 /* How many dots there are at least until it may raise an interrupt, unless a
  * register is written or it gets a sync signal */
 int32_t VDC_QuietTime(const vdc_t *vdc);
+
+/* How many lines the chip has to go on for before it could interrupt the CPU,
+ * or 0 if that cannot be told. line_dots are those of a line of the VCE. */
+int32_t VDC_QuietLines(vdc_t *vdc, int32_t line_dots);
 
 /* As above, until it uses VRAM; 0 if that is in use */
 int32_t VDC_VRAMTime(const vdc_t *vdc);

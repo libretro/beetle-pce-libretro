@@ -325,6 +325,93 @@ static void tiny_loop(size_t to)
    tiny_op(0x80, (unsigned)(to - (tiny_pos + 2)) & 0xff);
 }
 
+/* A program that counts while it waits, 15 cycles for each, and is interrupted
+ * at lines 50 and 150, and by 17 sprites on lines 100 to 115. Each interrupt
+ * notes the count, which tells when it came: a line has 455 cycles. */
+static int check_waiting(void)
+{
+   enum { SEEN = 0x200, COUNTS = 0x280 };
+   enum { FIRST = 0x40 + 50, SECOND = 0x40 + 150 };
+   static const uint8_t setup[] = {
+      0x78, 0xd4,                      /* sei, csh */
+      0xa9, 0xff, 0x53, 0x01,          /* lda #$ff, tam #$01 */
+      0xa9, 0xf8, 0x53, 0x02,          /* lda #$f8, tam #$02 */
+      0xa2, 0xff, 0x9a, 0xe8,          /* ldx #$ff, txs, inx */
+      0x64, 0x20, 0x64, 0x21,          /* stz $20, stz $21 */
+      0xa9, FIRST, 0x85, 0x22,         /* lda #FIRST, sta $22 */
+      0x03, 0x00, 0x13, 0x00, 0x23, 0x7f, 0x03, 0x02,
+      0xe3, 0x00, 0xe2, 0x02, 0x00, 17 * 8, 0x00,     /* tia sprites */
+      0x03, 0x09, 0x13, 0x10, 0x23, 0x00,
+      0x03, 0x0a, 0x13, 0x02, 0x23, 0x02,
+      0x03, 0x0b, 0x13, 0x1f, 0x23, 0x03,
+      0x03, 0x0c, 0x13, 0x02, 0x23, 0x0f,
+      0x03, 0x0d, 0x13, 0xef, 0x23, 0x00,
+      0x03, 0x0e, 0x13, 0x03, 0x23, 0x00,
+      0x03, 0x0f, 0x13, 0x10, 0x23, 0x00,
+      0x03, 0x13, 0x13, 0x00, 0x23, 0x7f,
+      0x03, 0x05, 0x13, 0xc6, 0x23, 0x00,
+      0x03, 0x06, 0x13, FIRST, 0x23, 0x00,
+      0x58,                            /* cli */
+      0xee, 0x21, 0x20,                /* inc $2021 */
+      0xa5, 0x20, 0xf0, 0xf9           /* lda $20, beq */
+   };
+   static const uint8_t handler[] = {
+      0x48, 0xad, 0x00, 0x00,          /* pha, lda $0000 */
+      0x9d, 0x00, 0x22,                /* sta $2200,x */
+      0x29, 0x04, 0xf0, 0x0b,          /* and #$04, beq */
+      0xa5, 0x22, 0x49, FIRST ^ SECOND, 0x85, 0x22,
+      0x8d, 0x02, 0x00, 0xea, 0xea,    /* sta $0002 */
+      0xa5, 0x21, 0x9d, 0x80, 0x22,    /* lda $21, sta $2280,x */
+      0xe8, 0x68, 0x40                 /* inx, pla, rti */
+   };
+   const uint8_t *ram;
+   unsigned i;
+   unsigned found = 0;
+   int ok         = 1;
+
+   tiny_begin();
+   memcpy(tiny, setup, sizeof(setup));
+   memcpy(tiny + 0x100, handler, sizeof(handler));
+   tiny[0x1ff8]             = 0x00;
+   tiny[0x1ff9]             = 0xe1;
+   for (i = 0; i < 17; i++)
+   {
+      tiny[0x200 + i * 8]     = 64 + 100;
+      tiny[0x200 + i * 8 + 2] = (uint8_t)(32 + i * 8);
+   }
+
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   for (i = 0; i < 6; i++)
+      core.run();
+   ram = (const uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+
+   /* From the second frame on, after the sprites have come */
+   for (i = 40; i < 90; i++)
+   {
+      const int was   = ram[SEEN + i - 1] & 0x06;
+      const int is    = ram[SEEN + i] & 0x06;
+      const int count = (uint8_t)(ram[COUNTS + i] - ram[COUNTS + i - 1]);
+      const int lines = (was == 4 && is == 2) ? 50
+         : (was == 2 && is == 4) ? 35 : (was == 2 && is == 2) ? 1 : 0;
+      int off;
+
+      if (!lines)
+         continue;
+
+      /* Less the time that the last one took, and as the count wraps around */
+      off = (lines * 455 - 90 - count * 15) % (256 * 15);
+      if (off < -128 * 15)
+         off += 256 * 15;
+      else if (off > 128 * 15)
+         off -= 256 * 15;
+      ok = ok && abs(off) < 100;
+      found++;
+   }
+   stop();
+   return ok && found > 30;
+}
+
 /* A square wave of 32 samples of 254 clocks on the left, and once it is off,
  * silence: whatever went up has come down again. */
 static int check_tone(void)
@@ -1345,6 +1432,7 @@ static int run_checks(void)
          !start("rom.pce", rom, 512, "pce"));
 
    failed += report("SuperGrafx by extension", check_supergrafx());
+   failed += report("interrupts while the program waits", check_waiting());
    failed += report("tone of the PSG", check_tone());
    failed += report("cheats", check_cheats());
    failed += report("dot clock settings 2 and 3 are the same",

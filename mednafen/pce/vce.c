@@ -36,6 +36,7 @@
 #include "vce.h"
 
 /* Of a line of the picture, with what is not visible of it */
+#define LINE_CLOCKS 1365
 #define LINE_PIXELS 2048
 
 /* As far as the picture can go; twice that with high resolution scaling */
@@ -147,25 +148,69 @@ static int32_t calc_next_event(void)
    return (next_event < 1) ? 1 : next_event;
 }
 
-/* The CPU has to stop for the VDCs only where that can interrupt it, and at the
- * start of a line. Any access brings them up to date first. */
-static int32_t calc_next_irq(void)
+/* From the start of the next line on, how long nothing can interrupt the CPU, in
+ * whole lines, and it need not stop for the end of a frame either */
+static int32_t quiet_after_line(void)
 {
-   int32_t next = vce.hblank_counter + (vce.hblank ? 0 : 237);
-   int32_t dots = VDC_QuietTime(&VDC[0]);
+   const int32_t line_dots = LINE_CLOCKS / vce.dot_clock_ratio + 1;
+   int32_t lines           = VDC_QuietLines(&VDC[0], line_dots);
+
+   /* The one after the next line is that of a new frame. */
+   if (vce.NeedSLReset)
+      return 0;
 
    if (vce.sgfx)
    {
-      const int32_t other = VDC_QuietTime(&VDC[1]);
+      const int32_t other = VDC_QuietLines(&VDC[1], line_dots);
 
-      if (dots > other)
-         dots = other;
+      if (lines > other)
+         lines = other;
    }
 
-   dots = dots * vce.dot_clock_ratio - vce.clock_divider;
+   /* A line of the chip can still end before the next one here starts, and one
+    * can end late, in the line after it. */
+   lines -= 3;
 
-   if (next > dots)
-      next = dots;
+   if (vce.scanline < 123)
+   {
+      if (lines > 122 - vce.scanline)
+         lines = 122 - vce.scanline;
+   }
+   else if (vce.scanline < vce.frame_line
+         && lines > vce.frame_line - 1 - vce.scanline)
+      lines = vce.frame_line - 1 - vce.scanline;
+
+   return (lines > 0) ? lines * LINE_CLOCKS : 0;
+}
+
+/* The CPU has to stop for the VDCs only where that can interrupt it, and for
+ * the VCE where a part of the frame ends. Any access brings them up to date
+ * first. */
+static int32_t calc_next_irq(void)
+{
+   int32_t next        = vce.hblank_counter + (vce.hblank ? 0 : 237);
+   const int32_t quiet = quiet_after_line();
+
+   if (quiet)
+      next            += quiet;
+   else
+   {
+      int32_t dots     = VDC_QuietTime(&VDC[0]);
+
+      if (vce.sgfx)
+      {
+         const int32_t other = VDC_QuietTime(&VDC[1]);
+
+         if (dots > other)
+            dots = other;
+      }
+
+      dots = dots * vce.dot_clock_ratio - vce.clock_divider;
+
+      if (next > dots)
+         next = dots;
+   }
+
    if (next > vce.vblank_counter)
       next = vce.vblank_counter;
    if (next > vce.cd_event)

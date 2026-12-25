@@ -285,6 +285,203 @@ static NO_INLINE uint32_t sbc_decimal(uint32_t a, uint32_t x, uint32_t carry)
    return ret | ((n & 0x10) ? 0 : 0x100);
 }
 
+/* The N and Z flags as below, for when N is not that of what Z is about */
+#define ZN_BIT(z, n) zn = (z) | (((n) & 0x80) << 8)
+
+/* Bytes of the longest loop that skip_rounds() is asked about */
+#define SHORT_LOOP 12
+
+/* Games wait for an interrupt in a loop that looks at a byte of memory and goes
+ * back, thousands of times in a frame. Until the next event, there is nothing
+ * that could change this byte. If another round ends with everything as it is
+ * right now, so do all of them until then.
+ *
+ * This is for when the CPU has just gone back to PC. regs has A, X, Y and P. It
+ * returns the time after as many rounds as end before the event, and what is
+ * left goes as always. */
+static NO_INLINE uint32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
+      uint32_t regs, uint32_t old_zn, uint32_t ts)
+{
+   enum { IMMEDIATE, ZERO_PAGE, ABSOLUTE };
+   enum { LOAD, COMPARE, AND_A, BIT_A };
+
+   uint8_t reg[3];
+   uint32_t rounds;
+   uint32_t zn          = old_zn;
+   uint32_t cycles      = 0;
+   uint8_t P            = (uint8_t)(regs >> 24);
+   uint8_t *counter     = NULL; /* Goes up by one in each round */
+   int seen             = 0;    /* If the flags are those of a test */
+   const int32_t left   = (int32_t)(cpu->fine_event_ts - ts);
+   const uintptr_t page = cpu->FastPageR[PC >> 13];
+   const uint8_t *from  = (const uint8_t*)(page + PC);
+   const uint8_t *op    = from;
+
+   /* Not if an interrupt comes first, nor for programs that are not in one
+    * piece of memory */
+   if (     left <= 0 || (cpu->IRQlow & cpu->IRQLook) || !page
+         || (PC ^ (PC + SHORT_LOOP + 2)) >> 13)
+      return ts;
+
+   reg[0] = (uint8_t)regs;
+   reg[1] = (uint8_t)(regs >> 8);
+   reg[2] = (uint8_t)(regs >> 16);
+
+   for (;;)
+   {
+      unsigned kind, which, mode;
+      uint32_t EA;
+      uint8_t x;
+      const uint8_t code = op[0];
+
+      switch (code)
+      {
+#define OP(k, w, m) kind = k; which = w; mode = m; break
+         case 0xA9: OP(LOAD, 0, IMMEDIATE);
+         case 0xA5: OP(LOAD, 0, ZERO_PAGE);
+         case 0xAD: OP(LOAD, 0, ABSOLUTE);
+         case 0xA2: OP(LOAD, 1, IMMEDIATE);
+         case 0xA6: OP(LOAD, 1, ZERO_PAGE);
+         case 0xAE: OP(LOAD, 1, ABSOLUTE);
+         case 0xA0: OP(LOAD, 2, IMMEDIATE);
+         case 0xA4: OP(LOAD, 2, ZERO_PAGE);
+         case 0xAC: OP(LOAD, 2, ABSOLUTE);
+         case 0xC9: OP(COMPARE, 0, IMMEDIATE);
+         case 0xC5: OP(COMPARE, 0, ZERO_PAGE);
+         case 0xCD: OP(COMPARE, 0, ABSOLUTE);
+         case 0xE0: OP(COMPARE, 1, IMMEDIATE);
+         case 0xE4: OP(COMPARE, 1, ZERO_PAGE);
+         case 0xEC: OP(COMPARE, 1, ABSOLUTE);
+         case 0xC0: OP(COMPARE, 2, IMMEDIATE);
+         case 0xC4: OP(COMPARE, 2, ZERO_PAGE);
+         case 0xCC: OP(COMPARE, 2, ABSOLUTE);
+         case 0x29: OP(AND_A, 0, IMMEDIATE);
+         case 0x25: OP(AND_A, 0, ZERO_PAGE);
+         case 0x2D: OP(AND_A, 0, ABSOLUTE);
+         case 0x89: OP(BIT_A, 0, IMMEDIATE);
+         case 0x24: OP(BIT_A, 0, ZERO_PAGE);
+         case 0x2C: OP(BIT_A, 0, ABSOLUTE);
+#undef OP
+
+         case 0xEE: /* INC abs */
+            EA      = op[1] | (op[2] << 8);
+            if (     counter || !cpu->FastPageW[EA >> 13]
+                  || cpu->FastPageW[EA >> 13] != cpu->FastPageR[EA >> 13])
+               return ts;
+            counter = (uint8_t*)(cpu->FastPageW[EA >> 13] + EA);
+            if ((size_t)(counter - from) < SHORT_LOOP + 2)
+               return ts;
+            seen    = 0;
+            cycles += 7;
+            op     += 3;
+            continue;
+
+         case 0x4C: /* JMP */
+            if ((uint32_t)(op[1] | (op[2] << 8)) != PC)
+               return ts;
+            cycles += 4;
+            goto back;
+
+         default:
+            if ((code & 0x0F) == 0x0F) /* BBR, BBS */
+            {
+               const uint8_t *data;
+
+               if (!cpu->FastPageR[1])
+                  return ts;
+               data    = (const uint8_t*)(cpu->FastPageR[1]
+                     + (0x2000 | op[1]));
+               if (     data == counter
+                     || ((*data >> ((code >> 4) & 7)) & 1) != code >> 7)
+                  return ts;
+               cycles += 4;
+               op     += 1;
+            }
+            else if ((code & 0x1F) == 0x10)
+            {
+               /* By the N, V, C or Z flag; bit 5 is what it has to be */
+               const unsigned flag = code >> 6;
+               const int set       = (flag == 0) ? (zn & 0x8080) != 0
+                  : (flag == 1) ? (P & V_FLAG) != 0
+                  : (flag == 2) ? (P & C_FLAG) != 0 : !(zn & 0xFF);
+
+               if (set != ((code >> 5) & 1))
+                  return ts;
+            }
+            else if (code != 0x80) /* BRA */
+               return ts;
+
+            if (op + 2 + (int8_t)op[1] != from)
+               return ts;
+            cycles += 4;
+            goto back;
+      }
+
+      if (mode == IMMEDIATE)
+      {
+         x       = op[1];
+         op     += 2;
+         cycles += 2;
+      }
+      else
+      {
+         const uint8_t *data;
+
+         if (mode == ZERO_PAGE)
+         {
+            EA      = 0x2000 | op[1];
+            op     += 2;
+            cycles += 4;
+         }
+         else
+         {
+            EA      = op[1] | (op[2] << 8);
+            op     += 3;
+            cycles += 5;
+         }
+
+         if (!cpu->FastPageR[EA >> 13])
+            return ts;
+         data = (const uint8_t*)(cpu->FastPageR[EA >> 13] + EA);
+         if (data == counter)
+            return ts;
+         x    = *data;
+      }
+
+      seen = 1;
+
+      switch (kind)
+      {
+         case LOAD:
+            zn         = reg[which] = x;
+            break;
+         case COMPARE:
+            zn         = (uint8_t)(reg[which] - x);
+            P          = (P & ~C_FLAG) | (reg[which] >= x);
+            break;
+         case AND_A:
+            zn         = reg[0] &= x;
+            break;
+         case BIT_A:
+            P          = (P & ~V_FLAG) | (x & V_FLAG);
+            ZN_BIT(x & reg[0], x);
+            break;
+      }
+   }
+
+back:
+   if (     (counter && !seen) || zn != old_zn
+         || (reg[0] | (reg[1] << 8) | (reg[2] << 16) | ((uint32_t)P << 24))
+            != regs)
+      return ts;
+
+   cycles         *= cpu->cycle_cost;
+   rounds          = (uint32_t)(left - 1) / cycles;
+   if (counter)
+      *counter    += (uint8_t)rounds;
+   return ts + rounds * cycles;
+}
+
 /* From here on, everything works on the locals of HuC6280_Run().
  *
  * The time is one of them, and has to be handed over around whatever may look
@@ -374,8 +571,6 @@ static NO_INLINE uint32_t sbc_decimal(uint32_t a, uint32_t x, uint32_t carry)
 #define GET_N() (zn & 0x8080)
 #define GET_Z() (!(zn & 0xFF))
 
-/* For when N is not that of what Z is about */
-#define ZN_BIT(z, n) zn = (z) | (((n) & 0x80) << 8)
 
 #define PACK_P() ((P & ~(N_FLAG | Z_FLAG)) \
    | (GET_N() ? N_FLAG : 0) | (GET_Z() ? Z_FLAG : 0))
@@ -388,6 +583,8 @@ static NO_INLINE uint32_t sbc_decimal(uint32_t a, uint32_t x, uint32_t carry)
       FETCH(disp); \
       ENDCYC(3); \
       PC += disp; \
+      if ((uint8_t)disp >= 0x100 - SHORT_LOOP) \
+         goto went_back; \
    } \
    else \
    { \
@@ -803,6 +1000,8 @@ void HuC6280_Run(void)
                const uint32_t at = PC;
                RD16(PC, at, (at + 1) & 0xFFFF);
                ENDCYC(3);
+               if (at - PC <= SHORT_LOOP)
+                  goto went_back;
             }
             break;
 
@@ -1148,6 +1347,13 @@ void HuC6280_Run(void)
       }
 
       P &= ~T_FLAG;
+      continue;
+
+went_back:
+      P  &= ~T_FLAG;
+      PC &= 0xFFFF;
+      ts  = skip_rounds(cpu, PC, A | (X << 8) | (Y << 16)
+            | ((uint32_t)P << 24), zn, ts);
       continue;
 
       T_MODE(and, AND_A)

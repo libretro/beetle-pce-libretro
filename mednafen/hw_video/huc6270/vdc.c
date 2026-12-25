@@ -231,6 +231,7 @@ static void find_sprites(vdc_t *vdc)
    static const uint8_t heights[4] = { 16, 32, 64, 64 };
    unsigned i, y;
 
+   vdc->busy_lines_valid = false;
    memset(vdc->sprite_lines, 0, sizeof(vdc->sprite_lines));
 
    for (i = 0; i < 64; i++)
@@ -246,6 +247,45 @@ static void find_sprites(vdc_t *vdc)
    }
 
    vdc->sprite_lines_valid = true;
+}
+
+static void find_busy_lines(vdc_t *vdc)
+{
+   unsigned i;
+   int y;
+   uint32_t wide[2]  = { 0, 0 };
+   uint16_t next     = VDC_SPRITE_LINES;
+
+   /* These count twice. */
+   for (i = 0; i < 64; i++)
+      if (vdc->SAT[i * 4 + 3] & 0x100)
+         wide[i >> 5] |= (uint32_t)1 << (i & 31);
+
+   for (y = VDC_SPRITE_LINES - 1; y >= 0; y--)
+   {
+      const uint32_t *on = vdc->sprite_lines[y];
+
+      if (on[0] | on[1])
+      {
+         unsigned count = 0;
+
+         for (i = 0; i < 2; i++)
+         {
+            uint32_t left;
+            for (left = on[i]; left; left &= left - 1)
+               count++;
+            for (left = on[i] & wide[i]; left; left &= left - 1)
+               count++;
+         }
+
+         if ((on[0] & 1) || count > 16)
+            next = (uint16_t)y;
+      }
+
+      vdc->busy_lines[y] = next;
+   }
+
+   vdc->busy_lines_valid = true;
 }
 
 /* Whether there is room for one more on the line */
@@ -578,6 +618,55 @@ int32_t VDC_QuietTime(const vdc_t *vdc)
    return time_to_line(vdc, (vdc->VPhase == VPHASE_VDW)
          ? (!vdc->burst_mode && (vdc->CR & 0x01))
          : (vdc->NeedVBIRQTest && (vdc->CR & 0x08)));
+}
+
+int32_t VDC_QuietLines(vdc_t *vdc, int32_t line_dots)
+{
+   int32_t lines;
+   const int32_t own_dots = ((vdc->HSR & 0x1F) + ((vdc->HSR >> 8) & 0x7F)
+         + (vdc->HDR & 0x7F) + ((vdc->HDR >> 8) & 0x7F) + 4) * 8;
+
+   /* Only while the VCE says where a line starts, and as long as no second one
+    * of the chip's lines can get as far as to its pixels in one of those */
+   if (     (vdc->CR & 0x30)
+         || own_dots + (((vdc->HSR >> 8) & 0x7F) + 1) * 8 < line_dots)
+      return 0;
+
+   if (vdc->DMAPending || in_transfer(vdc))
+      return 0;
+
+   lines = vdc->VPhaseCounter;
+
+   if (vdc->VPhase != VPHASE_VDW)
+   {
+      if (vdc->NeedVBIRQTest)
+         return 0;
+   }
+   else if (!vdc->burst_mode && (vdc->CR & 0x03))
+   {
+      const uint32_t line = vdc->RCRCount + 0x40;
+
+      if (!vdc->sprite_lines_valid)
+         find_sprites(vdc);
+      if (!vdc->busy_lines_valid)
+         find_busy_lines(vdc);
+
+      /* Those of the line that is there have yet to be drawn. */
+      if (line < VDC_SPRITE_LINES
+            && (int32_t)(vdc->busy_lines[line] - line) < lines)
+         lines = (int32_t)(vdc->busy_lines[line] - line);
+   }
+
+   if (vdc->CR & 0x04)
+   {
+      const int32_t match = (int32_t)vdc->RCR - 0x40
+         - (int32_t)vdc->RCRCount;
+
+      if (match > 0 && match < lines)
+         lines = match;
+   }
+
+   return lines;
 }
 
 int32_t VDC_VRAMTime(const vdc_t *vdc)
