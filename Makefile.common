@@ -32,7 +32,6 @@ ifneq ($(HAVE_GRIFFIN), 1)
 		$(CORE_EMU_DIR)/input.cpp \
 		$(CORE_EMU_DIR)/mcgenjin.cpp \
 		$(CORE_EMU_DIR)/pce.cpp \
-		$(CORE_EMU_DIR)/pcecd.cpp \
 		$(CORE_EMU_DIR)/tsushin.cpp \
 		$(CORE_EMU_DIR)/vce.cpp \
 		$(CORE_EMU_DIR)/input/gamepad.cpp \
@@ -79,10 +78,6 @@ ifeq ($(CACHE_CD), 1)
 	FLAGS += -D__LIBRETRO_CACHE_CD__
 endif
 
-ifneq ($(HAVE_GRIFFIN),1)
-	SOURCES_CXX += \
-		$(CDROM_DIR)/scsicd.cpp
-endif
 FLAGS += -DNEED_CD
 
 # The decoders are built for static linking as well: a frontend that has them
@@ -107,19 +102,19 @@ SOURCES_C += \
 	$(CDROM_DIR)/cd_image_ccd.c \
 	$(CDROM_DIR)/cd_image_cue.c \
 	$(CDROM_DIR)/disc_list.c \
+	$(CDROM_DIR)/scsicd.c \
 	$(CDROM_DIR)/sector_lec.c \
 	$(CDROM_DIR)/vorbis_file.c \
 	$(LIBRETRO_COMM_DIR)/formats/m3u/rm3u.c \
 	$(LIBRETRO_COMM_DIR)/formats/vorbis/rvorbis.c
 
 ifneq ($(HAVE_GRIFFIN), 1)
-	SOURCES_CXX += \
-		$(MEDNAFEN_DIR)/settings.cpp \
-		$(MEDNAFEN_DIR)/state.cpp \
-		$(MEDNAFEN_DIR)/sound/okiadpcm.cpp
-
 	SOURCES_C += \
 		$(CORE_EMU_DIR)/cheats.c \
+		$(CORE_EMU_DIR)/pcecd.c \
+		$(MEDNAFEN_DIR)/settings.c \
+		$(MEDNAFEN_DIR)/state.c \
+		$(MEDNAFEN_DIR)/sound/okiadpcm.c \
 		$(MEDNAFEN_DIR)/file.c \
 		$(MEDNAFEN_DIR)/sound/mixer.c \
 		$(MEDNAFEN_DIR)/mednafen-endian.c

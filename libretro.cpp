@@ -1,4 +1,5 @@
 #include <stdarg.h>
+#include <string>
 
 #include <retro_miscellaneous.h>
 #include <compat/strl.h>
@@ -2059,7 +2060,7 @@ static size_t measure_state(void)
    StateMem st;
 
    memset(&st, 0, sizeof(st));
-   if (!MDFNSS_SaveSM(&st, 0, 0, NULL, NULL, NULL))
+   if (!MDFNSS_SaveSM(&st))
       return 0;
    return st.len + HuC_StateGrowth() + ports;
 }
@@ -2079,7 +2080,7 @@ bool retro_serialize(void *data, size_t size)
    st.len            = 0;
    st.capacity       = size;
 
-   if (!MDFNSS_SaveSM(&st, 0, 0, NULL, NULL, NULL))
+   if (!MDFNSS_SaveSM(&st))
       return false;
 
    if (st.len > size)
@@ -2106,7 +2107,7 @@ bool retro_unserialize(const void *data, size_t size)
    st.len            = size;
    st.capacity       = 0;
 
-   return MDFNSS_LoadSM(&st, 0, 0);
+   return MDFNSS_LoadSM(&st);
 }
 
 void *retro_get_memory_data(unsigned type)

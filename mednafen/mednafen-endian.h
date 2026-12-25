@@ -109,7 +109,7 @@ static INLINE uint32_t MDFN_de24lsb(const uint8_t *morp)
 
 static INLINE uint32_t MDFN_de32lsb(const uint8_t *morp)
 {
- return(morp[0]|(morp[1]<<8)|(morp[2]<<16)|(morp[3]<<24));
+ return(morp[0]|(morp[1]<<8)|(morp[2]<<16)|((uint32_t)morp[3]<<24));
 }
 
 static INLINE uint64_t MDFN_de64lsb(const uint8_t *morp)

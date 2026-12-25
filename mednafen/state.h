@@ -2,7 +2,9 @@
 #define _STATE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
+#include <boolean.h>
 #include <retro_inline.h>
 
 typedef struct
@@ -13,31 +15,40 @@ typedef struct
    uint32_t capacity;   /* Bytes that may be written to data */
 } StateMem;
 
-int MDFNSS_SaveSM(void *st, int, int, const void*, const void*, const void*);
-int MDFNSS_LoadSM(void *st, int, int);
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-// Flag for a single, >= 1 byte native-endian variable
+int MDFNSS_SaveSM(StateMem *st);
+int MDFNSS_LoadSM(StateMem *st);
+
+/* Flag for a single, >= 1 byte native-endian variable */
 #define MDFNSTATE_RLSB            0x80000000
 
-// 32-bit native-endian elements
+/* 32-bit native-endian elements */
 #define MDFNSTATE_RLSB32          0x40000000
 
-// 16-bit native-endian elements
+/* 16-bit native-endian elements */
 #define MDFNSTATE_RLSB16          0x20000000
 
-// 64-bit native-endian elements
+/* 64-bit native-endian elements */
 #define MDFNSTATE_RLSB64          0x10000000
 
 #define MDFNSTATE_BOOL		  0x08000000
 
-typedef struct {
-   void *v;		// Pointer to the variable/array
-   uint32_t size;		// Length, in bytes, of the data to be saved EXCEPT:
-   //  In the case of MDFNSTATE_BOOL, it is the number of bool elements to save(bool is not always 1-byte).
-   // If 0, the subchunk isn't saved.
-   uint32_t flags;	// Flags
-   const char *name;	// Name
+typedef struct
+{
+   void *v;             /* The variable or array */
+   uint32_t size;       /* Bytes to save, but for MDFNSTATE_BOOL the number of
+                           elements. 0 is not saved. */
+   uint32_t flags;
+   const char *name;    /* NULL ends the list */
 } SFORMAT;
+
+/* A list of variables that stay where they are can be static, and then costs
+ * nothing to put together. From C, bool needs the macros with a B. */
+#ifdef __cplusplus
+}
 
 INLINE bool SF_IS_BOOL(bool *) { return(1); }
 INLINE bool SF_IS_BOOL(void *) { return(0); }
@@ -58,8 +69,22 @@ INLINE uint32_t SF_FORCE_A64(uint64_t *) { return(0); }
 
 INLINE uint32_t SF_FORCE_D(double *) { return(0); }
 
+extern "C" {
+#else
+#define SF_IS_BOOL(x)   0
+#define SF_FORCE_AB(x)  0
+#define SF_FORCE_A8(x)  0
+#define SF_FORCE_A16(x) 0
+#define SF_FORCE_A32(x) 0
+#define SF_FORCE_A64(x) 0
+#define SF_FORCE_D(x)   0
+#endif
+
 #define SFVARN(x, n) { &(x), SF_IS_BOOL(&(x)) ? 1 : (uint32_t)sizeof(x), MDFNSTATE_RLSB | (SF_IS_BOOL(&(x)) ? MDFNSTATE_BOOL : 0), n }
 #define SFVAR(x) SFVARN((x), #x)
+
+#define SFVARBN(x, n) { &(x), 1, MDFNSTATE_RLSB | MDFNSTATE_BOOL, n }
+#define SFVARB(x) SFVARBN((x), #x)
 
 #define SFARRAYN(x, l, n) { (x), (uint32_t)(l), 0 | SF_FORCE_A8(x), n }
 #define SFARRAY(x, l) SFARRAYN((x), (l), #x)
@@ -81,17 +106,14 @@ INLINE uint32_t SF_FORCE_D(double *) { return(0); }
 
 #define SFEND { 0, 0, 0, 0 }
 
-// State-Section Descriptor
-struct SSDescriptor
-{
-   SFORMAT *sf;
-   const char *name;
-   bool optional;
-};
-
-int MDFNSS_StateAction(void *st, int load, int data_only, SFORMAT *sf, const char *name, bool optional);
+/* Returns 0 if the section is damaged, or missing without being optional */
+int MDFNSS_StateAction(StateMem *st, int load, int data_only, SFORMAT *sf, const char *name, bool optional);
 
 /* What a field takes up in a state */
 size_t MDFNSS_FieldSize(const char *name, size_t size);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

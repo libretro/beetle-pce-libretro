@@ -1,7 +1,15 @@
 #ifndef __MDFN_PCE_PCECD_H
 #define __MDFN_PCE_PCECD_H
 
+#include <boolean.h>
+
+#include "../mednafen-types.h"
 #include "../sound/mixer.h"
+#include "../state.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 typedef struct
 {
@@ -11,28 +19,21 @@ typedef struct
 	unsigned int CD_Speed;
 } PCECD_Settings;
 
-
-
-int32 MDFN_FASTCALL PCECD_Run(uint32 in_timestamp);
-void PCECD_ResetTS(uint32 ts_base = 0);
-
 void PCECD_Init(const PCECD_Settings *settings, void (*irqcb)(bool), double master_clock, mixer_t *sound) MDFN_COLD;
-bool PCECD_SetSettings(const PCECD_Settings *settings);
+void PCECD_SetSettings(const PCECD_Settings *settings);
 
-void PCECD_Close() MDFN_COLD;
+/* These give the number of cycles until the next CD event. */
+int32_t PCECD_Power(uint32_t timestamp);
+int32_t MDFN_FASTCALL PCECD_Run(uint32_t in_timestamp);
+uint8_t MDFN_FASTCALL PCECD_Read(uint32_t timestamp, uint32_t A, int32_t *next_event);
+int32_t MDFN_FASTCALL PCECD_Write(uint32_t timestamp, uint32_t A, uint8_t V) MDFN_WARN_UNUSED_RESULT;
 
-// Returns number of cycles until next CD event.
-int32 PCECD_Power(uint32 timestamp);
+void PCECD_ResetTS(uint32_t ts_base);
+bool PCECD_IsBRAMEnabled(void);
+int PCECD_StateAction(StateMem *sm, int load, int data_only);
 
-uint8 MDFN_FASTCALL PCECD_Read(uint32 timestamp, uint32, int32 &next_event, const bool PeekMode = false);
-int32 MDFN_FASTCALL PCECD_Write(uint32 timestamp, uint32, uint8 data) MDFN_WARN_UNUSED_RESULT;
-
-bool PCECD_IsBRAMEnabled();
-
-int PCECD_StateAction(StateMem *sm, const unsigned load, const bool data_only);
-
-
-void StuffSubchannel(uint8 meow, int subindex);
-
+#ifdef __cplusplus
+}
 #endif
 
+#endif

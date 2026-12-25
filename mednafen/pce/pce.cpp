@@ -15,6 +15,8 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
+#include <string>
+
 #include "pce.h"
 #include "vce.h"
 #include <encodings/crc32.h>
@@ -154,7 +156,7 @@ static DECLFR(IORead)
 				int32 next_cd_event;
 				uint8 ret;
 
-				ret = PCECD_Read(HuCPU.Timestamp(), A, next_cd_event, 0);
+				ret = PCECD_Read(HuCPU.Timestamp(), A, &next_cd_event);
 
 				vce->SetCDEvent(next_cd_event);
 
@@ -479,9 +481,6 @@ void PCE_SetDisc(bool tray_open, cd_image_t *cd)
 
 static MDFN_COLD void Cleanup(void)
 {
-	if(PCE_IsCD)
-		PCECD_Close();
-
 	HuC_Kill();
 
 	if(vce)

@@ -711,6 +711,66 @@ static int check_first_disc(void)
    return ok;
 }
 
+static void put_32(uint8_t *out, uint32_t v)
+{
+   out[0] = (uint8_t)v;
+   out[1] = (uint8_t)(v >> 8);
+   out[2] = (uint8_t)(v >> 16);
+   out[3] = (uint8_t)(v >> 24);
+}
+
+/* A state starts with a header of 32 bytes. Then come sections, of a name with
+ * 32 bytes, the size, and fields, of the length of a name, the name, the size
+ * and what it holds. */
+static int check_damaged_state(const char *path, const char *ext)
+{
+   unsigned i;
+   int ok = 0;
+   uint8_t *good, *bad;
+   size_t size;
+
+   if (!start(path, NULL, 0, ext))
+      return 0;
+
+   size = core.serialize_size();
+   good = (uint8_t*)malloc(size);
+   bad  = (uint8_t*)malloc(size);
+
+   for (i = 0; i < 30; i++)
+      core.run();
+
+   if (good && bad && core.serialize(good, size))
+   {
+      const size_t section = 32 + 32;
+      const size_t field   = section + 4 + 1 + good[section + 4];
+      const uint32_t len   = good[section] | (good[section + 1] << 8)
+         | ((uint32_t)good[section + 2] << 16);
+
+      ok = 1;
+      for (i = 0; i < 5; i++)
+      {
+         memcpy(bad, good, size);
+         switch (i)
+         {
+            case 0: put_32(bad + section, len - 1);                break;
+            case 1: put_32(bad + section, len + 1);                break;
+            case 2: put_32(bad + section, 0xFFFFFFF0U);            break;
+            case 3: put_32(bad + field, (uint32_t)-(int)(good[section + 4] + 5)); break;
+            case 4: bad[0] = 0;                                    break;
+         }
+         ok = ok && !core.unserialize(bad, size);
+         core.run();
+      }
+      ok = ok && !core.unserialize(good, 16) && core.unserialize(good, size);
+      core.run();
+   }
+
+   free(good);
+   free(bad);
+   stop();
+   return ok;
+}
+
 static int check_missing(const char *path, const char *ext)
 {
    if (!start(path, NULL, 0, ext))
@@ -795,6 +855,8 @@ static int run_checks(void)
    failed += report("CD sound with run-ahead",
          check_run_ahead(disc_cue, "cue"));
    failed += report("CD memory map", check_cd_map());
+   failed += report("damaged states are refused",
+         check_damaged_state(disc_cue, "cue"));
    failed += report("state size with the Arcade Card", check_state_size());
    build_bios(1);
    write_bios();

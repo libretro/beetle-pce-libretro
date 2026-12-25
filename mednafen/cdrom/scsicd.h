@@ -1,102 +1,85 @@
 #ifndef __PCFX_SCSICD_H
 #define __PCFX_SCSICD_H
 
-#include "../sound/mixer.h"
-#include "cd_image.h"
-
 #include <stdint.h>
 
-#include "../state.h"
+#include <boolean.h>
 
-typedef int32_t scsicd_timestamp_t;
+#include "../sound/mixer.h"
+#include "../state.h"
+#include "cd_image.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 typedef struct
 {
- // Data bus(FIXME: we should have a variable for the target and the initiator, and OR them together to be truly accurate).
- uint8_t DB;
-
- uint32_t signals;
-
- // Signals under our(the "target") control.
- //bool BSY, MSG, CD, REQ, IO;
-
- // Signals under the control of the initiator(not us!)
- //bool kingACK, kingRST, kingSEL, kingATN;
+   uint8_t DB;
+   uint32_t signals;
 } scsicd_bus_t;
 
-extern scsicd_bus_t cd_bus; // Don't access this structure directly by name outside of scsicd.c, but use the macros below.
+/* Only to be used by way of the macros below */
+extern scsicd_bus_t cd_bus;
 
-// Signals under our(the "target") control.
-#define SCSICD_IO_mask	0x001
-#define SCSICD_CD_mask	0x002
-#define SCSICD_MSG_mask	0x004
-#define SCSICD_REQ_mask	0x008
-#define SCSICD_BSY_mask	0x010
+/* Driven by the drive */
+#define SCSICD_IO_mask  0x001
+#define SCSICD_CD_mask  0x002
+#define SCSICD_MSG_mask 0x004
+#define SCSICD_REQ_mask 0x008
+#define SCSICD_BSY_mask 0x010
 
-// Signals under the control of the initiator(not us!)
-#define SCSICD_kingRST_mask	0x020
-#define SCSICD_kingACK_mask	0x040
-#define SCSICD_kingATN_mask	0x080
-#define SCSICD_kingSEL_mask	0x100
+/* Driven by the console */
+#define SCSICD_RST_mask 0x020
+#define SCSICD_ACK_mask 0x040
+#define SCSICD_SEL_mask 0x100
 
-#define BSY_signal ((const bool)(cd_bus.signals & SCSICD_BSY_mask))
-#define ACK_signal ((const bool)(cd_bus.signals & SCSICD_kingACK_mask))
-#define RST_signal ((const bool)(cd_bus.signals & SCSICD_kingRST_mask))
-#define MSG_signal ((const bool)(cd_bus.signals & SCSICD_MSG_mask))
-#define SEL_signal ((const bool)(cd_bus.signals & SCSICD_kingSEL_mask))
-#define REQ_signal ((const bool)(cd_bus.signals & SCSICD_REQ_mask))
-#define IO_signal ((const bool)(cd_bus.signals & SCSICD_IO_mask))
-#define CD_signal ((const bool)(cd_bus.signals & SCSICD_CD_mask))
-#define ATN_signal ((const bool)(cd_bus.signals & SCSICD_kingATN_mask))
+#define SCSICD_GetDB()  (cd_bus.DB)
+#define SCSICD_GetIO()  (cd_bus.signals & SCSICD_IO_mask)
+#define SCSICD_GetCD()  (cd_bus.signals & SCSICD_CD_mask)
+#define SCSICD_GetMSG() (cd_bus.signals & SCSICD_MSG_mask)
+#define SCSICD_GetREQ() (cd_bus.signals & SCSICD_REQ_mask)
+#define SCSICD_GetBSY() (cd_bus.signals & SCSICD_BSY_mask)
+#define SCSICD_GetACK() (cd_bus.signals & SCSICD_ACK_mask)
 
-#define DB_signal ((const uint8_t)cd_bus.DB)
+#define SCSICD_Signal(mask, set) \
+   (cd_bus.signals = (cd_bus.signals & ~(uint32_t)(mask)) | ((set) ? (mask) : 0))
 
-#define SCSICD_GetDB() DB_signal
-#define SCSICD_GetBSY() BSY_signal
-#define SCSICD_GetIO() IO_signal
-#define SCSICD_GetCD() CD_signal
-#define SCSICD_GetMSG() MSG_signal
-#define SCSICD_GetREQ() REQ_signal
+#define SCSICD_SetDB(data) (cd_bus.DB = (data))
+#define SCSICD_SetRST(set) SCSICD_Signal(SCSICD_RST_mask, set)
+#define SCSICD_SetACK(set) SCSICD_Signal(SCSICD_ACK_mask, set)
+#define SCSICD_SetSEL(set) SCSICD_Signal(SCSICD_SEL_mask, set)
 
-// Should we phase out getting these initiator-driven signals like this(the initiator really should keep track of them itself)?
-#define SCSICD_GetACK() ACK_signal
-#define SCSICD_GetRST() RST_signal
-#define SCSICD_GetSEL() SEL_signal
-#define SCSICD_GetATN() ATN_signal
+void SCSICD_Init(mixer_t *sound, uint32_t TransferRate,
+      uint32_t SystemClock);
+void SCSICD_Power(int32_t system_timestamp);
 
-void SCSICD_Power(scsicd_timestamp_t system_timestamp);
-void SCSICD_SetDB(uint8_t data);
-
-// These SCSICD_Set* functions are kind of misnomers, at least in comparison to the SCSICD_Get* functions...
-// They will set/clear the bits corresponding to the KING's side of the bus.
-void SCSICD_SetACK(bool set);
-void SCSICD_SetSEL(bool set);
-void SCSICD_SetRST(bool set);
-
-uint32_t SCSICD_Run(scsicd_timestamp_t);
+/* Returns the number of clocks to the next event */
+int32_t SCSICD_Run(int32_t system_timestamp);
 void SCSICD_ResetTS(uint32_t ts_base);
 
-enum
-{
- SCSICD_PCE = 1
-};
-
-enum
-{
- SCSICD_IRQ_DATA_TRANSFER_DONE = 1,
- SCSICD_IRQ_DATA_TRANSFER_READY,
- SCSICD_IRQ_MAGICAL_REQ,
-};
-
-void SCSICD_GetCDDAValues(int16_t &left, int16_t &right);
-
-void SCSICD_Init(int CDDATimeDiv, mixer_t *sound, uint32_t TransferRate, uint32_t SystemClock);
-void SCSICD_Close(void);
-
+void SCSICD_GetCDDAValues(int16_t *left, int16_t *right);
 void SCSICD_SetTransferRate(uint32_t TransferRate);
-void SCSICD_SetCDDAVolume(double left, double right);
-int SCSICD_StateAction(StateMem *sm, const unsigned load, const bool data_only, const char *sname);
+void SCSICD_SetCDDAVolume(double volume);
 
-void SCSICD_SetDisc(bool tray_open, cd_image_t *disc, bool no_emu_side_effects = false);
+/* Without side effects, the program does not get to know of the new disc */
+void SCSICD_SetDisc(bool tray_open, cd_image_t *disc, bool no_emu_side_effects);
+
+int SCSICD_StateAction(StateMem *sm, int load, int data_only,
+      const char *sname);
+
+/* For whoever owns the drive to provide. The interrupts are given as they are
+ * in the console's register. */
+#define SCSICD_IRQ_DATA_TRANSFER_DONE  0x20
+#define SCSICD_IRQ_DATA_TRANSFER_READY 0x40
+
+void CDIRQ(uint8_t irq, int set);
+
+/* The first two of the 98 per sector are the sync, at -2 and -1 */
+void StuffSubchannel(uint8_t value, int subindex);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

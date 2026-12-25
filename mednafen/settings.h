@@ -1,7 +1,11 @@
 #ifndef MDFN_SETTINGS_H
 #define MDFN_SETTINGS_H
 
-#include <string>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 extern int setting_pce_arcadecard;
 extern int setting_pce_initial_scanline;
@@ -21,5 +25,9 @@ extern int setting_pce_scaling;
 extern uint32_t setting_pce_cdspeed;
 extern const char *setting_pce_cdbios;
 extern const char *setting_pce_gecdbios;
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
