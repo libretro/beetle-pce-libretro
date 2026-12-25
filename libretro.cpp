@@ -41,6 +41,8 @@
 static bool cdimagecache = false;
 static bool show_advanced_input_settings = true;
 static bool use_palette = false;
+static bool palette_valid = false; /* current_palette is what the core uses */
+static const uint8_t *current_palette = NULL;
 
 static int hires_blend = 0;
 static int blur_passes = 1;
@@ -52,7 +54,7 @@ static unsigned video_height = 0;
 /* Composite palette 2020/09/14
  * authors: Dshadoff, Turboxray, Furrtek, Kitrinx and others
  */
-static uint8_t composite_palette[] = {
+static const uint8_t composite_palette[] = {
 	0, 0, 0, 
 	0, 0, 27, 
 	1, 2, 61, 
@@ -1484,6 +1486,7 @@ bool retro_load_game(const struct retro_game_info *info)
       PCEINPUT_SetInput(i, "gamepad", &input_buf[i][0]);
 
    pce_led_state[RETRO_LED_POWER] = 1;
+   palette_valid = false;
 
    return true;
 }
@@ -1504,9 +1507,9 @@ static void update_input(void)
    unsigned i,j;
    int16_t joy_bits[MAX_PLAYERS] = {0};
 
-   static int turbo_map[]     = { -1,-1,-1,-1,-1,-1,-1,-1, 1, 0,-1,-1,-1,-1,-1 };
-   static int turbo_map_alt[] = { -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, 1, 0 };
-   static unsigned map[] = {
+   static const int turbo_map[]     = { -1,-1,-1,-1,-1,-1,-1,-1, 1, 0,-1,-1,-1,-1,-1 };
+   static const int turbo_map_alt[] = { -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, 1, 0 };
+   static const unsigned map[] = {
       RETRO_DEVICE_ID_JOYPAD_A,
       RETRO_DEVICE_ID_JOYPAD_B,
       RETRO_DEVICE_ID_JOYPAD_SELECT,
@@ -1526,6 +1529,9 @@ static void update_input(void)
 
    for (j = 0; j < MAX_PLAYERS; j++)
    {
+      if (input_type[j] != RETRO_DEVICE_JOYPAD)
+         continue;
+
       if (libretro_supports_bitmasks)
          joy_bits[j] = input_state_cb(j, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
       else
@@ -1559,7 +1565,7 @@ static void update_input(void)
             }
             else if ((!turbo_toggle_alt ? turbo_map[i] : turbo_map_alt[i]) != -1 && Turbo_Toggling == 1 && !avpad6_enable[j])
             {
-               if (input_state_cb(j, RETRO_DEVICE_JOYPAD, 0, map[i]))
+               if (joy_bits[j] & (1 << map[i]))
                {
                   if (turbo_toggle_down[j][i] == 0)
                   {
@@ -1575,7 +1581,7 @@ static void update_input(void)
             }
             else if(i == RETRO_DEVICE_ID_JOYPAD_L2)
             {
-               if(input_state_cb(j, RETRO_DEVICE_JOYPAD, 0, map[i]))
+               if (joy_bits[j] & (1 << map[i]))
                {
                   if (avpad6_toggle_down[j] == 0)
                   {
@@ -1709,41 +1715,33 @@ static void hires_blending(bpp_t *fb, int width, int height, int pitch)
 {
    int x, y, z;
 
+   /* Rounds down per channel: the lowest bit of each is dropped before the
+    * shift, so that it does not reach the channel below. */
 #if defined(WANT_32BPP)
-  #define AVERAGE_565(el0, el1) ((el0 + el1) >> 1)
+  #define AVERAGE(el0, el1) (((el0) & (el1)) + ((((el0) ^ (el1)) & 0xFEFEFEFE) >> 1))
+#elif defined(FRONTEND_SUPPORTS_RGB565)
+  #define AVERAGE(el0, el1) (((el0) & (el1)) + ((((el0) ^ (el1)) & 0xF7DE) >> 1))
 #else
-  #define AVERAGE_565(el0, el1) (((el0) & (el1)) + ((((el0) ^ (el1)) & 0xF7DE) >> 1))
+  #define AVERAGE(el0, el1) (((el0) & (el1)) + ((((el0) ^ (el1)) & 0x7BDE) >> 1))
 #endif
 
    if (vce_resolution.max_rate == 4 && hires_blend == 1) /* Blur method */
    {
-      for (z = 0; z < blur_passes; z++)
+      /* Every pixel but the first takes in its left neighbour. Right to left,
+       * that needs no copy of the line. */
+      const int last = (width / 2) * 2 - 2;
+
+      for (y = 0; y < height; y++)
       {
-         for (y = height - 1; y >= 0; y--)
-         {
-            bpp_t *input = &fb[y * pitch];
-            bpp_t *output = &fb[y * pitch];
-            bpp_t l, r;
+         bpp_t *line = &fb[y * pitch];
 
-            l = 0;
-            r = *input++;
-            *output++ = AVERAGE_565 (r, r);
-            l = r;
-
-            for (x = 0; x < (width/2)-1; x++)
-            {
-               r = *input++;
-               *output++ = AVERAGE_565 (l, r);
-               l = r;
-
-               r = *input++;
-               *output++ = AVERAGE_565 (l, r);
-               l = r;
-            }
-         }
+         for (z = 0; z < blur_passes; z++)
+            for (x = last; x > 0; x--)
+               line[x] = AVERAGE(line[x - 1], line[x]);
       }
    }
 }
+
 void retro_run(void)
 {
    input_poll_cb();
@@ -1751,28 +1749,31 @@ void retro_run(void)
    update_input();
 
    static int16_t sound_buf[0x10000];
-   static int32_t rects[FB_HEIGHT];
    bool resolution_changed = false;
-   rects[0] = ~0;
+   int av_enable = 0;
+   const uint8_t *palette = use_palette ? composite_palette : NULL;
 
    EmulateSpecStruct spec;
 
    spec.surface = surf;
-   spec.VideoFormatChanged = true;
+   spec.VideoFormatChanged = !palette_valid || palette != current_palette;
+   current_palette = palette;
+   palette_valid = true;
 
    spec.DisplayRect.x = 0;
    spec.DisplayRect.y = 0;
    spec.DisplayRect.w = 0;
    spec.DisplayRect.h = 0;
 
-   spec.LineWidths = rects;
-   spec.CustomPalette = use_palette ? composite_palette : NULL;
+   spec.CustomPalette = palette;
    spec.CustomPaletteNumEntries = use_palette ? 512 : 0;
 
    spec.InterlaceOn = false;
    spec.InterlaceField = false;
 
-   spec.skip = false;
+   /* Frames the frontend will not show, as during run-ahead, are not drawn */
+   spec.skip = environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable)
+      && !(av_enable & 1);
 
    spec.SoundFormatChanged = false;
 
@@ -1811,7 +1812,8 @@ void retro_run(void)
 
    bpp_t *fb = surf->pixels + spec.DisplayRect.x + surf->pitch * spec.DisplayRect.y;
    
-   hires_blending(fb, video_width, video_height, FB_WIDTH);
+   if (!spec.skip)
+      hires_blending(fb, video_width, video_height, FB_WIDTH);
 
    video_cb(fb, video_width, video_height, FB_WIDTH * sizeof(bpp_t));
    audio_batch_cb(spec.SoundBuf, spec.SoundBufSize);

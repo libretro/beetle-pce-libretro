@@ -31,23 +31,43 @@ static const unsigned int bat_width_tab[4] = { 32, 64, 128, 128 };
 static const unsigned int bat_width_shift_tab[4] = { 5, 6, 7, 7 };
 static const unsigned int bat_height_tab[2] = { 32, 64 };
 
+// The eight pixels a bitplane byte stands for, one per byte in memory order,
+// left to right and mirrored. A row of pixels is the OR of its four planes.
+static uint64 plane_lut[256];
+static uint64 plane_lut_flip[256];
+
+static void InitPlaneLUT(void)
+{
+	unsigned i, x;
+
+	for(i = 0; i < 256; i++)
+	{
+		uint8 row[8];
+		uint8 flip[8];
+
+		for(x = 0; x < 8; x++)
+		{
+			row[7 - x] = (i >> x) & 1;
+			flip[x]    = (i >> x) & 1;
+		}
+
+		memcpy(&plane_lut[i], row, 8);
+		memcpy(&plane_lut_flip[i], flip, 8);
+	}
+}
+
+#define PLANES_TO_ROW(lut, p0, p1, p2, p3) \
+	((lut)[p0] | ((lut)[p1] << 1) | ((lut)[p2] << 2) | ((lut)[p3] << 3))
+
 void VDC::FixTileCache(uint16 A)
 {
-	uint32 charname = (A >> 4);
-	uint32 y = (A & 0x7);
-	uint8 *tc = bg_tile_cache[charname][y];
+	const uint16 *row = &VRAM[A & ~8];
+	const uint32 bitplane01 = row[0];
+	const uint32 bitplane23 = row[8];
 
-	uint32 bitplane01 = VRAM[y + charname * 16];
-	uint32 bitplane23 = VRAM[y+ 8 + charname * 16];
-
-	for(int x = 0; x < 8; x++)
-	{
-		uint32 raw_pixel = ((bitplane01 >> x) & 1);
-		raw_pixel |= ((bitplane01 >> (x + 8)) & 1) << 1;
-		raw_pixel |= ((bitplane23 >> x) & 1) << 2;
-		raw_pixel |= ((bitplane23 >> (x + 8)) & 1) << 3;
-		tc[7 - x] = raw_pixel;
-	}
+	bg_tile_cache[A >> 4][A & 7] = PLANES_TO_ROW(plane_lut,
+			bitplane01 & 0xFF, bitplane01 >> 8,
+			bitplane23 & 0xFF, bitplane23 >> 8);
 }
 
 // Some virtual vdc macros to make code simpler to read
@@ -513,8 +533,14 @@ int32 VDC::VSync(bool vb)
 	return(CalcNextEvent());
 }
 
-int32 VDC::Run(int32 clocks, uint16 *pixels, bool skip)
+// Produces "clocks" pixels. When they all come from one place they are lent
+// rather than copied: span->pixels points into the line buffer, valid until
+// the next call, or is NULL for a run of span->fill. Otherwise they are
+// gathered in "scratch". The span is not touched when skipping.
+int32 VDC::Run(int32 clocks, uint16 *scratch, bool skip, VDC_Span *span)
 {
+	uint16 *pixels = NULL;
+
 	while(clocks > 0)
 	{
 		int32 chunk_clocks = clocks;
@@ -591,50 +617,42 @@ int32 VDC::Run(int32 clocks, uint16 *pixels, bool skip)
 		else if(DMARunning)
 			RunDMA(chunk_clocks);
 
-		if(pixel_copy_count > 0)
 		{
-			if(!skip)
+			const uint16 *source = NULL;
+			const uint16 fill = 0x100 | ((userle & ULE_BG) ? 0 : VDC_BGDISABLE_OUT_MASK);
+
+			if(pixel_copy_count > 0)
 			{
-				for(int i = 0; i < chunk_clocks; i++)
-					pixels[i] = linebuf[pixel_desu + i];
-				//memcpy(pixels, linebuf + pixel_desu, chunk_clocks * sizeof(uint16));
-
-				if(M_vdc_TE == 0x1)
-					for(int i = 0; i < chunk_clocks; i++)
-						pixels[i] |= VDC_DISP_OUT_MASK;
+				source = &linebuf[pixel_desu];
+				pixel_desu += chunk_clocks;
+				pixel_copy_count -= chunk_clocks;
 			}
-
-			pixel_desu += chunk_clocks;
-			pixel_copy_count -= chunk_clocks;
-		}
-		else
-		{
-			uint16 pix = 0x100;
-
-			if(M_vdc_TE == 0x1)
-			{
-				if(HPhase != HPHASE_HDS && HPhase != HPHASE_HDS_PART2 && HPhase != HPHASE_HDS_PART3)
-					pix |= VDC_DISP_OUT_MASK;
-			}
-
-			if(HPhase == HPHASE_HSW)
-			{
-				if(M_vdc_EX >= 0x1)
-					pix |= VDC_HSYNC_OUT_MASK;
- 
-				if(M_vdc_TE >= 0x2)
-					pix |= VDC_DISP_OUT_MASK;
-			}
-			if(VPhase == VPHASE_VSW && M_vdc_EX >= 0x2)
-				pix |= VDC_VSYNC_OUT_MASK;
-
-			if(!(userle & 1))
-				pix |= VDC_BGDISABLE_OUT_MASK;
 
 			if(!skip)
 			{
-				for(int i = 0; i < chunk_clocks; i++)
-					pixels[i] = pix;
+				if(!pixels && chunk_clocks == clocks)
+				{
+					span->pixels = source;
+					span->fill = fill;
+				}
+				else
+				{
+					if(!pixels)
+					{
+						pixels = scratch;
+						span->pixels = scratch;
+					}
+
+					if(source)
+						memcpy(pixels, source, chunk_clocks * sizeof(uint16));
+					else
+					{
+						int i;
+						for(i = 0; i < chunk_clocks; i++)
+							pixels[i] = fill;
+					}
+					pixels += chunk_clocks;
+				}
 			}
 		}
 
@@ -744,7 +762,6 @@ int32 VDC::Run(int32 clocks, uint16 *pixels, bool skip)
 				break;
 			}
 		}
-		pixels += chunk_clocks;
 		clocks -= chunk_clocks;
 	}
 
@@ -778,79 +795,45 @@ void VDC::DrawBG(uint16 *target, int enabled)
 		return;
 	}
 
-	int bat_y = ((BG_YOffset >> 3) & bat_height_mask) << bat_width_shift;
-	uint32 first_end = start + 8 - (BG_XOffset & 7);
-	uint32 dohmask = 0xFFFFFFFF;
+	const uint16 *bat_line = &VRAM[((BG_YOffset >> 3) & bat_height_mask) << bat_width_shift];
+	const int line_sub = BG_YOffset & 7;
+	const uint32 first_len = 8 - (BG_XOffset & 7);
+	uint64 row_mask = ~(uint64)0;
+	int bat_x = (BG_XOffset >> 3) & bat_width_mask;
+	uint32 x;
+	unsigned i;
 
 	if((MWR_cache & 0x3) == 0x3)
+		row_mask = (MWR_cache & 0x80) ? 0xCCCCCCCCCCCCCCCCULL : 0x3333333333333333ULL;
+
+	// The first tile is cut by the fine scroll. Whole tiles follow, the last of
+	// which may run past the display width, but not past the line buffer.
 	{
-		if(MWR_cache & 0x80)
-			dohmask = 0xCCCCCCCC;
-		else
-			dohmask = 0x33333333;
+		const uint16 bat = bat_line[bat_x];
+		const uint16 pal_or = (bat >> 8) & 0xF0;
+		const uint64 row = bg_tile_cache[bat & 0xFFF][line_sub] & row_mask;
+		uint8 pix[8];
+
+		memcpy(pix, &row, 8);
+		for(i = 0; i < first_len; i++)
+			target[start + i] = pix[8 - first_len + i] | pal_or;
 	}
+	BG_XOffset += first_len;
+	bat_x = (bat_x + 1) & bat_width_mask;
 
-	// Draw the first pixels of the first tile, depending on the lower 3 bits of the xscroll/xoffset register, to
-	// we can render the rest of the line in 8x1 chunks, which is faster.
-	for(uint32 x = start; x < first_end; x++)
+	for(x = start + first_len; x < end; x += 8)
 	{
-		int bat_x = (BG_XOffset >> 3) & bat_width_mask;
-		uint16 bat = VRAM[bat_x | bat_y];
-		const uint8 pal_or = ((bat >> 8) & 0xF0);
-		int palette_index = ((bat >> 12) & 0x0F) << 4;
-		uint32 raw_pixel;
+		const uint16 bat = bat_line[bat_x];
+		const uint16 pal_or = (bat >> 8) & 0xF0;
+		const uint64 row = bg_tile_cache[bat & 0xFFF][line_sub] & row_mask;
+		uint8 pix[8];
 
-		raw_pixel = bg_tile_cache[bat & 0xFFF][BG_YOffset & 7][BG_XOffset & 0x7] & dohmask;
-		target[x] = palette_index | raw_pixel | pal_or;
+		memcpy(pix, &row, 8);
+		for(i = 0; i < 8; i++)
+			target[x + i] = pix[i] | pal_or;
 
+		bat_x = (bat_x + 1) & bat_width_mask;
 		BG_XOffset++;
-	}
-
-	int bat_boom = (BG_XOffset >> 3) & bat_width_mask;
-	int line_sub = BG_YOffset & 7;
-
-	if((MWR_cache & 0x3) == 0x3)
-	{
-		for(uint32 x = first_end; x < end; x+=8)
-		{
-			const uint16 bat = VRAM[bat_boom | bat_y];
-			const uint8 pal_or = ((bat >> 8) & 0xF0);
-			uint8 *pix_lut = bg_tile_cache[bat & 0xFFF][line_sub];
-
-			(target + 0)[x] = (pix_lut[0] & dohmask) | pal_or;
-			(target + 1)[x] = (pix_lut[1] & dohmask) | pal_or;
-			(target + 2)[x] = (pix_lut[2] & dohmask) | pal_or;
-			(target + 3)[x] = (pix_lut[3] & dohmask) | pal_or;
-			(target + 4)[x] = (pix_lut[4] & dohmask) | pal_or;
-			(target + 5)[x] = (pix_lut[5] & dohmask) | pal_or;
-			(target + 6)[x] = (pix_lut[6] & dohmask) | pal_or;
-			(target + 7)[x] = (pix_lut[7] & dohmask) | pal_or;
-
-			bat_boom = (bat_boom + 1) & bat_width_mask;
-			BG_XOffset++;
-		}
-	}
-	else
-	{
-		for(uint32 x = first_end; x < end; x+=8) // This will draw past the right side of the buffer, but since our pitch is 1024, and max width is ~512, we're safe.  Also,
-												 // any overflow that is on the visible screen are will be hidden by the overscan color code below this code.
-		{
-			const uint16 bat = VRAM[bat_boom | bat_y];
-			const uint8 pal_or = ((bat >> 8) & 0xF0);
-			uint8 *pix_lut = bg_tile_cache[bat & 0xFFF][line_sub];
-
-			(target + 0)[x] = pix_lut[0] | pal_or;
-			(target + 1)[x] = pix_lut[1] | pal_or;
-			(target + 2)[x] = pix_lut[2] | pal_or;
-			(target + 3)[x] = pix_lut[3] | pal_or;
-			(target + 4)[x] = pix_lut[4] | pal_or;
-			(target + 5)[x] = pix_lut[5] | pal_or;
-			(target + 6)[x] = pix_lut[6] | pal_or;
-			(target + 7)[x] = pix_lut[7] | pal_or;
-
-			bat_boom = (bat_boom + 1) & bat_width_mask;
-			BG_XOffset++;
-		}
 	}
 }
 
@@ -865,12 +848,19 @@ static const unsigned int sprite_width_tab[2] = { 16, 32 };
 
 void VDC::FetchSpriteData(void)
 {
+	const int32 line = (int32)RCRCount + 0x40;
+
 	active_sprites = 0;
 
 	// First, grab the up to 16 sprites.
 	for(int i = 0; i < 64; i++)
 	{
-		int16 y = (SAT[i * 4 + 0] & 0x3FF) - 0x40;
+		// Unsigned, so that it also covers the lines above the sprite.
+		const uint32 line_in_sprite = line - (int32)(SAT[i * 4 + 0] & 0x3FF);
+
+		if(line_in_sprite >= sprite_height_tab[(SAT[i * 4 + 3] >> 12) & 3])
+			continue;
+
 		uint16 x = (SAT[i * 4 + 1] & 0x3FF);
 		uint16 no = (SAT[i * 4 + 2] >> 1) & 0x3FF;	// Todo, cg mode bit
 		uint16 flags = (SAT[i * 4 + 3]);
@@ -879,12 +869,9 @@ void VDC::FetchSpriteData(void)
 		uint32 height = sprite_height_tab[(flags >> 12) & 3];
 		uint32 width = sprite_width_tab[(flags >> 8) & 1];
 
-		if((int32)RCRCount >= y && (int32)RCRCount < (int32)(y + height))
 		{
 			bool second_half = 0;
-			uint32 y_offset = RCRCount - y;
-			if(y_offset > height)
-				continue;
+			uint32 y_offset = line_in_sprite;
 
 	breepbreep:
 
@@ -909,39 +896,35 @@ void VDC::FetchSpriteData(void)
 			if(second_half)
 				no |= 1;
 
-			SpriteList[active_sprites].flags = flags;
-
-			if(flags & SPRF_HFLIP && width == 32)
+			if((flags & SPRF_HFLIP) && width == 32)
 				no ^= 1;
-			SpriteList[active_sprites].x = x;
-			SpriteList[active_sprites].palette_index = palette_index;
 
-			if((MWR_cache & 0xC) == 4)
 			{
-				if(SAT[i * 4 + 2] & 1)
+				SPRLE *spr = &SpriteList[active_sprites];
+				const uint16 *pattern = &VRAM[no * 64 + (y_offset & 15)];
+
+				spr->x = x;
+				spr->flags = flags | (i ? 0 : SPRF_SPRITE0);
+				spr->palette_index = palette_index;
+
+				if((MWR_cache & 0xC) == 4)
 				{
-					SpriteList[active_sprites].pattern_data[0] = VRAM[no * 64 + (y_offset & 15) + 32];
-					SpriteList[active_sprites].pattern_data[1] = VRAM[no * 64 + (y_offset & 15) + 48];
-					SpriteList[active_sprites].pattern_data[2] = 0; 
-					SpriteList[active_sprites].pattern_data[3] = 0;
+					if(SAT[i * 4 + 2] & 1)
+						pattern += 32;
+
+					spr->pattern_data[0] = pattern[0];
+					spr->pattern_data[1] = pattern[16];
+					spr->pattern_data[2] = 0;
+					spr->pattern_data[3] = 0;
 				}
 				else
 				{
-					SpriteList[active_sprites].pattern_data[0] = VRAM[no * 64 + (y_offset & 15) ];
-					SpriteList[active_sprites].pattern_data[1] = VRAM[no * 64 + (y_offset & 15) + 16];
-					SpriteList[active_sprites].pattern_data[2] = 0;
-					SpriteList[active_sprites].pattern_data[3] = 0;
+					spr->pattern_data[0] = pattern[0];
+					spr->pattern_data[1] = pattern[16];
+					spr->pattern_data[2] = pattern[32];
+					spr->pattern_data[3] = pattern[48];
 				}
 			}
-			else
-			{
-				SpriteList[active_sprites].pattern_data[0] = VRAM[no * 64 + (y_offset & 15) ];
-				SpriteList[active_sprites].pattern_data[1] = VRAM[no * 64 + (y_offset & 15) + 16];
-				SpriteList[active_sprites].pattern_data[2] = VRAM[no * 64 + (y_offset & 15) + 32];
-				SpriteList[active_sprites].pattern_data[3] = VRAM[no * 64 + (y_offset & 15) + 48];
-			}
-
-			SpriteList[active_sprites].flags |= i ? 0 : SPRF_SPRITE0;
 
 			active_sprites++;
 
@@ -949,7 +932,7 @@ void VDC::FetchSpriteData(void)
 			{
 				second_half = 1;
 				x += 16;
-				y_offset = RCRCount - y;	// Fix the y offset so that sprites that are hflipped + vflipped display properly
+				y_offset = line_in_sprite;	// Fix the y offset so that sprites that are hflipped + vflipped display properly
 				goto breepbreep;
 			}
 		}
@@ -961,93 +944,110 @@ void VDC::FetchSpriteData(void)
 void VDC::DrawSprites(uint16 *target, int enabled)
 {
 	MDFN_ALIGN(16) uint16 sprite_line_buf[1024];
-
 	uint32 display_width, start, end;
+	int32 lo, hi;
+	int32 x;
+	int i;
+	const bool test_hit = active_sprites > 0 && (CR & 0x01) && (SpriteList[0].flags & SPRF_SPRITE0);
+
+	// With the layer hidden, only a possible sprite 0 collision matters.
+	if(active_sprites <= 0 || (!enabled && !test_hit))
+	{
+		active_sprites = 0;
+		return;
+	}
 
 	CalcWidthStartEnd(display_width, start, end);
 
-	for(unsigned int i = start; i < end; i++)
-		sprite_line_buf[i] = 0;
-
-	for(int i = (active_sprites - 1) ; i >= 0; i--)
+	// Clear and compose no more of the line than the sprites cover.
+	lo = end;
+	hi = start;
+	for(i = 0; i < active_sprites; i++)
 	{
-		int32 pos = SpriteList[i].x - 0x20 + start;
-		uint32 prio_or = 0;
+		const int32 pos = (int32)SpriteList[i].x - 0x20 + (int32)start;
 
-		if(SpriteList[i].flags & SPRF_PRIORITY) 
-			prio_or = 0x200;
+		if(lo > pos)
+			lo = pos;
+		if(hi < pos + 16)
+			hi = pos + 16;
+	}
+	if(lo < (int32)start)
+		lo = start;
+	if(hi > (int32)end)
+		hi = end;
+	if(lo < hi)
+		memset(&sprite_line_buf[lo], 0, (hi - lo) * sizeof(uint16));
 
-		if((SpriteList[i].flags & SPRF_SPRITE0) && (CR & 0x01))
+	for(i = active_sprites - 1; i >= 0; i--)
+	{
+		const SPRLE *spr = &SpriteList[i];
+		const int32 pos = (int32)spr->x - 0x20 + (int32)start;
+		const uint16 *pd = spr->pattern_data;
+		const uint16 attr = 0x100 | spr->palette_index | ((spr->flags & SPRF_PRIORITY) ? 0x200 : 0);
+		uint64 rows[2];
+		uint8 pix[16];
+		int32 first = 0;
+		int32 last = 16;
+		uint16 *dest;
+
+		if(!(pd[0] | pd[1] | pd[2] | pd[3]))
+			continue;
+
+		if(pos < (int32)start)
+			first = (int32)start - pos;
+		if(pos + 16 > (int32)end)
+			last = (int32)end - pos;
+		if(first >= last)
+			continue;
+
+		if(spr->flags & SPRF_HFLIP)
 		{
-			for(uint32 x = 0; x < 16; x++)
-			{
-				uint32 raw_pixel;
-				uint32 pi = SpriteList[i].palette_index;
-				uint32 rev_x = 15 - x;
-
-				if(SpriteList[i].flags & SPRF_HFLIP)
-					rev_x = x;
-
-				raw_pixel = (SpriteList[i].pattern_data[0] >> rev_x)  & 1;
-				raw_pixel |= ((SpriteList[i].pattern_data[1] >> rev_x) & 1) << 1;
-				raw_pixel |= ((SpriteList[i].pattern_data[2] >> rev_x) & 1) << 2;
-				raw_pixel |= ((SpriteList[i].pattern_data[3] >> rev_x) & 1) << 3;
-
-				if(raw_pixel)
-				{
-					pi |= 0x100;
-					uint32 tx = pos + x;
-
-					if(tx >= end) // Covers negative and overflowing the right side.
-						continue;
-
-					if(sprite_line_buf[tx] & 0xF)
-					{
-						status |= VDCS_CR;
-						IRQHook(true);
-					}
-					sprite_line_buf[tx] = pi | raw_pixel | prio_or;
-				}
-			}
-		} // End sprite hit loop
+			rows[0] = PLANES_TO_ROW(plane_lut_flip, pd[0] & 0xFF, pd[1] & 0xFF, pd[2] & 0xFF, pd[3] & 0xFF);
+			rows[1] = PLANES_TO_ROW(plane_lut_flip, pd[0] >> 8, pd[1] >> 8, pd[2] >> 8, pd[3] >> 8);
+		}
 		else
 		{
-			for(uint32 x = 0; x < 16; x++)
+			rows[0] = PLANES_TO_ROW(plane_lut, pd[0] >> 8, pd[1] >> 8, pd[2] >> 8, pd[3] >> 8);
+			rows[1] = PLANES_TO_ROW(plane_lut, pd[0] & 0xFF, pd[1] & 0xFF, pd[2] & 0xFF, pd[3] & 0xFF);
+		}
+		memcpy(pix, rows, 16);
+
+		if((spr->flags & SPRF_SPRITE0) && (CR & 0x01))
+		{
+			bool hit = false;
+
+			for(x = first; x < last; x++)
+				hit |= pix[x] && (sprite_line_buf[pos + x] & 0xF);
+
+			if(hit)
 			{
-				uint32 raw_pixel;
-				uint32 pi = SpriteList[i].palette_index;
-				uint32 rev_x = 15 - x;
-
-				if(SpriteList[i].flags & SPRF_HFLIP)
-					rev_x = x;
-
-				raw_pixel = (SpriteList[i].pattern_data[0] >> rev_x)  & 1;
-				raw_pixel |= ((SpriteList[i].pattern_data[1] >> rev_x) & 1) << 1;
-				raw_pixel |= ((SpriteList[i].pattern_data[2] >> rev_x) & 1) << 2;
-				raw_pixel |= ((SpriteList[i].pattern_data[3] >> rev_x) & 1) << 3;
-
-				if(raw_pixel)
-				{
-					pi |= 0x100;
-					uint32 tx = pos + x;
-
-					if(tx >= end) // Covers negative and overflowing the right side.
-						continue;
-					sprite_line_buf[tx] = pi | raw_pixel | prio_or;
-				}
+				status |= VDCS_CR;
+				IRQHook(true);
 			}
-		} // End non-sprite-hit loop
+		}
+
+		if(first == 0 && last == 16)
+		{
+			dest = &sprite_line_buf[pos];
+			for(x = 0; x < 16; x++)
+				dest[x] = pix[x] ? (uint16)(pix[x] | attr) : dest[x];
+		}
+		else
+		{
+			for(x = first; x < last; x++)
+				if(pix[x])
+					sprite_line_buf[pos + x] = pix[x] | attr;
+		}
 	}
 
 	if(enabled)
 	{
-		for(unsigned int x = start; x < end; x++)
+		for(x = lo; x < hi; x++)
 		{
-			if(sprite_line_buf[x] & 0x0F)
-			{
-				if(!(target[x] & 0x0F) || (sprite_line_buf[x] & 0x200))
-					target[x] = sprite_line_buf[x] & 0x1FF;
-			}
+			const uint16 spr = sprite_line_buf[x];
+			const uint16 bg = target[x];
+
+			target[x] = ((spr & 0x0F) && (!(bg & 0x0F) || (spr & 0x200))) ? (uint16)(spr & 0x1FF) : bg;
 		}
 	}
 	active_sprites = 0;
@@ -1474,6 +1474,8 @@ int32 VDC::Reset(void)
 
 VDC::VDC()
 {
+	InitPlaneLUT();
+
 	SetUnlimitedSprites(false);
 	SetVRAMSize(65536);
 	userle = ~0;
@@ -1650,7 +1652,8 @@ int VDC::StateAction(StateMem *sm, const unsigned load, const bool data_only, co
 		//
 		StateExtra(sl_packer, true);
 
-		for(int x = 0; x < VRAM_Size; x++)
+		// Bit 3 of the address picks the plane pair of the same row
+		for(int x = 0; x < VRAM_Size; x += (x & 7) == 7 ? 9 : 1)
 			FixTileCache(x);
 	}
   

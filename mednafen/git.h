@@ -125,15 +125,8 @@ typedef struct
 	bool VideoFormatChanged;
 
 	// Set by the system emulation code every frame, to denote the horizontal and vertical offsets of the image, and the size
-	// of the image.  If the emulated system sets the elements of LineWidths, then the horizontal offset(x) and width(w) of this structure
-	// are ignored while drawing the image.
+	// of the image.
 	MDFN_Rect DisplayRect;
-
-	// Pointer to an array of MDFN_Rect, number of elements = fb_height, set by the driver code.  Individual MDFN_Rect structs written
-	// to by system emulation code.  If the emulated system doesn't support multiple screen widths per frame, or if you handle
-	// such a situation by outputting at a constant width-per-frame that is the least-common-multiple of the screen widths, then
-	// you can ignore this.  If you do wish to use this, you must set all elements every frame.
-	int32_t *LineWidths;
 
 	// Pointer to an array of uint8, 3 * CustomPaletteEntries.
 	// CustomPalette must be NULL and CustomPaletteEntries mujst be 0 if no custom palette is specified/available;
@@ -143,7 +136,7 @@ typedef struct
 	// Set and used internally if driver-side code hasn't specified a non-NULL value for CustomPalette.  If driver side uses it, driver side should
 	// set VideoFormatChanged to true whenever the custom palette changes.
 	//
-	uint8 *CustomPalette;
+	const uint8 *CustomPalette;
 	uint32 CustomPaletteNumEntries;
 
 	// Set(optionally) by emulation code.  If InterlaceOn is true, then assume field height is 1/2 DisplayRect.h, and

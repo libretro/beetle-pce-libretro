@@ -49,18 +49,57 @@ static int check_pacing(void)
    return ok;
 }
 
-/* The debugger's running clock does not affect emulation */
-static void clear_clock(uint8_t *state, size_t size)
+/* Blanks a named field of a state */
+static void clear_field(uint8_t *state, size_t size, const char *name,
+      size_t bytes)
 {
-   static const char name[] = "PCE_TimestampBase";
-   size_t len               = sizeof(name) - 1;
+   size_t len = strlen(name);
    size_t i;
-   for (i = 0; i + len + 12 <= size; i++)
+   for (i = 0; i + len + 4 + bytes <= size; i++)
       if (!memcmp(state + i, name, len))
       {
-         memset(state + i + len + 4, 0, 8);
+         memset(state + i + len + 4, 0, bytes);
          return;
       }
+}
+
+/* Two frames in three are hidden: the others, the sound and the machine must
+ * not notice. The horizontal BG position is reloaded on every line. */
+static int check_hidden_frames(const char *path, const char *ext)
+{
+   uint8_t *end[2];
+   uint64_t video[2], audio[2];
+   size_t size = 0;
+   unsigned i, pass;
+   int ok      = 1;
+   int is_rom  = !strcmp(ext, "pce") || !strcmp(ext, "sgx");
+   for (pass = 0; pass < 2; pass++)
+   {
+      if (!start(path, is_rom ? rom : NULL, is_rom ? ROM_SIZE : 0, ext))
+         return 0;
+      video[pass] = 0;
+      for (i = 0; i < 151; i++)
+      {
+         hide_frames  = (int)pass;
+         hashes.video = 0;
+         core.run();
+         if (!(i % 3))
+            video[pass] = video[pass] * 31 + hashes.video;
+      }
+      hide_frames = 0;
+      audio[pass] = hashes.audio;
+      size        = core.serialize_size();
+      end[pass]   = (uint8_t*)calloc(1, size);
+      ok          = ok && core.serialize(end[pass], size);
+      clear_field(end[pass], size, "BG_XOffset", 4);
+      stop();
+   }
+   ok = ok && audio[0] == audio[1] && !memcmp(end[0], end[1], size);
+   if (!is_rom)
+      ok = ok && video[0] == video[1];
+   free(end[0]);
+   free(end[1]);
+   return ok;
 }
 
 /* Loading a state must lead to the state that followed it */
@@ -102,7 +141,8 @@ static int check_replay(const char *path, const char *ext)
          core.run();
       end[pass] = (uint8_t*)calloc(1, size);
       ok        = ok && core.serialize(end[pass], size);
-      clear_clock(end[pass], size);
+      /* the debugger's running clock */
+      clear_field(end[pass], size, "PCE_TimestampBase", 8);
    }
    ok = ok && !memcmp(end[0], end[1], size);
    free(end[0]);
@@ -192,6 +232,9 @@ static int run_checks(void)
    failed     += report("content loaded from a path", ok && same(&a, &b));
    remove(disc_bios);
 
+   failed += report("hidden frames",
+         check_hidden_frames("rom.pce", "pce"));
+
    build_rom(1, 1);
    failed += report("state replay, two VDCs",
          check_replay("rom.sgx", "sgx"));
@@ -206,6 +249,7 @@ static int run_checks(void)
          check_missing(disc_cue, "cue"));
    write_bios();
    failed += report("CD state replay", check_replay(disc_cue, "cue"));
+   failed += report("hidden CD frames", check_hidden_frames(disc_cue, "cue"));
    ok      = session(&a, disc_cue, "cue", 400);
    failed += report("cue/bin", ok);
    ok      = session(&b, disc_m3u, "m3u", 400);

@@ -48,6 +48,13 @@ typedef struct
 	bool RegReadDone;
 } VDC_SimulateResult;
 
+// Pixels lent by VDC::Run()
+typedef struct
+{
+	const uint16 *pixels;
+	uint16 fill;
+} VDC_Span;
+
 class VDC
 {
 public:
@@ -259,7 +266,7 @@ public:
 	void Write16(bool A, uint16 V);
 	uint16 Read16(bool A, bool peek = false);
 
-	int32 Run(int32 clocks, /*bool hs, bool vs,*/ uint16 *pixels, bool skip);
+	int32 Run(int32 clocks, uint16 *scratch, bool skip, VDC_Span *span);
 
 
 	void FixTileCache(uint16);
@@ -475,11 +482,7 @@ private:
 
 	uint16 VRAM[65536]; //VRAM_Size];
 
-	union
-	{
-		uint64 bg_tile_cache64[65536 / 16][8];			// Tile, y, x
-		uint8 bg_tile_cache[65536 / 16][8][8];
-	};
+	uint64 bg_tile_cache[65536 / 16][8];	// Tile, y; one pixel per byte, left to right in memory
 
 	uint16 DMAReadBuffer;
 	bool DMAReadWrite;

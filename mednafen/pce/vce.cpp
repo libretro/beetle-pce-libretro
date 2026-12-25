@@ -53,6 +53,7 @@ static int scanline_info_count;
 
 
 static const int vce_ratios[4] = { 4, 3, 2, 2 };
+static const uint32 vce_reciprocals[4] = { 16384, 21846, 32768, 32768 };	// 65536 / ratio, rounded up
 
 static int32 MDFN_FASTCALL NO_INLINE Sync(const int32 timestamp);
 
@@ -276,26 +277,25 @@ void VCE::Reset(const int32 timestamp)
 }
 
 /*
- Note:  If we're skipping the frame, don't write to the data behind the pXBuf, DisplayRect, and LineWidths
+ Note:  If we're skipping the frame, don't write to the data behind the pXBuf and DisplayRect
  pointers at all.  There's no need to, and HES playback depends on these structures being left alone; if they're not,
  there will be graphics distortion, and maybe memory corruption.
 */
 
-void VCE::StartFrame(MDFN_Surface *surface, MDFN_Rect *DisplayRect, int32 *LineWidths, int skip)
+void VCE::StartFrame(MDFN_Surface *surface, MDFN_Rect *DisplayRect, int skip)
 {
 	FrameDone      = false;
 
 	color_table_cache[0x200] = color_table_cache[0x300] = MAKECOLOR(0x00, 0xFE, 0x00, 0);
 
 
-	hires          = MDFN_GetSettingUI("pce.scaling") == 2;
-	scanline_start = MDFN_GetSettingUI("pce.slstart");
-	scanline_end   = MDFN_GetSettingUI("pce.slend");
+	hires          = setting_pce_scaling == 2;
+	scanline_start = setting_pce_initial_scanline;
+	scanline_end   = setting_pce_last_scanline;
 
 
 	if(!skip)
 	{
-		uint16_t y;
 		DisplayRect->x   = 0;
 		DisplayRect->w   = 1365;
 		DisplayRect->y   = 0 + 14;
@@ -304,19 +304,14 @@ void VCE::StartFrame(MDFN_Surface *surface, MDFN_Rect *DisplayRect, int32 *LineW
 		DisplayRect->y   = 14 + scanline_start;
 		DisplayRect->h   = scanline_end - scanline_start + 1;
 
-		for(y = 0; y < 263; y++)
-			LineWidths[y] = 0;
-
 		pitch32          = surface->pitch;
 		fb               = surface->pixels;
-		LW               = LineWidths;
 		scanline_out_ptr = &fb[(scanline % 263) * pitch32];
 	}
 	else
 	{
 		pitch32          = 0;
 		fb               = NULL;
-		LW               = NULL;
 		scanline_out_ptr = NULL;
 	}
 
@@ -332,28 +327,6 @@ bool VCE::RunPartial(void)
 
 	ws_counter = 0;
 	HuCPU.Run();
-
-	if(!skipframe)
-	{
-		uint16_t y;
-		// Worst-case fallback
-		int32 LW_Fix = 256;
-
-		for(y = 0; y < 263; y++)
-		{
-			if(LW[y])
-			{
-				LW_Fix = LW[y];
-				break;
-			}
-		}
-
-		for(y = 0; y < 263; y++)
-		{
-			if(!LW[y])
-				LW[y] = LW_Fix;
-		}
-	}
 
 	Update(HuCPU.Timestamp());
 
@@ -389,6 +362,187 @@ int32 INLINE VCE::CalcNextEvent(void)
 	return next_event;
 }
 
+// Writes "count" pixels of one line, "repeat" times each. "offset" starts
+// left of the visible area by wrapping around the 2048-pixel line.
+#define LINE_PIXELS	2048
+
+static INLINE void EmitPixels(bpp_t *line, uint32 offset, const bpp_t *clut, const uint16 *pixels, int32 count, const int32 repeat)
+{
+	while(count > 0)
+	{
+		bpp_t *out;
+		int32 i;
+		int32 run;
+
+		offset &= LINE_PIXELS - 1;
+		out     = line + offset;
+
+		if(repeat == 1)
+		{
+			run = LINE_PIXELS - offset;
+			if(run > count)
+				run = count;
+
+			for(i = 0; i < run; i++)
+				out[i] = clut[pixels[i] & 0x3FF];
+
+			offset += run;
+		}
+		else if((int32)(LINE_PIXELS - offset) >= count * repeat)
+		{
+			run = count;
+
+			for(i = 0; i < run; i++)
+			{
+				const bpp_t pix = clut[pixels[i] & 0x3FF];
+				int32 r;
+
+				for(r = 0; r < repeat; r++)
+					out[r] = pix;
+				out += repeat;
+			}
+
+			offset += run * repeat;
+		}
+		else	// Crosses the end of the line
+		{
+			const bpp_t pix = clut[pixels[0] & 0x3FF];
+
+			for(i = 0; i < repeat; i++)
+				line[(offset + i) & (LINE_PIXELS - 1)] = pix;
+
+			run     = 1;
+			offset += repeat;
+		}
+
+		pixels += run;
+		count  -= run;
+	}
+}
+
+static INLINE void EmitFill(bpp_t *line, uint32 offset, const bpp_t pix, int32 count)
+{
+	while(count > 0)
+	{
+		bpp_t *out;
+		int32 i;
+		int32 run;
+
+		offset &= LINE_PIXELS - 1;
+		out     = line + offset;
+		run     = LINE_PIXELS - offset;
+		if(run > count)
+			run = count;
+
+		for(i = 0; i < run; i++)
+			out[i] = pix;
+
+		offset += run;
+		count  -= run;
+	}
+}
+
+// HuC6202: picks between the two VDCs for every pixel. The window setting
+// holds for whole stretches of the line, so it is resolved per stretch.
+void VCE::MixVDCs(uint16 *out, const VDC_Span *spans, int32 count)
+{
+	static const uint8 prio_select[4] = { 1, 1, 0, 0 };
+	static const uint8 prio_shift[4] = { 4, 0, 4, 0 };
+	const uint16 *pixels[2];
+	int32 pos = 0;
+	unsigned chip;
+
+	for(chip = 0; chip < 2; chip++)
+	{
+		pixels[chip] = spans[chip].pixels;
+
+		if(!pixels[chip])
+		{
+			int32 i;
+			for(i = 0; i < count; i++)
+				pixel_buffer[chip][i] = spans[chip].fill;
+			pixels[chip] = pixel_buffer[chip];
+		}
+	}
+
+	while(pos < count)
+	{
+		const uint16 *a = pixels[0] + pos;
+		const uint16 *b = pixels[1] + pos;
+		uint16 *dest = out + pos;
+		int32 run = count - pos;
+		int in_window = 0;
+		int32 i;
+		uint8 pb;
+
+		for(chip = 0; chip < 2; chip++)
+		{
+			const int32 left = window_counter[chip] - 0x40;
+
+			if(left > 0)
+			{
+				in_window |= 1 << chip;
+				if(run > left)
+					run = left;
+			}
+		}
+
+		for(chip = 0; chip < 2; chip++)
+			if(in_window & (1 << chip))
+				window_counter[chip] -= run;
+
+		pb = (priority[prio_select[in_window]] >> prio_shift[in_window]) & 0xF;
+
+		switch(pb & 3)
+		{
+		case 0:
+			memset(dest, 0, run * sizeof(uint16));
+			break;
+
+		case 1:
+			// A transparent pixel falls through to the other, disabled chip
+			for(i = 0; i < run; i++)
+				dest[i] = (a[i] & 0xF) ? (a[i] & 0x1FF) : 0;
+			break;
+
+		case 2:
+			for(i = 0; i < run; i++)
+				dest[i] = b[i] & 0x1FF;
+			break;
+
+		case 3:
+			switch(pb >> 2)
+			{
+			default:
+				for(i = 0; i < run; i++)
+					dest[i] = ((a[i] & 0xF) ? a[i] : b[i]) & 0x1FF;
+				break;
+
+			/* Dai MakaiMura uses setting 1, and expects VDC #2 sprites in front of VDC #1 background, but
+				behind VDC #1's sprites.
+			*/
+			case 1:
+				for(i = 0; i < run; i++)
+				{
+					const bool behind = (b[i] & 0x100) && !(a[i] & 0x100) && (b[i] & 0xF);
+					dest[i] = ((a[i] & 0xF) && !behind ? a[i] : b[i]) & 0x1FF;
+				}
+				break;
+
+			case 2:
+				for(i = 0; i < run; i++)
+				{
+					const bool behind = (a[i] & 0x100) && !(b[i] & 0x100) && (b[i] & 0xF);
+					dest[i] = ((a[i] & 0xF) && !behind ? a[i] : b[i]) & 0x1FF;
+				}
+				break;
+			}
+			break;
+		}
+		pos += run;
+	}
+}
+
 template<bool TA_SuperGrafx, bool TA_AwesomeMode>
 void INLINE VCE::SyncSub(int32 clocks)
 {
@@ -411,8 +565,9 @@ void INLINE VCE::SyncSub(int32 clocks)
 		if(MDFN_UNLIKELY(chunk_clocks <= 0))
 			chunk_clocks = 1;
  
+		// Exact for the ratios in use up to 32767, and never more than 1365 + 3
 		clock_divider  += chunk_clocks;
-		div_clocks      = clock_divider / dot_clock_ratio;
+		div_clocks      = ((uint32)clock_divider * vce_reciprocals[dot_clock]) >> 16;
 		clock_divider  -= div_clocks * dot_clock_ratio;
 
 		child_event[0] -= div_clocks;
@@ -421,110 +576,30 @@ void INLINE VCE::SyncSub(int32 clocks)
 
 		if(div_clocks > 0)
 		{
-			bool skipline = false;
+			VDC_Span spans[2];
+			const bool skipline = skipframe || (scanline < 14 + scanline_start) || (scanline > 14 + scanline_end);
 
-			if((scanline < 14 + scanline_start) || (scanline > 14 + scanline_end))
-				skipline = true;
-
-			child_event[0] = vdc[0].Run(div_clocks, pixel_buffer[0], skipline);
+			child_event[0] = vdc[0].Run(div_clocks, pixel_buffer[0], skipline, &spans[0]);
 			if(TA_SuperGrafx)
-				child_event[1] = vdc[1].Run(div_clocks, pixel_buffer[1], skipline);
+				child_event[1] = vdc[1].Run(div_clocks, pixel_buffer[1], skipline, &spans[1]);
 
 			if(!skipline)
 			{
+				const int32 repeat = TA_AwesomeMode ? dot_clock_ratio : 1;
+
 				if(TA_SuperGrafx)
 				{
-					int32_t i;
-					for(i = 0; MDFN_LIKELY(i < div_clocks); i++)
-					{
-						static const int prio_select[4] = { 1, 1, 0, 0 };
-						static const int prio_shift[4] = { 4, 0, 4, 0 };
-						uint32 pix;
-						int in_window = 0;
-
-						if(window_counter[0] > 0x40)
-						{
-							in_window |= 1;
-							window_counter[0]--;
-						}
-
-						if(window_counter[1] > 0x40)
-						{
-							in_window |= 2;
-							window_counter[1]--;
-						}
-
-						uint8 pb = (priority[prio_select[in_window]] >> prio_shift[in_window]) & 0xF;
-						uint32 vdc2_pixel, vdc1_pixel;
-
-						vdc2_pixel = vdc1_pixel = 0;
-
-						if(pb & 1)
-							vdc1_pixel = pixel_buffer[0][i];
-						if(pb & 2)
-							vdc2_pixel = pixel_buffer[1][i];
-
-						/* Dai MakaiMura uses setting 1, and expects VDC #2 sprites in front of VDC #1 background, but
-							behind VDC #1's sprites.
-						*/
-						switch(pb >> 2)
-						{
-						case 1:
-							if((vdc2_pixel & 0x100) && !(vdc1_pixel & 0x100) && (vdc2_pixel & 0xF))
-								vdc1_pixel = 0; //amask;
-							break;
-						case 2:
-							if((vdc1_pixel & 0x100) && !(vdc2_pixel & 0x100) && (vdc2_pixel & 0xF))
-								vdc1_pixel = 0; //|= amask;
-							break;
-						}
-						pix = color_table_cache[((vdc1_pixel & 0xF) ? vdc1_pixel : vdc2_pixel) & 0x1FF];
-
-						if(TA_AwesomeMode)
-						{
-							int32_t s_i;
-							for(s_i = 0; s_i < dot_clock_ratio; s_i++)
-							{
-								scanline_out_ptr[pixel_offset & 2047] = pix;
-								pixel_offset++;
-							}
-						}
-						else
-						{
-							scanline_out_ptr[pixel_offset & 2047] = pix;
-							pixel_offset++;
-						}
-					}
+					MixVDCs(mix_buffer, spans, div_clocks);
+					spans[0].pixels = mix_buffer;
 				}
+
+				if(spans[0].pixels)
+					EmitPixels(scanline_out_ptr, pixel_offset, color_table_cache, spans[0].pixels, div_clocks, repeat);
 				else
-				{
-					if(TA_AwesomeMode)
-					{
-						int32_t i;
-						for(i = 0; MDFN_LIKELY(i < div_clocks); i++)
-						{
-							int32_t si;
-							for(si = 0; si < dot_clock_ratio; si++)
-							{
-								uint32 pix = color_table_cache[pixel_buffer[0][i] & 0x3FF];
-						
-								scanline_out_ptr[pixel_offset & 2047] = pix;
-								pixel_offset++;
-							}
-						}
-					}
-					else
-					{
-						int32_t i;
-						for(i = 0; MDFN_LIKELY(i < div_clocks); i++)
-						{
-							uint32 pix = color_table_cache[pixel_buffer[0][i] & 0x3FF];
-							scanline_out_ptr[pixel_offset & 2047] = pix;
-							pixel_offset++;
-						}
-					}
-				}
-			}	// end if(!skipframe)
+					EmitFill(scanline_out_ptr, pixel_offset, color_table_cache[spans[0].fill & 0x3FF], div_clocks * repeat);
+
+				pixel_offset += div_clocks * repeat;
+			}
 		} // end if(div_clocks > 0)
 
 		clocks -= chunk_clocks;
@@ -540,7 +615,7 @@ void INLINE VCE::SyncSub(int32 clocks)
 			}
 			else
 			{
-				if(sgfx)
+				if(TA_SuperGrafx)
 				{
 					int add = 8 + ((dot_clock == 1) ? 38 : 24);
 					window_counter[0] = winwidths[0] + add;
@@ -573,12 +648,7 @@ void INLINE VCE::SyncSub(int32 clocks)
 						{ 8 + 24,      8 + 38,      8 + 96,      8 + 96 },
 						{ 8 + 24 - 12, 8 + 38 - 16, 8 + 96 - 24, 8 + 96 - 24 },
 					};
-					static const int w_cows[2][4] = {
-						{ 256,      341,      512,      512 },
-						{ 256 + 24, 341 + 32, 512 + 48, 512 + 48 },
-					};
-
-					int rect_x, rect_w;
+					int rect_x;
 
 					if(TA_AwesomeMode)
 					{
@@ -588,22 +658,16 @@ void INLINE VCE::SyncSub(int32 clocks)
 							rect_x = 136;
 						else
 							rect_x = 128;
-						rect_w = 1024;
 
 						if(ShowHorizOS)
-						{
 							rect_x -= 48;
-							rect_w += 96;
-						}
 					}
 					else
 					{
 						rect_x = x_offsets[ShowHorizOS][dot_clock]; 
-						rect_w = w_cows[ShowHorizOS][dot_clock];
 					}
 
 					pixel_offset = (0 - rect_x) & 2047;
-					LW[scanline % 263] = rect_w;
 				}
 			}
 			hblank_counter = hblank ? 237 : 1128;
@@ -688,7 +752,7 @@ void VCE::SetCDEvent(const int32 cycles)
 
 void VCE::FixPCache(int entry)
 {
-	const uint32* csl = surf_clut[bw];
+	const bpp_t* csl = surf_clut[bw];
 
 	if(!(entry & 0xFF))
 	{
@@ -1036,7 +1100,7 @@ int VCE::StateAction(StateMem *sm, const unsigned load, const bool data_only)
 void VCE::EndFrame(MDFN_Rect *DisplayRect)
 {
 	bool scale_hires = hires;
-	bool scale_lores = MDFN_GetSettingUI("pce.scaling") == 1;
+	bool scale_lores = setting_pce_scaling == 1;
 
 	write_scanline_info();
 
@@ -1081,7 +1145,7 @@ void VCE::EndFrame(MDFN_Rect *DisplayRect)
 			int start_y = scanline_info[lcv].line;
 			int end_y = scanline_info[lcv + 1].line;
 
-			for(int line = end_y - start_y - 1; line >= 0; line--)
+			for(int line = skipframe ? -1 : end_y - start_y - 1; line >= 0; line--)
 			{
 				bpp_t* line_ptr = &fb[(start_y + line) * pitch32];
 
@@ -1135,7 +1199,7 @@ void VCE::EndFrame(MDFN_Rect *DisplayRect)
 
 	vce_resolution.width = width;
 
-	if(MDFN_GetSettingB("pce.crop_h_overscan"))
+	if(setting_pce_crop_h_overscan)
 	{
 		static const int horiz_start[] = { 16, 40, 80 };
 		static const int horiz_width[] = { 256, 320, 512 };

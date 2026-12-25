@@ -546,7 +546,7 @@ void Emulate(EmulateSpecStruct *espec)
 	if(espec->SoundFormatChanged)
 		SetSoundRate(espec->SoundRate);
 
-	vce->StartFrame(espec->surface, &espec->DisplayRect, espec->LineWidths, espec->skip);
+	vce->StartFrame(espec->surface, &espec->DisplayRect, espec->skip);
 
 	bool rp_rv;
 	bool start_frame = true;
@@ -557,7 +557,6 @@ void Emulate(EmulateSpecStruct *espec)
 
 		INPUT_Frame(start_frame);
 
-		//vce->RunFrame(espec->surface, &espec->DisplayRect, espec->LineWidths, IsHES ? 1 : espec->skip);
 		do
 		{
 			rp_rv = vce->RunPartial();

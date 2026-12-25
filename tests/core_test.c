@@ -76,6 +76,7 @@ static unsigned opt_count;
 static int hashing        = 1;
 static int no_ext_info;
 static int offer_vfs;
+static int hide_frames;
 static unsigned vfs_opens;
 static int frontend_persistent;
 static int use_bitmasks   = 1;
@@ -213,6 +214,12 @@ static bool RETRO_CALLCONV environment(unsigned cmd, void *data)
          return use_bitmasks ? true : false;
       case RETRO_ENVIRONMENT_SET_MESSAGE:
          messages++;
+         return true;
+      case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
+         if (!hide_frames)
+            return false;
+         if (data)
+            *(int*)data = (video_calls % 3) ? 2 : 3;
          return true;
       case RETRO_ENVIRONMENT_GET_GAME_INFO_EXT:
          if (no_ext_info)

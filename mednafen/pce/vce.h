@@ -19,6 +19,7 @@
 #define __MDFN_PCE_VCE_H
 
 #include "huc6280.h"
+#include <mednafen/video.h>
 #include <mednafen/hw_video/huc6270/vdc.h>
 
 typedef struct
@@ -54,7 +55,7 @@ public:
 
 	void SetPixelFormat(const uint8* CustomColorMap, const uint32 CustomColorMapLen);
 
-	void StartFrame(MDFN_Surface *surface, MDFN_Rect *DisplayRect, int32 *LineWidths, int skip);
+	void StartFrame(MDFN_Surface *surface, MDFN_Rect *DisplayRect, int skip);
 	bool RunPartial(void);
 	void EndFrame(MDFN_Rect *DisplayRect);
 
@@ -99,6 +100,8 @@ private:
 	template<bool TA_SuperGrafx, bool TA_AwesomeMode>
 	void SyncSub(int32 clocks);
 
+	void MixVDCs(uint16 *out, const VDC_Span *spans, int32 count);
+
 	void FixPCache(int entry);
 	void SetVCECR(uint8 V);
 	
@@ -116,7 +119,6 @@ private:
 	bool sgfx;
 
 	bool skipframe;
-	int32 *LW;
 	unsigned chip_count;	// = 1 when sgfx is false, = 2 when sgfx is true
 
 	int32 clock_divider;
@@ -155,10 +157,11 @@ private:
 	//
 	//
 	uint16 ctaddress;
-	uint32 color_table_cache[0x200 * 2];	// * 2 for user layer disabling stuff.
-	uint16 pixel_buffer[2][2048];			// Internal temporary pixel buffers.
+	bpp_t color_table_cache[0x200 * 2];	// * 2 for user layer disabling stuff.
+	uint16 pixel_buffer[2][2048];		// Only for pixels a VDC could not lend.
+	uint16 mix_buffer[2048];			// SuperGrafx only.
 	uint16 color_table[0x200];
-	uint32 surf_clut[2][512];
+	bpp_t surf_clut[2][512];
 
 	VDC vdc[2];
 };
