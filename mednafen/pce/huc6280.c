@@ -150,16 +150,6 @@ static void run_events(HuC6280_t *cpu)
    calc_next_event(cpu);
 }
 
-void HuC6280_StealCycles(int count)
-{
-   HuCPU.timestamp_frac += count * HuCPU.cycle_cost;
-   HuCPU.timestamp      += HuCPU.timestamp_frac / HuCPU.overclock_rate;
-   HuCPU.timestamp_frac %= HuCPU.overclock_rate;
-
-   if ((int32_t)(HuCPU.next_event_ts - HuCPU.timestamp) <= 0)
-      run_events(&HuCPU);
-}
-
 void HuC6280_SetEvent(int32_t cycles)
 {
    HuCPU.next_user_event_ts = HuCPU.timestamp + cycles;
@@ -1183,6 +1173,21 @@ leave:
    cpu->Y              = Y;
    cpu->S              = S;
    cpu->P              = PACK_P();
+}
+
+void HuC6280_StealCycles(int count)
+{
+   if (MDFN_LIKELY(HuCPU.overclock_rate == 1))
+      HuCPU.timestamp      += count * HuCPU.cycle_cost;
+   else
+   {
+      HuCPU.timestamp_frac += count * HuCPU.cycle_cost;
+      HuCPU.timestamp      += HuCPU.timestamp_frac / HuCPU.overclock_rate;
+      HuCPU.timestamp_frac %= HuCPU.overclock_rate;
+   }
+
+   if ((int32_t)(HuCPU.next_event_ts - HuCPU.timestamp) <= 0)
+      run_events(&HuCPU);
 }
 
 void HuC6280_Init(void)

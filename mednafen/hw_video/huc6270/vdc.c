@@ -514,20 +514,13 @@ void VDC_VSync(vdc_t *vdc, bool vb)
    }
 }
 
-int32_t VDC_QuietTime(const vdc_t *vdc)
+/* The dots there are at least until the next line starts in the chip, or until
+ * the line is shown */
+static int32_t time_to_line(const vdc_t *vdc, bool shown)
 {
-   int32_t time      = vdc->HPhaseCounter;
-   int32_t hdw       = vdc->HDW_cache;
-   const bool in_vdw = vdc->VPhase == VPHASE_VDW;
+   int32_t time = vdc->HPhaseCounter;
+   int32_t hdw  = vdc->HDW_cache;
 
-   /* The end of a transfer can interrupt. One may also be about to start. */
-   if (     vdc->DMARunning
-         || vdc->sat_dma_counter > 0
-         || (vdc->NeedSATDMATest && !in_vdw)
-         || dma_starts(vdc))
-      return VDC_NextEvent(vdc);
-
-   /* Up to where the line is shown */
    switch (vdc->HPhase)
    {
       case HPHASE_HDW_FINAL:
@@ -559,14 +552,40 @@ int32_t VDC_QuietTime(const vdc_t *vdc)
          return time;
    }
 
-   /* The vertical blank starts there, and the sprites are drawn. */
-   if (in_vdw ? (!vdc->burst_mode && (vdc->CR & 0x01))
-         : (vdc->NeedVBIRQTest && (vdc->CR & 0x08)))
+   if (shown)
       return time;
 
-   /* And up to the start of the next line */
    hdw = (hdw + 1) * 8 - CYCLES_RCR_TO_END;
    return (hdw > 0) ? time + hdw : time;
+}
+
+/* Whether there is a transfer, or one may be about to start */
+static bool in_transfer(const vdc_t *vdc)
+{
+   return vdc->DMARunning
+      || vdc->sat_dma_counter > 0
+      || (vdc->NeedSATDMATest && vdc->VPhase != VPHASE_VDW)
+      || dma_starts(vdc);
+}
+
+int32_t VDC_QuietTime(const vdc_t *vdc)
+{
+   /* The end of it can interrupt. */
+   if (in_transfer(vdc))
+      return VDC_NextEvent(vdc);
+
+   /* So can the start of the vertical blank, and the sprites as they are drawn */
+   return time_to_line(vdc, (vdc->VPhase == VPHASE_VDW)
+         ? (!vdc->burst_mode && (vdc->CR & 0x01))
+         : (vdc->NeedVBIRQTest && (vdc->CR & 0x08)));
+}
+
+int32_t VDC_VRAMTime(const vdc_t *vdc)
+{
+   if (vdc->mystery_counter > 0 || vdc->mystery_phase || in_transfer(vdc))
+      return 0;
+
+   return time_to_line(vdc, vdc->VPhase == VPHASE_VDW && !vdc->burst_mode);
 }
 
 static void draw_bg(vdc_t *vdc, uint16_t *target)
@@ -819,6 +838,18 @@ static int32_t run_accesses(vdc_t *vdc, int32_t clocks)
    if (chunk > clocks)
       chunk = clocks;
 
+   /* First, as these hold back whatever waits for VRAM. */
+   if (vdc->NeedSATDMATest && vdc->VPhase != VPHASE_VDW)
+      test_sat_dma(vdc);
+
+   if (vdc->DMAPending && vdc->burst_mode)
+   {
+      vdc->DMAPending        = false;
+      vdc->DMARunning        = true;
+      vdc->DMAReadWrite      = false;
+      vdc->VDMA_CycleCounter = 0;
+   }
+
    if (vdc->mystery_counter > 0)
    {
       if (chunk > vdc->mystery_counter)
@@ -840,17 +871,6 @@ static int32_t run_accesses(vdc_t *vdc, int32_t clocks)
       vdc->sprite_cg_fetch_counter -= chunk;
       if (vdc->sprite_cg_fetch_counter <= 0)
          commit_pending(vdc);
-   }
-
-   if (vdc->NeedSATDMATest && vdc->VPhase != VPHASE_VDW)
-      test_sat_dma(vdc);
-
-   if (vdc->DMAPending && vdc->burst_mode)
-   {
-      vdc->DMAPending        = false;
-      vdc->DMARunning        = true;
-      vdc->DMAReadWrite      = false;
-      vdc->VDMA_CycleCounter = 0;
    }
 
    if (vdc->sat_dma_counter > 0)
@@ -962,6 +982,35 @@ static void start_read(vdc_t *vdc)
    vdc->pending_read_addr = vdc->MARR;
    vdc->MARR             += vram_inc_tab[(vdc->CR >> 11) & 0x3];
    commit_pending(vdc);
+}
+
+bool VDC_ReadNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free)
+{
+   /* The status only changes where the CPU stops, but for STATUS_BSY. */
+   if (vdc->pending_read || vdc->pending_write)
+      return true;
+
+   return (A & 0x3) == 0x3 && vdc->select == 0x02 && !vram_free;
+}
+
+bool VDC_WriteNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free)
+{
+   if (!(A & 0x2))
+      return false;
+
+   switch (vdc->select)
+   {
+      case 0x00:
+         return false;
+
+      case 0x01:
+      case 0x02:
+         /* The lower half waits for the upper one. */
+         return (A & 0x1)
+            && (!vram_free || vdc->pending_read || vdc->pending_write);
+   }
+
+   return true;
 }
 
 uint8_t VDC_Read(vdc_t *vdc, uint32_t A)

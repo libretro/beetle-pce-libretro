@@ -74,6 +74,7 @@ static struct
 static struct
 {
    int32_t last_ts;
+   uint32_t vram_ts[2];         /* Until then, each VDC leaves VRAM alone */
    int32_t cd_event;
    int32_t hblank_counter;
    int32_t vblank_counter;
@@ -424,6 +425,12 @@ static void skip_windows(int32_t count)
    }
 }
 
+static bool in_picture(void)
+{
+   return vce.scanline >= 14 + vce.scanline_start
+      && vce.scanline <= 14 + vce.scanline_end;
+}
+
 static void run_dots(int32_t dots)
 {
    VDC_Span spans[2][VDC_MAX_SPANS];
@@ -431,8 +438,7 @@ static void run_dots(int32_t dots)
    const int32_t repeat = vce.hires ? vce.dot_clock_ratio : 1;
    /* The part left of the picture is behind the end of the line before. */
    const int32_t x      = vce.pixel_offset - LINE_PIXELS;
-   const bool on_line   = vce.scanline >= 14 + vce.scanline_start
-      && vce.scanline <= 14 + vce.scanline_end;
+   const bool on_line   = in_picture();
    bpp_t *out;
    int32_t room;
 
@@ -625,7 +631,9 @@ bool VCE_RunPartial(void)
 
 void VCE_ResetTS(int32_t ts_base)
 {
-   vce.last_ts = ts_base;
+   vce.last_ts    = ts_base;
+   vce.vram_ts[0] = ts_base;
+   vce.vram_ts[1] = ts_base;
 }
 
 /* This does not sync, so that cd_event and the event of the CPU count from
@@ -722,8 +730,6 @@ uint8_t VCE_Read(uint32_t A)
 {
    uint8_t ret = 0xFF;
 
-   sync_to(HuCPU.timestamp);
-
    switch (A & 0x7)
    {
       case 4:
@@ -736,27 +742,40 @@ uint8_t VCE_Read(uint32_t A)
          break;
    }
 
-   HuC6280_SetEvent(calc_next_irq());
-
    return ret;
+}
+
+static void write_color(uint16_t color)
+{
+   uint16_t *entry = &vce.color_table[vce.ctaddress];
+
+   if (*entry == color)
+      return;
+
+   /* The pixels up to here have the old one. */
+   if (     HuCPU.timestamp - vce.last_ts >= (uint32_t)vce.hblank_counter
+         || (!vce.skipframe && in_picture()))
+      sync_to(HuCPU.timestamp);
+
+   *entry = color;
+   fix_color(vce.ctaddress);
 }
 
 void VCE_Write(uint32_t A, uint8_t V)
 {
-   uint16_t *color;
-
-   sync_to(HuCPU.timestamp);
-
-   color = &vce.color_table[vce.ctaddress];
-
    switch (A & 0x7)
    {
       case 0:
+         sync_to(HuCPU.timestamp);
+
          /* FIXME: This is wrong. A total fix requires to change what
           * clock_divider means. */
          if ((V & 0x3) != vce.dot_clock)
             vce.clock_divider = 0;
          set_cr(V);
+         vce.vram_ts[0]       = vce.last_ts;
+         vce.vram_ts[1]       = vce.last_ts;
+         HuC6280_SetEvent(calc_next_irq());
          break;
 
       case 2:
@@ -768,89 +787,129 @@ void VCE_Write(uint32_t A, uint8_t V)
          break;
 
       case 4:
-         *color = (*color & 0x100) | V;
-         fix_color(vce.ctaddress);
+         write_color((vce.color_table[vce.ctaddress] & 0x100) | V);
          break;
 
       case 5:
-         *color = (*color & 0x0FF) | ((V & 1) << 8);
-         fix_color(vce.ctaddress);
+         write_color((vce.color_table[vce.ctaddress] & 0x0FF) | ((V & 1) << 8));
          vce.ctaddress = (vce.ctaddress + 1) & 0x1FF;
          break;
    }
+}
 
-   HuC6280_SetEvent(calc_next_irq());
+static bool vram_free(unsigned chip)
+{
+   return (int32_t)(vce.vram_ts[chip] - HuCPU.timestamp) > 0;
+}
+
+/* It may have changed what comes next, or have waited until something ended. */
+static void after_access(unsigned chip)
+{
+   int32_t time = VDC_VRAMTime(&VDC[chip]) * vce.dot_clock_ratio
+      - vce.clock_divider;
+
+   if (time > vce.hblank_counter)
+      time = vce.hblank_counter;
+   if (time > vce.vblank_counter)
+      time = vce.vblank_counter;
+
+   vce.vram_ts[chip] = vce.last_ts + time;
+
+   /* A wait that took too long ends after the last sync. */
+   HuC6280_SetEvent(calc_next_irq() - (int32_t)(HuCPU.timestamp - vce.last_ts));
 }
 
 uint8_t VCE_ReadVDC(uint32_t A)
 {
-   uint8_t ret = 0;
+   uint8_t ret;
+   unsigned chip = 0;
 
-   sync_to(HuCPU.timestamp);
-
-   if (!vce.sgfx)
-      ret = VDC_Read(&VDC[0], A);
-   else if (A & 0x8)
+   if (vce.sgfx)
    {
       switch (A & 0x1F)
       {
-         case 0x8: ret = vce.priority[0];       break;
-         case 0x9: ret = vce.priority[1];       break;
-         case 0xA: ret = vce.winwidths[0];      break;
-         case 0xB: ret = vce.winwidths[0] >> 8; break;
-         case 0xC: ret = vce.winwidths[1];      break;
-         case 0xD: ret = vce.winwidths[1] >> 8; break;
+         case 0x8: return vce.priority[0];
+         case 0x9: return vce.priority[1];
+         case 0xA: return vce.winwidths[0];
+         case 0xB: return vce.winwidths[0] >> 8;
+         case 0xC: return vce.winwidths[1];
+         case 0xD: return vce.winwidths[1] >> 8;
       }
-   }
-   else
-      ret = VDC_Read(&VDC[(A >> 4) & 1], A);
 
-   HuC6280_SetEvent(calc_next_irq());
+      if (A & 0x8)
+         return 0;
+
+      chip = (A >> 4) & 1;
+   }
+
+   if (!VDC_ReadNeedsSync(&VDC[chip], A, vram_free(chip)))
+      ret = VDC_Read(&VDC[chip], A);
+   else
+   {
+      sync_to(HuCPU.timestamp);
+      ret = VDC_Read(&VDC[chip], A);
+      after_access(chip);
+   }
 
    return ret;
 }
 
-void VCE_WriteVDC(uint32_t A, uint8_t V)
+static void write_vpc(uint32_t A, uint8_t V)
 {
+   const unsigned window = (A >> 2) & 1;
+
    sync_to(HuCPU.timestamp);
 
-   if (!vce.sgfx)
-      VDC_Write(&VDC[0], A, V);
-   else
+   switch (A & 0x1F)
+   {
+      case 0x8:
+      case 0x9:
+         vce.priority[A & 1]   = V;
+         break;
+
+      case 0xA:
+      case 0xC:
+         vce.winwidths[window] = (vce.winwidths[window] & 0x300) | V;
+         break;
+
+      case 0xB:
+      case 0xD:
+         vce.winwidths[window] = (vce.winwidths[window] & 0x0FF)
+            | ((V & 3) << 8);
+         break;
+
+      case 0xE:
+         vce.st_mode           = V & 1;
+         break;
+   }
+}
+
+void VCE_WriteVDC(uint32_t A, uint8_t V)
+{
+   unsigned chip = 0;
+
+   if (vce.sgfx)
    {
       if (A >> 31)
          A |= vce.st_mode << 4;
 
-      switch (A & 0x1F)
+      if (A & 0x8)
       {
-         case 0x8:
-         case 0x9:
-            vce.priority[A & 1] = V;
-            break;
-
-         case 0xA:
-         case 0xC:
-            vce.winwidths[(A >> 2) & 1] = (vce.winwidths[(A >> 2) & 1] & 0x300) | V;
-            break;
-
-         case 0xB:
-         case 0xD:
-            vce.winwidths[(A >> 2) & 1] = (vce.winwidths[(A >> 2) & 1] & 0x0FF)
-               | ((V & 3) << 8);
-            break;
-
-         case 0xE:
-            vce.st_mode = V & 1;
-            break;
-
-         default:
-            if (!(A & 0x8))
-               VDC_Write(&VDC[(A >> 4) & 1], A, V);
-            break;
+         write_vpc(A, V);
+         return;
       }
+
+      chip = (A >> 4) & 1;
    }
 
-   HuC6280_SetEvent(calc_next_irq());
+   if (!VDC_WriteNeedsSync(&VDC[chip], A, vram_free(chip)))
+      VDC_Write(&VDC[chip], A, V);
+   else
+   {
+      sync_to(HuCPU.timestamp);
+      VDC_Write(&VDC[chip], A, V);
+      after_access(chip);
+   }
 }
 
 void VCE_SetVDCUnlimitedSprites(bool nospritelimit)
@@ -885,6 +944,8 @@ void VCE_Reset(void)
    unsigned i;
 
    vce.last_ts           = 0;
+   vce.vram_ts[0]        = 0;
+   vce.vram_ts[1]        = 0;
    vce.pixel_offset      = LINE_PIXELS;
    vce.clock_divider     = 0;
    vce.ws_counter        = 0;
@@ -988,6 +1049,9 @@ int VCE_StateAction(StateMem *sm, int load, int data_only)
       vce.window_counter[1] = clamp(vce.window_counter[1], 0, 4096);
       if (vce.cd_event < 1)
          vce.cd_event       = 1;
+
+      vce.vram_ts[0]        = vce.last_ts;
+      vce.vram_ts[1]        = vce.last_ts;
 
       set_cr(vce.CR);
       vce.clock_divider     = (uint32_t)vce.clock_divider % vce.dot_clock_ratio;
