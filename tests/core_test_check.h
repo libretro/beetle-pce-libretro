@@ -418,6 +418,243 @@ static int check_cd_map(void)
    return ok;
 }
 
+/* What the program finds on the first port, with the device set before the
+ * game is loaded: all that a mouse moved by, and the buttons */
+static int check_port(unsigned device, unsigned moved, unsigned buttons)
+{
+   const uint8_t *ram;
+   size_t loop;
+   int ok;
+
+   tiny_begin();
+   tiny_op(0xa9, 0xff);
+   tiny_op(0x53, 0x01);             /* tam #$01 */
+   loop = tiny_pos;
+   tiny_op(0xa9, 0x01);
+   tiny_op(0x8d, 0x1000);
+   tiny_op(0xa9, 0x03);
+   tiny_op(0x8d, 0x1000);
+   tiny_op(0xa9, 0x01);
+   tiny_op(0x8d, 0x1000);
+   tiny_op(0xad, 0x1000);
+   tiny_op(0x29, 0x0f);
+   tiny_op(0x05, 0x10);
+   tiny_op(0x85, 0x10);
+   tiny_op(0xa9, 0x00);
+   tiny_op(0x8d, 0x1000);
+   tiny_op(0xad, 0x1000);
+   tiny_op(0x29, 0x0f);
+   tiny_op(0x85, 0x11);
+   tiny_loop(loop);
+
+   early_port   = (int)device;
+   steady_mouse = 1;
+   input_mask   = 0;
+   ok           = start("tiny.pce", tiny, BANK, "pce");
+   if (ok)
+   {
+      core.run();
+      core.run();
+      core.run();
+      ram = (const uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+      ok  = ram[0x10] == moved && ram[0x11] == buttons;
+      stop();
+   }
+   early_port   = -1;
+   steady_mouse = 0;
+   input_mask   = 0xffff;
+   return ok;
+}
+
+/* A state never outgrows what serialize_size() said, whatever is in use */
+static int check_state_size(void)
+{
+   uint8_t *ram, *before, *after;
+   size_t loop, size, len;
+   int ok;
+
+   tiny_begin();
+   tiny_op(0xa9, 0x40);
+   tiny_op(0x53, 0x04);             /* tam #$04 */
+   loop = tiny_pos;
+   tiny_op(0xa5, 0x20);
+   tiny_op(0xf0, 9);                /* beq */
+   tiny_op(0xa9, 0x5a);
+   tiny_op(0x8d, 0x4000);
+   tiny_op(0xa9, 0x00);
+   tiny_op(0x85, 0x20);
+   tiny_op(0xad, 0x4000);
+   tiny_op(0x85, 0x21);
+   tiny_loop(loop);
+   write_file(disc_bios, tiny, BANK);
+
+   if (!start(disc_cue, NULL, 0, "cue"))
+      return 0;
+   size   = core.serialize_size();
+   before = (uint8_t*)malloc(size);
+   after  = (uint8_t*)malloc(size);
+   ram    = (uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   core.run();
+   memset(before, 0xff, size);
+   ok     = core.serialize(before, size) && ram[0x21] == 0;
+   for (len = before[20] | (before[21] << 8) | ((size_t)before[22] << 16);
+         len < size; len++)
+      ok  = ok && !before[len];
+
+   /* The Arcade Card gets used */
+   ram[0x20] = 1;
+   core.run();
+   core.set_controller_port_device(0, RETRO_DEVICE_MOUSE);
+   ok     = ok && ram[0x21] == 0x5a && core.serialize_size() == size
+      && core.serialize(after, size);
+   core.set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
+
+   ok     = ok && core.unserialize(before, size);
+   core.run();
+   ok     = ok && ram[0x21] == 0;
+   core.set_controller_port_device(0, RETRO_DEVICE_MOUSE);
+   ok     = ok && core.unserialize(after, size);
+   core.run();
+   ok     = ok && ram[0x21] == 0x5a;
+   free(before);
+   free(after);
+   stop();
+   return ok;
+}
+
+static int is_image(unsigned index, const char *path, const char *label)
+{
+   char s[700];
+   return drive.get_image_path(index, s, sizeof(s)) && !strcmp(s, path)
+      && drive.get_image_label(index, s, sizeof(s)) && !strcmp(s, label);
+}
+
+static int swap_disc(unsigned index)
+{
+   int ok = drive.set_eject_state(true) && drive.get_eject_state();
+   core.run();
+   core.run();
+   ok     = ok && drive.set_image_index(index)
+      && drive.get_image_index() == index;
+   return ok && drive.set_eject_state(false) && !drive.get_eject_state();
+}
+
+static int check_disc_swap(void)
+{
+   hashes_t a, b;
+   unsigned i;
+   int ok = 1;
+
+   for (i = 0; i < 2; i++)
+   {
+      if (!start(disc_set, NULL, 0, "m3u"))
+         return 0;
+      run_frames(60);
+      ok = ok && drive.get_num_images() == 3 && !drive.get_eject_state()
+         && drive.get_image_index() == 0 && !drive.set_image_index(1);
+      ok = ok && swap_disc(i);
+      run_frames(300);
+      *(i ? &b : &a) = hashes;
+      stop();
+   }
+   /* The program sees what is on the other disc */
+   return ok && a.video && a.audio != b.audio && a.state != b.state;
+}
+
+static int check_disc_list(void)
+{
+   struct retro_game_info info;
+   char gone[700];
+   int ok;
+
+   memset(&info, 0, sizeof(info));
+   sprintf(gone, "%s%sgone.cue", sys_dir, DIR_SEP);
+   if (!start(disc_set, NULL, 0, "m3u"))
+      return 0;
+   run_frames(5);
+   ok        = is_image(0, disc_cue, "disc")
+      && is_image(1, disc_two_cue, "Second one") && is_image(2, gone, "gone")
+      && !drive.get_image_path(3, gone, sizeof(gone));
+
+   /* A disc that cannot be opened leaves the one that is in */
+   ok        = ok && drive.set_eject_state(true)
+      && !drive.set_image_index(2) && drive.get_image_index() == 0
+      && drive.set_image_index(1);
+
+   /* Take out the ones around it */
+   ok        = ok && drive.replace_image_index(2, NULL)
+      && drive.replace_image_index(0, NULL) && drive.get_num_images() == 1
+      && drive.get_image_index() == 0 && is_image(0, disc_two_cue, "Second one");
+
+   /* Add one */
+   info.path = disc_chd;
+   ok        = ok && drive.add_image_index() && drive.get_num_images() == 2
+      && !drive.set_image_index(1) && drive.replace_image_index(1, &info)
+      && drive.set_eject_state(false)
+      && !drive.replace_image_index(1, NULL);
+   run_frames(20);
+   ok        = ok && swap_disc(1) && is_image(1, disc_chd, "disc");
+   run_frames(20);
+
+   /* The one that is in goes, and another takes its place */
+   info.path = disc_two_cue;
+   ok        = ok && drive.set_eject_state(true)
+      && drive.replace_image_index(1, &info) && drive.get_image_index() == 1
+      && drive.replace_image_index(1, NULL) && drive.get_image_index() == 1
+      && drive.get_num_images() == 1 && drive.set_eject_state(false);
+   run_frames(60);
+   ok        = ok && swap_disc(0);
+   run_frames(20);
+   stop();
+
+   /* Nothing is left of it */
+   if (!start(disc_cue, NULL, 0, "cue"))
+      return 0;
+   ok        = ok && drive.get_num_images() == 1
+      && drive.get_image_index() == 0 && !drive.get_eject_state();
+   drive.set_eject_state(true);
+   stop();
+
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   ok        = ok && !drive.get_num_images() && !drive.get_eject_state()
+      && !drive.set_eject_state(true) && !drive.add_image_index();
+   stop();
+
+   /* A frontend with the first version of the interface */
+   drive_version = 0;
+   ok            = ok && start(disc_set, NULL, 0, "m3u");
+   drive_version = 1;
+   if (!ok)
+      return 0;
+   ok = !drive.get_image_path && drive.get_num_images() == 3 && swap_disc(1);
+   stop();
+   return ok;
+}
+
+static int check_first_disc(void)
+{
+   hashes_t one, two, set;
+   int ok      = session(&one, disc_cue, "cue", 200)
+      && session(&two, disc_two_cue, "cue", 200) && !same(&one, &two);
+
+   first_index = 1;
+   first_image = disc_two_cue;
+   ok          = ok && session(&set, disc_set, "m3u", 200)
+      && same(&set, &two);
+   /* Only if it is still in that place, and there */
+   first_image = disc_cue;
+   ok          = ok && session(&set, disc_set, "m3u", 200)
+      && same(&set, &one);
+   first_index = 7;
+   ok          = ok && session(&set, disc_set, "m3u", 200)
+      && same(&set, &one);
+   first_image = NULL;
+   ok          = ok && session(&set, disc_set, "m3u", 200)
+      && same(&set, &one);
+   return ok;
+}
+
 static int check_missing(const char *path, const char *ext)
 {
    if (!start(path, NULL, 0, ext))
@@ -479,6 +716,10 @@ static int run_checks(void)
    failed += report("battery RAM of the Tsushin Booster",
          check_battery_ram());
    failed += report("McGenjin cartridge", check_mcgenjin());
+   failed += report("mouse, plugged in before the game",
+         check_port(RETRO_DEVICE_MOUSE, 0x0f, 0x0e));
+   failed += report("empty port",
+         check_port(RETRO_DEVICE_NONE, 0x0f, 0x0f));
 
    build_bios(1);
    write_disc(1);
@@ -488,6 +729,13 @@ static int run_checks(void)
    failed += report("CD state replay", check_replay(disc_cue, "cue"));
    failed += report("hidden CD frames", check_hidden_frames(disc_cue, "cue"));
    failed += report("CD memory map", check_cd_map());
+   failed += report("state size with the Arcade Card", check_state_size());
+   build_bios(1);
+   write_bios();
+   write_set();
+   failed += report("disc swap", check_disc_swap());
+   failed += report("disc list", check_disc_list());
+   failed += report("disc to start with", check_first_disc());
    ok      = session(&a, disc_cue, "cue", 400);
    failed += report("cue/bin", ok);
    ok      = session(&b, disc_m3u, "m3u", 400);

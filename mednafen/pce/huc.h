@@ -24,6 +24,9 @@ void HuC_ResetTS(int32 ts_base);
 
 int HuC_StateAction(StateMem *sm, const unsigned load, const bool data_only);
 
+// How much larger the state can get than it is now
+size_t HuC_StateGrowth(void);
+
 void HuC_Power(void);
 
 // What the game keeps when it is switched off

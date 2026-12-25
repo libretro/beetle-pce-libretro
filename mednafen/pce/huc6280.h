@@ -90,7 +90,6 @@ public:
 
 	void StealCycle(void);
 	void StealCycles(const int count);
-	void StealMasterCycles(const int count);
 
 	void NO_INLINE SetEvent(const int32 cycles)
 	{

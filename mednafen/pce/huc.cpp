@@ -475,6 +475,11 @@ int HuC_StateAction(StateMem *sm, const unsigned load, const bool data_only)
 	return ret;
 }
 
+size_t HuC_StateGrowth(void)
+{
+	return arcade_card ? arcade_card->StateGrowth() : 0;
+}
+
 uint8 *HuC_GetBatteryRAM(size_t *size)
 {
 	if(mcg)

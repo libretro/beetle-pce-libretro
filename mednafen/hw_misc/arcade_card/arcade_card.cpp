@@ -273,8 +273,14 @@ int ArcadeCard::StateAction(StateMem *sm, int load, int data_only)
   SFEND
  };
 
+ const bool WasUsed = ACRAMUsed;
+
  if(!MDFNSS_StateAction(sm, load, data_only, ACUsedRegs, "ArcadeCardUsed", false))
   return(0);
+
+ // An unused RAM is not in the state, but it was all zero.
+ if(load && WasUsed && !ACRAMUsed)
+  memset(ACRAM, 0, sizeof(ACRAM));
 
  SFORMAT ACStateRegs[] =
  {
@@ -302,36 +308,7 @@ int ArcadeCard::StateAction(StateMem *sm, int load, int data_only)
  return(ret);
 }
 
-
-void ArcadeCard::PeekRAM(uint32 Address, uint32 Length, uint8 *Buffer)
+size_t ArcadeCard::StateGrowth(void)
 {
- while(Length--)
- {
-  Address &= (1 << 21) - 1;
-
-  *Buffer = ACRAM[Address];
-
-  Address++;
-  Buffer++;
- }
+ return(ACRAMUsed ? 0 : MDFNSS_FieldSize("ACRAM", sizeof(ACRAM)));
 }
-
-void ArcadeCard::PokeRAM(uint32 Address, uint32 Length, const uint8 *Buffer)
-{
- uint8 used = 0;
-
- while(Length--)
- {
-  Address &= (1 << 21) - 1;
-
-  ACRAM[Address] = *Buffer;
-  used |= ACRAM[Address];
-
-  Address++;
-  Buffer++;
- }
-
- if(used)
-  ACRAMUsed = true;
-}
-

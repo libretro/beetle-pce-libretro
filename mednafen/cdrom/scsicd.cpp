@@ -303,11 +303,6 @@ void SCSICD_SetRST(bool set)
  SetkingRST(set);
 }
 
-void SCSICD_SetATN(bool set)
-{
- SetkingATN(set);
-}
-
 static void GenSubQFromSubPW(void)
 {
  uint8_t SubQBuf[0xC];

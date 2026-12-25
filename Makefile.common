@@ -110,8 +110,10 @@ ifeq ($(HAVE_CHD), 1)
 endif
 
 SOURCES_C += \
+	$(CDROM_DIR)/disc_list.c \
 	$(CDROM_DIR)/sector_lec.c \
 	$(CDROM_DIR)/vorbis_file.c \
+	$(LIBRETRO_COMM_DIR)/formats/m3u/rm3u.c \
 	$(LIBRETRO_COMM_DIR)/formats/vorbis/rvorbis.c
 
 ifneq ($(HAVE_GRIFFIN), 1)

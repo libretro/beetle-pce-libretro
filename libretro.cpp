@@ -1,6 +1,8 @@
 #include <stdarg.h>
 
 #include <retro_miscellaneous.h>
+#include <compat/strl.h>
+#include <formats/rm3u.h>
 #include <streams/file_stream.h>
 #include <string/stdstring.h>
 #include <encodings/crc32.h>
@@ -20,6 +22,7 @@
 #include "mednafen/pce/cheats.h"
 #include "mednafen/cdrom/cdromif.h"
 #include "mednafen/cdrom/CDUtility.h"
+#include "mednafen/cdrom/disc_list.h"
 
 #ifdef _MSC_VER
 #include "mednafen/msvc_compat.h"
@@ -569,205 +572,231 @@ static const uint8_t composite_palette[] = {
 	255, 255, 255
 };
 
-static int curindent  = 0;
-static uint8 lastchar = 0;
+/* The disc in the drive is the only one that is open */
+#define NO_DISC (~0u)
+static CDIF *disc;
+static unsigned disc_index = NO_DISC;
+static bool disc_ejected;
 
-static void MDFN_indent(int indent)
+/* What the frontend wants to start with */
+static unsigned initial_index;
+static std::string initial_path;
+
+static void close_disc(void)
 {
-   curindent += indent;
+   delete disc;
+   disc = NULL;
 }
 
-#ifdef DEBUG
-static void MDFN_printf(const char *format, ...)
+static void unload_discs(void)
 {
-   va_list ap;
-   char *temp;
-   char *format_temp;
-   unsigned int x, newlen;
-   size_t len            = strlen(format);
-   // First, determine how large our format_temp buffer needs to be.
-   uint8 lastchar_backup = lastchar; // Save lastchar!
+   close_disc();
+   disc_list_clear();
+   disc_index    = NO_DISC;
+   disc_ejected  = false;
+   initial_index = 0;
+   initial_path.clear();
+}
 
-   va_start(ap,format);
+static CDIF *open_disc(unsigned index)
+{
+   CDIF *cdif       = NULL;
+   const char *path = disc_list_path(index);
 
-   for(newlen=x=0;x < len;x++)
+   if (path && !(cdif = CDIF_Open(path, cdimagecache)))
+      log_cb(RETRO_LOG_ERROR, "Error opening CD: %s\n", path);
+   return cdif;
+}
+
+static void log_tracks(void)
+{
+   TOC toc;
+   int32 track;
+
+   disc->ReadTOC(&toc);
+
+   log_cb(RETRO_LOG_DEBUG, "CD %u layout:\n", disc_index + 1);
+   for (track = toc.first_track; track <= toc.last_track; track++)
+      log_cb(RETRO_LOG_DEBUG, " Track %2d, LBA: %6d  %s\n", (int)track,
+            (int)toc.tracks[track].lba,
+            (toc.tracks[track].control & 0x4) ? "DATA" : "AUDIO");
+   log_cb(RETRO_LOG_DEBUG, " Leadout: %6d\n", (int)toc.tracks[100].lba);
+}
+
+/* Disc control interface */
+
+static bool RETRO_CALLCONV disc_set_eject_state(bool ejected)
+{
+   if (!PCE_IsCD)
+      return false;
+   if (ejected != disc_ejected)
    {
-      if(lastchar == '\n' && format[x] != '\n')
-      {
-         int y;
-         for(y=0;y<curindent;y++)
-            newlen++;
-      }
-      newlen++;
-      lastchar = format[x];
+      PCE_SetDisc(ejected, ejected ? NULL : disc);
+      disc_ejected = ejected;
    }
+   return true;
+}
 
-   // Length + NULL character, duh
-   format_temp = (char *)malloc(newlen + 1);
-   // Now, construct our format_temp string
-   lastchar    = lastchar_backup; // Restore lastchar
+static bool RETRO_CALLCONV disc_get_eject_state(void)
+{
+   return disc_ejected;
+}
 
-   for(newlen=x=0;x < len;x++)
+static unsigned RETRO_CALLCONV disc_get_num_images(void)
+{
+   return disc_list_count();
+}
+
+static unsigned RETRO_CALLCONV disc_get_image_index(void)
+{
+   return disc_index < disc_list_count() ? disc_index : disc_list_count();
+}
+
+/* One that cannot be opened leaves the drive as it is */
+static bool RETRO_CALLCONV disc_set_image_index(unsigned index)
+{
+   CDIF *cdif = NULL;
+
+   if (!disc_ejected)
+      return false;
+
+   if (index >= disc_list_count())
+      index = NO_DISC;
+   else if (index == disc_index && disc)
+      return true;
+   else if (!(cdif = open_disc(index)))
+      return false;
+
+   close_disc();
+   disc       = cdif;
+   disc_index = index;
+   if (disc)
+      log_tracks();
+   return true;
+}
+
+static bool RETRO_CALLCONV disc_replace_image_index(unsigned index,
+      const struct retro_game_info *info)
+{
+   if (!disc_ejected || index >= disc_list_count())
+      return false;
+
+   if (!info)
+      disc_list_remove(index);
+   else if (!info->path || rm3u_is_m3u(info->path)
+         || !disc_list_replace(index, info->path))
+      return false;
+
+   if (index == disc_index)
    {
-      if(lastchar == '\n' && format[x] != '\n')
-      {
-         int y;
-         for(y=0;y<curindent;y++)
-            format_temp[newlen++] = ' ';
-      }
-      format_temp[newlen++] = format[x];
-      lastchar = format[x];
+      /* This one is gone from the drive as well */
+      close_disc();
+      disc_index = NO_DISC;
+      if (info)
+         return disc_set_image_index(index);
    }
-
-   format_temp[newlen] = 0;
-
-   temp = (char*)malloc(4096 * sizeof(char));
-   vsnprintf(temp, 4096, format_temp, ap);
-   free(format_temp);
-
-   if (log_cb)
-      log_cb(RETRO_LOG_INFO, "%s\n", temp);
-   free(temp);
-
-   va_end(ap);
-}
-#endif
-
-static void ReadM3U(std::vector<std::string> &file_list, std::string path, unsigned depth = 0)
-{
-   std::string dir_path;
-   char linebuf[2048];
-   RFILE *fp = filestream_open(path.c_str(), RETRO_VFS_FILE_ACCESS_READ,
-         RETRO_VFS_FILE_ACCESS_HINT_NONE);
-
-   if (!fp)
-      return;
-
-   MDFN_GetFilePathComponents(path, &dir_path);
-
-   while(filestream_gets(fp, linebuf, sizeof(linebuf)) != NULL)
-   {
-      std::string efp;
-
-      if(linebuf[0] == '#')
-         continue;
-      string_trim_whitespace_right(linebuf);
-      if(linebuf[0] == 0)
-         continue;
-
-      efp = MDFN_EvalFIP(dir_path, std::string(linebuf));
-
-      if(efp.size() >= 4 && efp.substr(efp.size() - 4) == ".m3u")
-      {
-         if(efp == path)
-         {
-            log_cb(RETRO_LOG_ERROR, "M3U at \"%s\" references self.\n", efp.c_str());
-            goto end;
-         }
-
-         if(depth == 99)
-         {
-            log_cb(RETRO_LOG_ERROR, "M3U load recursion too deep!\n");
-            goto end;
-         }
-
-         ReadM3U(file_list, efp, depth + 1);
-      }
-      else
-         file_list.push_back(efp);
-   }
-
-end:
-   filestream_close(fp);
+   else if (!info && disc_index != NO_DISC && index < disc_index)
+      disc_index--;
+   return true;
 }
 
-static std::vector<CDIF *> CDInterfaces;   // FIXME: Cleanup on error out.
-// TODO: LoadCommon()
-
-static void CloseCDInterfaces(void)
+static bool RETRO_CALLCONV disc_add_image_index(void)
 {
-   for(unsigned i = 0; i < CDInterfaces.size(); i++)
-      delete CDInterfaces[i];
-
-   CDInterfaces.clear();
+   return PCE_IsCD && disc_list_add();
 }
 
-static bool MDFNI_LoadCD(const char *path, const char *ext)
+static bool RETRO_CALLCONV disc_set_initial_image(unsigned index,
+      const char *path)
 {
-   bool ret = false;
+   if (!path || !*path)
+      return false;
+   initial_index = index;
+   initial_path  = path;
+   return true;
+}
 
-   if (!path || !ext)
+static bool RETRO_CALLCONV disc_get_image_path(unsigned index, char *s,
+      size_t len)
+{
+   const char *path = disc_list_path(index);
+
+   if (!path || !s || !len)
+      return false;
+   return strlcpy(s, path, len) < len;
+}
+
+static bool RETRO_CALLCONV disc_get_image_label(unsigned index, char *s,
+      size_t len)
+{
+   return s && disc_list_label(index, s, len);
+}
+
+static void set_disc_control(retro_environment_t cb)
+{
+   unsigned version = 0;
+   static const struct retro_disk_control_callback basic = {
+      disc_set_eject_state,
+      disc_get_eject_state,
+      disc_get_image_index,
+      disc_set_image_index,
+      disc_get_num_images,
+      disc_replace_image_index,
+      disc_add_image_index
+   };
+   static const struct retro_disk_control_ext_callback ext = {
+      disc_set_eject_state,
+      disc_get_eject_state,
+      disc_get_image_index,
+      disc_set_image_index,
+      disc_get_num_images,
+      disc_replace_image_index,
+      disc_add_image_index,
+      disc_set_initial_image,
+      disc_get_image_path,
+      disc_get_image_label
+   };
+
+   if (cb(RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION, &version)
+         && version >= 1)
+      cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE, (void*)&ext);
+   else
+      cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, (void*)&basic);
+}
+
+static bool MDFNI_LoadCD(const char *path)
+{
+   const char *initial;
+
+   if (!path)
    {
       log_cb(RETRO_LOG_ERROR, "Error opening CD - invalid path\n");
       return false;
    }
 
-   if (!strcasecmp(ext, "m3u"))
+   if (!disc_list_load(path))
    {
-      std::vector<std::string> file_list;
-
-      ReadM3U(file_list, path);
-
-      ret = !file_list.empty();
-
-      for(unsigned i = 0; ret && i < file_list.size(); i++)
-      {
-         CDIF *cdif = CDIF_Open(file_list[i].c_str(), cdimagecache);
-
-         if (cdif)
-            CDInterfaces.push_back(cdif);
-         else
-            ret = false;
-      }
-   }
-   else
-   {
-      CDIF *cdif = CDIF_Open(path, cdimagecache);
-
-      if (cdif)
-      {
-         ret = true;
-         CDInterfaces.push_back(cdif);
-      }
-   }
-
-   if (!ret)
-   {
-      log_cb(RETRO_LOG_ERROR, "Error opening CD.\n");
-      CloseCDInterfaces();
+      log_cb(RETRO_LOG_ERROR, "Error opening CD: %s\n", path);
+      unload_discs();
       return false;
    }
 
-#ifdef DEBUG
-   /* Print out a track list for all discs. */
-   MDFN_indent(1);
-   for(unsigned i = 0; i < CDInterfaces.size(); i++)
+   /* The playlist may have changed since */
+   initial    = disc_list_path(initial_index);
+   disc_index = initial && initial_path == initial ? initial_index : 0;
+
+   if (!(disc = open_disc(disc_index)) && disc_index)
+      disc    = open_disc(disc_index = 0);
+
+   if (disc)
    {
-      TOC toc;
-
-      CDInterfaces[i]->ReadTOC(&toc);
-
-      MDFN_printf("CD %d Layout:", i + 1);
-      MDFN_indent(1);
-
-      for(int32 track = toc.first_track; track <= toc.last_track; track++)
-      {
-         MDFN_printf("Track %2d, LBA: %6d  %s", track, toc.tracks[track].lba, (toc.tracks[track].control & 0x4) ? "DATA" : "AUDIO");
-      }
-
-      MDFN_printf("Leadout: %6d", toc.tracks[100].lba);
-      MDFN_indent(-1);
-   }
-#endif
-
-   if(!(PCE_LoadCD(&CDInterfaces)))
-   {
+      log_tracks();
+      if (PCE_LoadCD(disc))
+         return true;
       PCE_CloseGame();
-      CloseCDInterfaces();
-      return false;
    }
 
-   return true;
+   unload_discs();
+   return false;
 }
 
 static bool MDFNI_LoadGame(const char *path, const char *ext,
@@ -783,7 +812,7 @@ static bool MDFNI_LoadGame(const char *path, const char *ext,
        !strcasecmp(ext, "chd") ||
        !strcasecmp(ext, "toc") ||
        !strcasecmp(ext, "m3u")))
-      return MDFNI_LoadCD(path, ext);
+      return MDFNI_LoadCD(path);
 
    /* Check whether we already have a valid
     * data buffer */
@@ -828,6 +857,9 @@ static retro_environment_t environ_cb;
 static retro_input_poll_t input_poll_cb;
 static retro_input_state_t input_state_cb;
 static double last_sound_rate = 0.0;
+static size_t state_size;
+
+static size_t measure_state(void);
 
 static bool libretro_supports_option_categories = false;
 static bool libretro_supports_bitmasks = false;
@@ -843,6 +875,8 @@ static void check_system_specs(void)
    unsigned level = 5;
    environ_cb(RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL, &level);
 }
+
+#define MAX_PLAYERS 5
 
 /* LED interface */
 enum
@@ -928,6 +962,10 @@ void retro_init(void)
    setting_pce_last_scanline = 242;
 
    check_system_specs();
+   set_disc_control(environ_cb);
+
+   for (unsigned i = 0; i < MAX_PLAYERS; i++)
+      retro_set_controller_port_device(i, RETRO_DEVICE_JOYPAD);
 
    libretro_supports_bitmasks = false;
    if (environ_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL))
@@ -944,12 +982,12 @@ bool retro_load_game_special(unsigned, const struct retro_game_info *, size_t)
    return false;
 }
 
-#define MAX_PLAYERS 5
 #define MAX_BUTTONS 15
-static uint8_t input_buf[MAX_PLAYERS][2] = {{0}};
-static unsigned int input_type[MAX_PLAYERS] = {0};
+/* As the devices take it: two bytes of buttons, or for a mouse how far it
+ * went on each axis and then its buttons. Little endian. */
+static uint8_t input_buf[MAX_PLAYERS][5];
+static unsigned input_type[MAX_PLAYERS];
 
-static int16_t mousedata[MAX_PLAYERS][3] = {{0}};
 static float mouse_sensitivity = 1.0f;
 static bool disable_softreset = false;
 static bool up_down_allowed = false;
@@ -1511,11 +1549,8 @@ bool retro_load_game(const struct retro_game_info *info)
       }
    }
 
-   // Possible endian bug ...
-   for (unsigned i = 0; i < MAX_PLAYERS; i++)
-      PCEINPUT_SetInput(i, "gamepad", &input_buf[i][0]);
-
    set_memory_map();
+   state_size = measure_state();
 
    pce_led_state[RETRO_LED_POWER] = 1;
    palette_valid = false;
@@ -1529,7 +1564,7 @@ void retro_unload_game(void)
 
    PCE_CloseGame();
 
-   CloseCDInterfaces();
+   unload_discs();
 }
 
 static void update_input(void)
@@ -1653,13 +1688,13 @@ static void update_input(void)
 
       else if (input_type[j] == RETRO_DEVICE_MOUSE)
       {
-         int16_t mouse_buttons = 0;
+         uint8_t mouse_buttons = 0;
 
          float _x = input_state_cb(j, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
          float _y = input_state_cb(j, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y);
 
-         mousedata[j][0] = (int)roundf(_x * mouse_sensitivity);
-         mousedata[j][1] = (int)roundf(_y * mouse_sensitivity);
+         MDFN_en16lsb(&input_buf[j][0], (int)roundf(_x * mouse_sensitivity));
+         MDFN_en16lsb(&input_buf[j][2], (int)roundf(_y * mouse_sensitivity));
 
          if (input_state_cb(j, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT))
             mouse_buttons |= (1 << 0); // left mouse button
@@ -1671,7 +1706,7 @@ static void update_input(void)
             input_state_cb(j, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_MIDDLE))
             mouse_buttons |= (1 << 3); // start
 
-         mousedata[j][2] = mouse_buttons;
+         input_buf[j][4] = mouse_buttons;
       }
    }
 }
@@ -1909,13 +1944,10 @@ void retro_deinit()
    libretro_supports_bitmasks = false;
    video_width = 0;
    video_height = 0;
-   curindent = 0;
-   lastchar = 0;
    last_sound_rate = 0.0;
    failed_init = false;
 
    memset(input_buf, 0, sizeof(input_buf));
-   memset(mousedata, 0, sizeof(mousedata));
    memset(avpad6_enable, 0, sizeof(avpad6_enable));
    memset(avpad6_toggle_down, 0, sizeof(avpad6_toggle_down));
    memset(turbo_enable, 0, sizeof(turbo_enable));
@@ -1935,21 +1967,22 @@ unsigned retro_api_version(void)
 
 void retro_set_controller_port_device(unsigned in_port, unsigned device)
 {
-   if (in_port < MAX_PLAYERS)
-   {
-      input_type[in_port] = device;
+   const char *type = "gamepad";
 
-      switch(device)
-      {
-         case RETRO_DEVICE_JOYPAD:
-            PCEINPUT_SetInput(in_port, "gamepad", &input_buf[in_port][0]);
-            break;
+   if (in_port >= MAX_PLAYERS)
+      return;
 
-         case RETRO_DEVICE_MOUSE:
-            PCEINPUT_SetInput(in_port, "mouse", (uint8_t *) &mousedata[in_port][0]);
-            break;
-      }
-   }
+   device &= RETRO_DEVICE_MASK;
+   if (device == RETRO_DEVICE_NONE)
+      type   = "none";
+   else if (device == RETRO_DEVICE_MOUSE)
+      type   = "mouse";
+   else
+      device = RETRO_DEVICE_JOYPAD;
+
+   input_type[in_port] = device;
+   memset(input_buf[in_port], 0, sizeof(input_buf[in_port]));
+   PCEINPUT_SetInput(in_port, type, input_buf[in_port]);
 }
 
 void retro_set_environment(retro_environment_t cb)
@@ -2041,35 +2074,29 @@ void retro_set_video_refresh(retro_video_refresh_t cb)
    video_cb = cb;
 }
 
-size_t retro_serialize_size(void)
+/* Has to hold from the first call to the last, so it is the most that the
+ * state can come to, and the rest of a smaller one is zero. */
+static size_t measure_state(void)
 {
+   /* Plugging in other controllers */
+   const size_t ports = MAX_PLAYERS * 256;
    StateMem st;
-   size_t serialize_size;
 
-   st.data           = NULL;
-   st.loc            = 0;
-   st.len            = 0;
-   st.capacity       = 0;
-
+   memset(&st, 0, sizeof(st));
    if (!MDFNSS_SaveSM(&st, 0, 0, NULL, NULL, NULL))
       return 0;
+   return st.len + HuC_StateGrowth() + ports;
+}
 
-   serialize_size = st.len;
-
-   int runahead = -1;
-   if(environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &runahead))
-   {
-      // future expanding size
-      if(runahead & 4)
-         serialize_size += 0x280000;
-   }
-
-   return serialize_size;
+size_t retro_serialize_size(void)
+{
+   return state_size;
 }
 
 bool retro_serialize(void *data, size_t size)
 {
    StateMem st;
+   int av_enable = 0;
 
    st.data           = (uint8_t*)data;
    st.loc            = 0;
@@ -2085,6 +2112,11 @@ bool retro_serialize(void *data, size_t size)
          log_cb(RETRO_LOG_WARN, "Save state size has increased\n");
       return false;
    }
+
+   /* A state that only ever comes back here is not compared to others */
+   if (     !environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable)
+         || !(av_enable & RETRO_AV_ENABLE_FAST_SAVESTATES))
+      memset((uint8_t*)data + st.len, 0, size - st.len);
 
    return true;
 }

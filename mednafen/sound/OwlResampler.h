@@ -38,7 +38,6 @@ class OwlBuffer
 
  void ZeroLeftover(void);
 
- void StateAction(StateMem* sm, const unsigned load, const bool data_only, const char* sname_prefix, const unsigned scount);
 
  private:
 

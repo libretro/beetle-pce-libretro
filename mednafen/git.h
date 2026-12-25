@@ -8,95 +8,6 @@
 #include "state.h"
 #include "video.h"
 
-enum
-{
- MDFN_ROTATE0 = 0,
- MDFN_ROTATE90,
- MDFN_ROTATE180,
- MDFN_ROTATE270
-};
-
-typedef enum
-{
- IDIT_BUTTON,		// 1-bit
- IDIT_BUTTON_CAN_RAPID, // 1-bit
- IDIT_BUTTON_BYTE, // 8-bits, Button as a byte instead of a bit.
- IDIT_X_AXIS,	   // (mouse) 32-bits, signed, fixed-point: 1.15.16 - in-screen/window range: [0.0, nominal_width)
- IDIT_Y_AXIS,	   // (mouse) 32-bits, signed, fixed-point: 1.15.16 - in-screen/window range: [0.0, nominal_height)
- IDIT_X_AXIS_REL,  // (mouse) 32-bits, signed
- IDIT_Y_AXIS_REL,  // (mouse) 32-bits, signed
- IDIT_BYTE_SPECIAL,
- IDIT_BUTTON_ANALOG, // 32-bits, 0 - 32767
- IDIT_RUMBLE,	// 32-bits, lower 8 bits are weak rumble(0-255), next 8 bits are strong rumble(0-255), 0=no rumble, 255=max rumble.  Somewhat subjective, too...
-		// May extend to 16-bit each in the future.
-		// It's also rather a special case of game module->driver code communication.
-} InputDeviceInputType;
-
-typedef struct
-{
-	const char *SettingName;	// No spaces, shouldbe all a-z0-9 and _. Definitely no ~!
-	const char *Name;
-	/*const InputDeviceInputVB VirtButton;*/
-        const int ConfigOrder;          // Configuration order during in-game config process, -1 for no config.
-	const InputDeviceInputType Type;
-	const char *ExcludeName;	// SettingName of a button that can't be pressed at the same time as this button
-					// due to physical limitations.
-
-	const char *RotateName[3];	// 90, 180, 270
-	//const char *Rotate180Name;
-	//const char *Rotate270Name;
-} InputDeviceInputInfoStruct;
-
-typedef struct
-{
- const char *ShortName;
- const char *FullName;
- const char *Description;
-
- //struct InputPortInfoStruct *PortExpanderDeviceInfo;
- const void *PortExpanderDeviceInfo;	// DON'T USE, IT'S NOT IMPLEMENTED PROPERLY CURRENTLY.
- int NumInputs; // Usually just the number of buttons....OR if PortExpanderDeviceInfo is non-NULL, it's the number of input
-		// ports this port expander device provides.
- const InputDeviceInputInfoStruct *IDII;
-} InputDeviceInfoStruct;
-
-typedef struct
-{
- const char *ShortName;
- const char *FullName;
- int NumTypes; // Number of unique input devices available for this input port
- InputDeviceInfoStruct *DeviceInfo;
- const char *DefaultDevice;	// Default device for this port.
-} InputPortInfoStruct;
-
-typedef struct
-{
- int InputPorts;
- const InputPortInfoStruct *Types;
-} InputInfoStruct;
-
-struct MemoryPatch;
-
-struct CheatFormatStruct
-{
- const char *FullName;		//"Game Genie", "GameShark", "Pro Action Catplay", etc.
- const char *Description;	// Whatever?
-
- bool (*DecodeCheat)(const std::string& cheat_string, MemoryPatch* patch);	// *patch should be left as initialized by MemoryPatch::MemoryPatch(), unless this is the
-										// second(or third or whatever) part of a multipart cheat.
-										//
-										// Will throw an std::exception(or derivative) on format error.
-										//
-										// Will return true if this is part of a multipart cheat.
-};
-
-struct CheatFormatInfoStruct
-{
- unsigned NumFormats;
-
- CheatFormatStruct *Formats;
-};
-
 // Miscellaneous system/simple commands(power, reset, dip switch toggles, coin insert, etc.)
 // (for DoSimpleCommand() )
 enum
@@ -104,14 +15,6 @@ enum
  MDFN_MSC_RESET = 0x01,
  MDFN_MSC_POWER = 0x02,
 
- MDFN_MSC_INSERT_DISK	= 0x30,
- MDFN_MSC_EJECT_DISK 	= 0x31,
-
- // This command should select the next disk or disk side in the set and use MDFN_DispMessage() to show which disk is selected.
- // (If it's only allowed while a disk is ejected, or not, is emulation module specific.
- MDFN_MSC_SELECT_DISK	= 0x32,
-
- MDFN_MSC__LAST = 0x3F	// WARNING: Increasing(or having the enum'd value of a command greater than this :b) this will necessitate a change to the netplay protocol.
 };
 
 typedef struct
@@ -190,18 +93,6 @@ typedef struct
 
 } EmulateSpecStruct;
 
-typedef enum
-{
- MODPRIO_INTERNAL_EXTRA_LOW = 0,	// For "cdplay" module, mostly.
-
- MODPRIO_INTERNAL_LOW = 10,
- MODPRIO_EXTERNAL_LOW = 20,
- MODPRIO_INTERNAL_HIGH = 30,
- MODPRIO_EXTERNAL_HIGH = 40
-} ModPrio;
-
-class CDIF;
-
 // Source: http://graphics.stanford.edu/~seander/bithacks.html#RoundUpPowerOf2
 // Rounds up to the nearest power of 2.
 static INLINE uint32 round_up_pow2(uint32 v)
@@ -220,7 +111,6 @@ static INLINE uint32 round_up_pow2(uint32 v)
 }
 
 int StateAction(StateMem *sm, int load, int data_only);
-uint8 MemRead(uint32 addr);
 
 extern retro_log_printf_t log_cb;
 

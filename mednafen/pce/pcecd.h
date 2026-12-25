@@ -9,30 +9,6 @@ typedef struct
 	unsigned int CD_Speed;
 } PCECD_Settings;
 
-enum
-{
-	CD_GSREG_BSY = 0,
-	CD_GSREG_REQ,	// RO
-	CD_GSREG_MSG,	// RO
-	CD_GSREG_CD,	// RO
-	CD_GSREG_IO,	// RO
-	CD_GSREG_SEL,
-
-	CD_GSREG_ADPCM_CONTROL,
-	CD_GSREG_ADPCM_FREQ,
-	CD_GSREG_ADPCM_CUR,
-	CD_GSREG_ADPCM_WRADDR,
-	CD_GSREG_ADPCM_RDADDR,
-	CD_GSREG_ADPCM_LENGTH,
-	CD_GSREG_ADPCM_PLAYNIBBLE,
-
-	CD_GSREG_ADPCM_PLAYING,
-	CD_GSREG_ADPCM_HALFREACHED,
-	CD_GSREG_ADPCM_ENDREACHED,
-};
-
-uint32 PCECD_GetRegister(const unsigned int id);
-void PCECD_SetRegister(const unsigned int id, const uint32 value);
 
 
 int32 MDFN_FASTCALL PCECD_Run(uint32 in_timestamp);
@@ -54,8 +30,6 @@ bool PCECD_IsBRAMEnabled();
 
 int PCECD_StateAction(StateMem *sm, const unsigned load, const bool data_only);
 
-void ADPCM_PeekRAM(uint32 Address, uint32 Length, uint8 *Buffer);
-void ADPCM_PokeRAM(uint32 Address, uint32 Length, const uint8 *Buffer);
 
 void StuffSubchannel(uint8 meow, int subindex);
 

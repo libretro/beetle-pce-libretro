@@ -8,9 +8,6 @@
 extern "C" {
 #endif
 
-int write16le(uint16_t b, FILE *fp);
-int write32le(uint32_t b, FILE *fp);
-int read32le(uint32_t *Bufo, FILE *fp);
 
 void Endian_A16_Swap(void *src, uint32_t nelements);
 void Endian_A32_Swap(void *src, uint32_t nelements);
@@ -21,7 +18,6 @@ void Endian_A32_NE_to_LE(void *src, uint32_t nelements);
 void Endian_A64_NE_to_LE(void *src, uint32_t nelements);
 
 void Endian_A16_LE_to_NE(void *src, uint32_t nelements);
-void Endian_A16_BE_to_NE(void *src, uint32_t nelements);
 void Endian_A32_LE_to_NE(void *src, uint32_t nelements);
 void Endian_A64_LE_to_NE(void *src, uint32_t nelements);
 

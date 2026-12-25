@@ -20,6 +20,8 @@
 
 #include <stddef.h>
 
+#include <vector>
+
 class MCGenjin_CS_Device
 {
 	public:

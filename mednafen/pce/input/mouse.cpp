@@ -114,6 +114,12 @@ uint8 PCE_Input_Mouse::Read(int32 timestamp)
 
 int PCE_Input_Mouse::StateAction(StateMem *sm, int load, int data_only, const char *section_name)
 {
+	// Relative to now, as the clock need not stand where it did when the state is loaded.
+	const int32 now = HuCPU.Timestamp();
+
+	if(!load)
+		mouse_last_meow -= now;
+
 	SFORMAT StateRegs[] =
 	{
 		SFVAR(SEL),
@@ -128,7 +134,9 @@ int PCE_Input_Mouse::StateAction(StateMem *sm, int load, int data_only, const ch
 		SFEND
 	};
 	int ret = MDFNSS_StateAction(sm, load, data_only, StateRegs, section_name, false);
- 
+
+	mouse_last_meow += now;
+
 	return(ret);
 }
 

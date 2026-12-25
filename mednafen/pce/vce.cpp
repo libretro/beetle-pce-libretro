@@ -117,8 +117,8 @@ void VCE::write_scanline_info()
 	}
 
 
-	HSR = vdc[0].GetRegister(VDC::GSREG_HSR);
-	HDR = vdc[0].GetRegister(VDC::GSREG_HDR);
+	HSR = vdc[0].GetHSR();
+	HDR = vdc[0].GetHDR();
 
 	HSW = (HSR >> 0) & 0x1f;
 	HDS = (HSR >> 8) & 0x7f;
@@ -983,31 +983,6 @@ void VCE::WriteVDC(uint32 A, uint8 V)
 	}
 
 	HuCPU.SetEvent(CalcNextEvent());
-}
-
-void VCE::WriteVDC_ST(uint32 A, uint8 V)
-{
-	Sync(HuCPU.Timestamp());
-
-	if(!sgfx)
-	{
-		vdc[0].Write(A, V, child_event[0]);
-	}
-	else
-	{
-		int chip = st_mode & 1;
-		vdc[chip].Write(A, V, child_event[chip]);
-	}
-
-	HuCPU.SetEvent(CalcNextEvent());
-}
-
-void VCE::SetLayerEnableMask(uint64 mask)
-{
-	for(unsigned chip = 0; chip < chip_count; chip++)
-	{
-		vdc[chip].SetLayerEnableMask((mask >> (chip * 2)) & 0x3);
-	}
 }
 
 int VCE::StateAction(StateMem *sm, const unsigned load, const bool data_only)

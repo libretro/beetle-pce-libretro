@@ -70,7 +70,6 @@ void SCSICD_SetDB(uint8_t data);
 void SCSICD_SetACK(bool set);
 void SCSICD_SetSEL(bool set);
 void SCSICD_SetRST(bool set);
-void SCSICD_SetATN(bool set);
 
 uint32_t SCSICD_Run(scsicd_timestamp_t);
 void SCSICD_ResetTS(uint32_t ts_base);

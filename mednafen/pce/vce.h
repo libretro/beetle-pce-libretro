@@ -49,7 +49,6 @@ public:
 
 	void SetVDCUnlimitedSprites(const bool nospritelimit);
 	void SetShowHorizOS(bool show);
-	void SetLayerEnableMask(uint64 mask);
 
 	int StateAction(StateMem *sm, const unsigned load, const bool data_only);
 
@@ -78,7 +77,6 @@ public:
 
 	uint8 ReadVDC(uint32 A);
 	void WriteVDC(uint32 A, uint8 V);
-	void WriteVDC_ST(uint32 A, uint8 V);
 
 	void IRQChangeCheck(void);
 

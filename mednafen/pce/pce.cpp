@@ -32,8 +32,6 @@
 
 extern std::string retro_base_directory;
 
-static std::vector<CDIF*> *cdifs = NULL;
-
 HuC6280 HuCPU;
 
 VCE *vce = NULL;
@@ -423,9 +421,8 @@ static bool DetectGECD(CDIF *cdiface)	// Very half-assed detection until(if) we 
 	return(false);
 }
 
-static MDFN_COLD bool DetectSGXCD(std::vector<CDIF*>* CDInterfaces)
+static MDFN_COLD bool DetectSGXCD(CDIF *cdiface)
 {
-	CDIF *cdiface = (*CDInterfaces)[0];
 	TOC toc;
 	uint8 raw_sector[2352 + 96];
 	const uint8 *sector_buffer = raw_sector + CDIF::DataOffset(1);
@@ -449,13 +446,13 @@ static MDFN_COLD bool DetectSGXCD(std::vector<CDIF*>* CDInterfaces)
 	return ret;
 }
 
-MDFN_COLD int PCE_LoadCD(std::vector<CDIF *> *CDInterfaces)
+MDFN_COLD int PCE_LoadCD(CDIF *cdif)
 {
-	IsSGX = DetectSGXCD(CDInterfaces);
+	IsSGX = DetectSGXCD(cdif);
 
 	LoadCommonPre();
 
-	std::string bios_path = retro_base_directory + "/" + (DetectGECD((*CDInterfaces)[0]) ? setting_pce_gecdbios : setting_pce_cdbios);
+	std::string bios_path = retro_base_directory + "/" + (DetectGECD(cdif) ? setting_pce_gecdbios : setting_pce_cdbios);
 
 	MDFNFILE *fp = file_open(bios_path.c_str());
 	if (!fp)
@@ -480,12 +477,15 @@ MDFN_COLD int PCE_LoadCD(std::vector<CDIF *> *CDInterfaces)
 	PCE_IsCD = 1;
 	PCECD_Init(NULL, PCECDIRQCB, PCE_MASTER_CLOCK, ADPCMBuf->Buf(), CDDABufs[0]->Buf(), CDDABufs[1]->Buf());
 
-	cdifs = CDInterfaces;
-
 	SCSICD_SetDisc(true, NULL, true);
-	SCSICD_SetDisc(false, (*cdifs)[0], true);
+	SCSICD_SetDisc(false, cdif, true);
 
 	return LoadCommon();
+}
+
+void PCE_SetDisc(bool tray_open, CDIF *cdif)
+{
+	SCSICD_SetDisc(tray_open, cdif, false);
 }
 
 static MDFN_COLD void Cleanup(void)
@@ -758,11 +758,6 @@ void DoSimpleCommand(int cmd)
 		case MDFN_MSC_RESET: PCE_Power(); break;
 		case MDFN_MSC_POWER: PCE_Power(); break;
 	}
-}
-
-static void SetLayerEnableMask(uint64 mask)
-{
-	vce->SetLayerEnableMask(mask);
 }
 
 static bool SetSoundRate(double rate)

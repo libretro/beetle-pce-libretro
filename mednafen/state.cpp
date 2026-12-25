@@ -363,6 +363,11 @@ int MDFNSS_StateAction(void *st_p, int load, int data_only, SFORMAT *sf, const c
    return(MDFNSS_StateAction_internal(st, load, 0, &love));
 }
 
+size_t MDFNSS_FieldSize(const char *name, size_t size)
+{
+   return 1 + strlen(name) + 4 + size;
+}
+
 int MDFNSS_SaveSM(void *st_p, int, int, const void*, const void*, const void*)
 {
    uint8_t header[32];
@@ -392,6 +397,7 @@ int MDFNSS_LoadSM(void *st_p, int, int)
 {
    uint8_t header[32];
    uint32_t stateversion;
+   uint32_t recorded_len;
    StateMem *st = (StateMem*)st_p;
 
    smem_read(st, header, 32);
@@ -400,6 +406,11 @@ int MDFNSS_LoadSM(void *st_p, int, int)
       return(0);
 
    stateversion = MDFN_de32lsb(header + 16);
+
+   /* What comes after the state is padding */
+   recorded_len = MDFN_de32lsb(header + 20);
+   if(recorded_len >= sizeof(header) && recorded_len < st->len)
+      st->len = recorded_len;
 
    return StateAction(st, stateversion, 0);
 }

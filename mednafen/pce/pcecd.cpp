@@ -106,6 +106,7 @@ static uint8 ACKStatus;
 static SimpleFIFO<uint8> SubChannelFIFO(16);
 
 static int32* ADPCMBuf;
+static int ADPCMBufDirty;	// Frames until all that was written to it has gone through
 static int16 RawPCMVolumeCache[2];
 
 static int32 ClearACKDelay;
@@ -214,108 +215,6 @@ static int32 CalcNextEvent(int32 base)
 		next_event = Fader.CycleCounter;
 
 	return(next_event);
-}
-
-uint32 PCECD_GetRegister(const unsigned int id)
-{
-	uint32 value = 0xDEADBEEF;
-
-	switch(id)
-	{
-		case CD_GSREG_BSY:
-			value = SCSICD_GetBSY();
-			break;
-
-		case CD_GSREG_REQ:
-			value = SCSICD_GetREQ();
-			break;
-
-		case CD_GSREG_MSG:
-			value = SCSICD_GetMSG();
-			break;
-
-		case CD_GSREG_CD:
-			value = SCSICD_GetCD();
-			break;
-
-		case CD_GSREG_IO:
-			value = SCSICD_GetIO();
-			break;
-
-		case CD_GSREG_SEL:
-			value = SCSICD_GetSEL();
-			break;
-
-		case CD_GSREG_ADPCM_CONTROL:
-			value = ADPCM.LastCmd;
-			break;
-
-		case CD_GSREG_ADPCM_FREQ:
-			value = ADPCM.SampleFreq;
-			break;
-
-		case CD_GSREG_ADPCM_CUR:
-			value = MSM5205.GetSample();
-			break;
-
-		case CD_GSREG_ADPCM_WRADDR:
-			value = ADPCM.WriteAddr;
-			break;
-
-		case CD_GSREG_ADPCM_RDADDR:
-			value = ADPCM.ReadAddr;
-			break;
-
-		case CD_GSREG_ADPCM_LENGTH:
-			value = ADPCM.LengthCount;
-			break;
-
-		case CD_GSREG_ADPCM_PLAYNIBBLE:
-			value = (bool)(ADPCM.PlayNibble);
-			break;
-
-		case CD_GSREG_ADPCM_PLAYING:
-			value = ADPCM.Playing;
-			break;
-
-		case CD_GSREG_ADPCM_HALFREACHED:
-			value = ADPCM.HalfReached;
-			break;
-
-		case CD_GSREG_ADPCM_ENDREACHED:
-			value = ADPCM.EndReached;
-			break;
-	}
-
-	return(value);
-}
-
-// TODO:
-void PCECD_SetRegister(const unsigned int id, const uint32 value)
-{
-
-}
-
-void ADPCM_PeekRAM(uint32 Address, uint32 Length, uint8 *Buffer)
-{
-	while(Length--)
-	{
-		Address &= 0xFFFF;
-		*Buffer = ADPCM.RAM[Address];
-		Address++;
-		Buffer++;
-	}
-}
-
-void ADPCM_PokeRAM(uint32 Address, uint32 Length, const uint8 *Buffer)
-{
-	while(Length--)
-	{
-		Address &= 0xFFFF;
-		ADPCM.RAM[Address] = *Buffer;
-		Address++;
-		Buffer++;
-	}
 }
 
 static void update_irq_state()
@@ -431,6 +330,7 @@ void PCECD_Init(const PCECD_Settings *settings, void (*irqcb)(bool), double mast
 	IRQCB = irqcb;
 
 	ADPCMBuf = adbuf;
+	ADPCMBufDirty = 2;
 
 	SCSICD_Init(3, hrbuf_l, hrbuf_r, 126000, master_clock);
 
@@ -968,12 +868,17 @@ static void INLINE ADPCM_PB_Run(int32 basetime, int32 run_time)
 			if(ADPCMBuf)
 			{
 				int32 delta = pcm - ADPCM.last_pcm;
-				const uint8* sf = ADPCM_Filter[synthtime_phase_int];
-				int32* tb = &ADPCMBuf[synthtime & 0xFFFF];
 
-				for(unsigned c = 0; c < ADPCM_Filter_NumConvolutions; c++)
-					tb[c] += (delta * sf[c]);
-				ADPCM.last_pcm = pcm;
+				if(delta)
+				{
+					const uint8* sf = ADPCM_Filter[synthtime_phase_int];
+					int32* tb = &ADPCMBuf[synthtime & 0xFFFF];
+
+					for(unsigned c = 0; c < ADPCM_Filter_NumConvolutions; c++)
+						tb[c] += (delta * sf[c]);
+					ADPCM.last_pcm = pcm;
+					ADPCMBufDirty = 2;
+				}
 			}
 		}
 	}
@@ -988,6 +893,22 @@ void PCECD_ProcessADPCMBuffer(const uint32 rsc)
 	int64 lp2_b = ADPCM.lp2p_fstate[1];
 	int64 lp2_c = ADPCM.lp2p_fstate[2];
 	uint32 i;
+
+	// With nothing going in, the filters soon come to rest, and give the same value from there on.
+	if(ADPCMBufDirty)
+		ADPCMBufDirty--;
+	else if(lp2_a == lp2_b && lp2_b == lp2_c && ((lp2_c - lp1) >> 2) == 0
+		&& lp2_c == accum + (((int64)-62671 * lp2_c) >> 16) + (((int64)128143 * lp2_c) >> 16))
+	{
+		const int32 rest = lp1 >> 10;
+
+		if(rest)
+		{
+			for(i = 0; i < rsc; i++)
+				buf[i] = rest;
+		}
+		return;
+	}
 
 	for(i = 0; i < rsc; i++)
 	{

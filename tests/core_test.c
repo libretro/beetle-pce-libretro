@@ -98,6 +98,12 @@ static char sys_dir[512];
 static uint8_t rom[ROM_SIZE];
 static struct retro_memory_descriptor map_descs[8];
 static unsigned map_count;
+static struct retro_disk_control_ext_callback drive;
+static unsigned drive_version = 1;
+static const char *first_image;     /* starts with this one, */
+static unsigned first_index;        /* at this position */
+static int early_port         = -1; /* what port 1 has before the game */
+static int steady_mouse;
 static unsigned pc;
 static uint32_t rng_state;
 
@@ -272,6 +278,16 @@ static bool RETRO_CALLCONV environment(unsigned cmd, void *data)
             memcpy(map_descs, map->descriptors, map_count * sizeof(*map_descs));
             return true;
          }
+      case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION:
+         *(unsigned*)data = drive_version;
+         return drive_version ? true : false;
+      case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE:
+         drive = *(const struct retro_disk_control_ext_callback*)data;
+         return true;
+      case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE:
+         memset(&drive, 0, sizeof(drive));
+         memcpy(&drive, data, sizeof(struct retro_disk_control_callback));
+         return true;
       default:
          break;
    }
@@ -321,6 +337,10 @@ static int16_t RETRO_CALLCONV input_state(unsigned port, unsigned device,
    unsigned bits = ((poll_seed >> 12) ^ (port * 0x1357)) & input_mask;
    (void)index;
    input_calls++;
+   if (device == RETRO_DEVICE_MOUSE && steady_mouse)
+      return id == RETRO_DEVICE_ID_MOUSE_X ? 5
+         : id == RETRO_DEVICE_ID_MOUSE_Y ? -7
+         : id == RETRO_DEVICE_ID_MOUSE_LEFT;
    if (device == RETRO_DEVICE_MOUSE)
       return (int16_t)((bits >> id) & 7) - 3;
    if (id == RETRO_DEVICE_ID_JOYPAD_MASK)
@@ -836,13 +856,19 @@ static int start(const char *path, const uint8_t *data, size_t size,
    core.set_audio_sample_batch(audio_batch);
    core.set_input_poll(input_poll);
    core.set_input_state(input_state);
-   for (i = 0; i < 5; i++)
+   if (early_port >= 0)
+      core.set_controller_port_device(0, (unsigned)early_port);
+   if (first_image)
+      drive.set_initial_image(first_index, first_image);
+   if (!core.load_game(&info))
+   {
+      core.deinit();
+      return 0;
+   }
+   for (i = early_port >= 0 ? 5 : 0; i < 5; i++)
       core.set_controller_port_device(i,
             i == 1 ? RETRO_DEVICE_MOUSE : RETRO_DEVICE_JOYPAD);
-   if (core.load_game(&info))
-      return 1;
-   core.deinit();
-   return 0;
+   return 1;
 }
 
 static void stop(void)
@@ -859,7 +885,9 @@ static void hash_state(uint8_t *buf, size_t size)
       fprintf(stderr, "serialize failed\n");
       exit(1);
    }
-   hashes.state = hash_mem(hashes.state, buf, size);
+   /* The state says how long it is, the rest is padding */
+   hashes.state = hash_mem(hashes.state, buf, (size_t)buf[20]
+         | ((size_t)buf[21] << 8) | ((size_t)buf[22] << 16));
 }
 
 /* Runs frames, saving and reloading the state on the way */

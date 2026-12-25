@@ -1,6 +1,8 @@
 #ifndef _STATE_H
 #define _STATE_H
 
+#include <stddef.h>
+
 #include <retro_inline.h>
 
 typedef struct
@@ -88,5 +90,8 @@ struct SSDescriptor
 };
 
 int MDFNSS_StateAction(void *st, int load, int data_only, SFORMAT *sf, const char *name, bool optional);
+
+/* What a field takes up in a state */
+size_t MDFNSS_FieldSize(const char *name, size_t size);
 
 #endif

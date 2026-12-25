@@ -20,6 +20,9 @@ static char disc_wav[600];
 static char disc_ccd[600];
 static char disc_img[600];
 static char disc_sub[600];
+static char disc_two_cue[600];
+static char disc_two_bin[600];
+static char disc_set[600];
 
 static int make_work_dir(void)
 {
@@ -50,6 +53,9 @@ static int make_work_dir(void)
    sprintf(disc_ccd,     "%s%sclone.ccd", sys_dir, DIR_SEP);
    sprintf(disc_img,     "%s%sclone.img", sys_dir, DIR_SEP);
    sprintf(disc_sub,     "%s%sclone.sub", sys_dir, DIR_SEP);
+   sprintf(disc_two_cue, "%s%stwo.cue",   sys_dir, DIR_SEP);
+   sprintf(disc_two_bin, "%s%stwo.bin",   sys_dir, DIR_SEP);
+   sprintf(disc_set,     "%s%sset.m3u",   sys_dir, DIR_SEP);
    return 1;
 }
 
@@ -74,6 +80,9 @@ static void remove_work_dir(void)
    remove(disc_ccd);
    remove(disc_img);
    remove(disc_sub);
+   remove(disc_two_cue);
+   remove(disc_two_bin);
+   remove(disc_set);
 #ifdef _WIN32
    _rmdir(sys_dir);
 #else
@@ -605,4 +614,33 @@ static void write_disc(unsigned seed)
    write_raw(bin);
    write_wav_cue(bin + audio1 + data, audio3);
    free(bin);
+}
+
+/* A second disc, and a playlist of both and of one that is not there */
+static void write_set(void)
+{
+   static const char cue[] =
+      "FILE \"two.bin\" BINARY\n"
+      "  TRACK 01 AUDIO\n"
+      "    INDEX 01 00:00:00\n"
+      "  TRACK 02 MODE1/2048\n"
+      "    INDEX 01 00:02:00\n"
+      "  TRACK 03 AUDIO\n"
+      "    INDEX 01 00:05:00\n";
+   static const char set[] =
+      "#EXTM3U\r\n"
+      "#LABEL:First\r\n"
+      "disc.m3u\r\n"
+      "#EXTINF:0,Second one\r\n"
+      "two.cue\r\n"
+      "set.m3u\r\n"
+      "\r\n"
+      "gone.cue";
+   write_disc(2);
+   remove(disc_two_bin);
+   if (rename(disc_bin, disc_two_bin))
+      exit(2);
+   write_file(disc_two_cue, cue, sizeof(cue) - 1);
+   write_file(disc_set, set, sizeof(set) - 1);
+   write_disc(1);
 }

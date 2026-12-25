@@ -43,11 +43,6 @@ void HuC6280::StealCycles(const int count)
 	ADDCYC(count);
 }
 
-void HuC6280::StealMasterCycles(const int count)
-{
-	ADDCYC_MASTER(count);
-}
-
 void HuC6280::FlushMPRCache(void)
 {
 	for(int x = 0; x < 9; x++)

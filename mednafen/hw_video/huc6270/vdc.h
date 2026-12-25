@@ -261,8 +261,6 @@ public:
 	void Write(uint32 A, uint8 V, int32 &next_event);
 	uint8 Read(uint32 A, int32 &next_event, bool peek = false);
 
-	void Write16(bool A, uint16 V);
-	uint16 Read16(bool A, bool peek = false);
 
 	int32 Run(int32 clocks, uint16 *scratch, bool skip, VDC_Span *span);
 
@@ -308,35 +306,15 @@ public:
 	}
 
 
-	// Register enums for GetRegister() and SetRegister()
-	enum
+	INLINE uint16 GetHSR(void)
 	{
-		GSREG_MAWR = 0,
-		GSREG_MARR,
-		GSREG_CR,
-		GSREG_RCR,
-		GSREG_BXR,
-		GSREG_BYR,
-		GSREG_MWR,
-		GSREG_HSR,
-		GSREG_HDR,
-		GSREG_VSR,
-		GSREG_VDR,
-		GSREG_VCR,
-		GSREG_DCR,
-		GSREG_SOUR,
-		GSREG_DESR,
-		GSREG_LENR,
-		GSREG_DVSSR,
+		return(HSR);
+	}
 
-		GSREG_SELECT,
-		GSREG_STATUS,
-
-		__GSREG_COUNT
-	};
-
-	uint32 GetRegister(const unsigned int id);
-	void SetRegister(const unsigned int id, const uint32 value);
+	INLINE uint16 GetHDR(void)
+	{
+		return(HDR);
+	}
 
 	INLINE bool PeekIRQ(void)
 	{

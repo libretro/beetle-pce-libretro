@@ -184,9 +184,6 @@
  // in subq_buf.
  void subq_generate_checksum(uint8_t *subq_buf);
 
- // Deinterleaves 12 bytes of subchannel Q data from 96 bytes of interleaved subchannel PW data.
- void subq_deinterleave(const uint8_t *subpw_buf, uint8_t *subq_buf);
-
  // Interleaves 96 bytes of subchannel P-W data from 96 bytes of uninterleaved subchannel PW data.
  void subpw_interleave(const uint8_t *in_buf, uint8_t *out_buf);
 

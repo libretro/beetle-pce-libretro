@@ -27,6 +27,9 @@ class ArcadeCard
  void Power(void);
  int StateAction(StateMem *sm, int load, int data_only);
 
+ // How much larger the state gets when the RAM is first used
+ size_t StateGrowth(void);
+
  uint8 Read(uint32 A, bool peek = false);	// Pass peek as true if you don't want side-effects from this read(IE in a debugger).
  void Write(uint32 A, uint8 V);
 
@@ -39,10 +42,6 @@ class ArcadeCard
  {
   return(Read(0x1a00 | ((A >> 9) & 0x30), peek));
  }
-
-
- void PeekRAM(uint32 Address, uint32 Length, uint8 *Buffer);
- void PokeRAM(uint32 Address, uint32 Length, const uint8 *Buffer);
 
  private:
 

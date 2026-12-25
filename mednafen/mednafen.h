@@ -39,13 +39,7 @@ static INLINE void swap_T(T& t1, T& t2)
 
 void MDFN_DispMessage(const char *format, ...);
 
-void MDFN_LoadGameCheats(void *override);
-void MDFN_FlushGameCheats(int nosave);
-
 void MDFN_MidSync(EmulateSpecStruct *espec);
-void MDFN_MidLineUpdate(EmulateSpecStruct *espec, int y);
-
-#include "mednafen-driver.h"
 
 #include "mednafen-endian.h"
 

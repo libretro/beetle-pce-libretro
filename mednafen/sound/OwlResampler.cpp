@@ -67,54 +67,6 @@ OwlBuffer::~OwlBuffer()
 
 }
 
-void OwlBuffer::StateAction(StateMem* sm, const unsigned load, const bool data_only, const char* sname_prefix, const unsigned scount)
-{
- unsigned InBuf = scount;
-
- SFORMAT StateRegs[] =
- {
-  SFVAR(accum),
-  SFVAR(leftover),
-
-  SFARRAY64(filter_state, 2),
-
-  SFVAR(InputIndex),
-
-  SFVAR(InputPhase),
-
-  SFVAR(debias),
-
-  SFVAR(InBuf),
-
-  SFEND
- };
-
- MDFNSS_StateAction(sm, load, data_only, StateRegs, sname_prefix, false);
-
- if(load)
- {
-  if(leftover < 0)
-   leftover = 0;
-
-  if(leftover > HRBUF_LEFTOVER_PADDING)
-   leftover = HRBUF_LEFTOVER_PADDING;
-
-  if(InBuf > 65536)
-   InBuf = 65536;
- }
-
- char lod_sname[256];
- snprintf(lod_sname, sizeof(lod_sname), "%s_LOD", sname_prefix);
-
- SFORMAT StateRegs_LOD[] =
- {
-  SFARRAY32(Buf() - leftover, leftover + InBuf + HRBUF_OVERFLOW_PADDING),
-  SFEND
- };
-
- MDFNSS_StateAction(sm, load, data_only, StateRegs_LOD, lod_sname, false);
-}
-
 template<unsigned DoExMix, bool Integrate, unsigned IntegrateShift, bool Lowpass, bool Highpass, bool FloatOutput>
 static INLINE int32 ProcessLoop(unsigned count, int32 a, int32* b, int32* exmix0 = NULL, int32* exmix1 = NULL, unsigned lp_shift = 0, unsigned hp_shift = 0, int64* f_in = NULL)
 {
