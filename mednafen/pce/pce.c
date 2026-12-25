@@ -120,7 +120,8 @@ static uint8_t MDFN_FASTCALL IORead(uint32_t A)
                return ACRAM ? ArcadeCard_Read(A) : 0;
 
             ret = PCECD_Read(HuCPU.timestamp, A, &next_cd_event);
-            VCE_SetCDEvent(next_cd_event);
+            if (next_cd_event)
+               VCE_SetCDEvent(next_cd_event);
             return ret;
          }
          break;

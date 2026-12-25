@@ -90,6 +90,9 @@
 
 #define SUBCHANNEL_FIFO_SIZE 16
 
+/* Far away, with room to add to it */
+#define NO_EVENT 0x3FFFFFFF
+
 static void (*IRQCB)(bool asserted);
 static mixer_t *mixer;
 
@@ -117,6 +120,9 @@ static int16_t RawPCMVolumeCache[2];
 static int32_t ClearACKDelay;
 static int32_t lastts;
 static int32_t scsicd_ne;
+
+/* Nothing goes on until the next event, no matter how often it is looked at. */
+static bool quiet;
 
 static okiadpcm_t MSM5205;
 
@@ -178,7 +184,7 @@ static uint32_t Fader_Period(void)
    return 3 * ((Fader.Command & 0x4) ? 273 : 655);
 }
 
-static void Fader_Run(int32_t clocks)
+static void Fader_Run(int32_t clocks, int32_t timestamp)
 {
    Fader.CycleCounter -= clocks;
 
@@ -186,6 +192,8 @@ static void Fader_Run(int32_t clocks)
    {
       if (Fader.Volume)
       {
+         /* What is due by now has the volume from before. */
+         SCSICD_Run(timestamp);
          Fader.Volume--;
          Fader_SyncWhich();
       }
@@ -196,10 +204,15 @@ static void Fader_Run(int32_t clocks)
 
 static INLINE int32_t CalcNextEvent(int32_t next_event)
 {
-   const int32_t adpcm = (int32_t)((ADPCM.bigdiv + 65535) >> 16);
+   /* That of the ADPCM also counts while nothing plays. It can catch up then,
+    * but for a drive that is in the middle of something. */
+   if (ADPCM.Playing || !quiet)
+   {
+      const int32_t adpcm = (int32_t)((ADPCM.bigdiv + 65535) >> 16);
 
-   if (next_event > adpcm)
-      next_event = adpcm;
+      if (next_event > adpcm)
+         next_event = adpcm;
+   }
 
    if (ADPCM.WritePending > 0 && next_event > ADPCM.WritePending)
       next_event = ADPCM.WritePending;
@@ -383,12 +396,13 @@ int32_t PCECD_Power(uint32_t timestamp)
    ADPCM.bigdiv            = ADPCM.bigdivacc * 16;
 
    irq_line                = -1;
+   quiet                   = false;
    ADPCM_Reset();
 
    memset(&Fader, 0, sizeof(Fader));
    Fader_SyncWhich();
 
-   return CalcNextEvent(0x7FFFFFFF);
+   return CalcNextEvent(NO_EVENT);
 }
 
 bool PCECD_IsBRAMEnabled(void)
@@ -399,82 +413,85 @@ bool PCECD_IsBRAMEnabled(void)
 uint8_t MDFN_FASTCALL PCECD_Read(uint32_t timestamp, uint32_t A,
       int32_t *next_event)
 {
-   uint8_t ret = 0;
+   uint8_t ret          = 0;
+   /* Which of the two channels $1805 and $1806 give */
+   const unsigned right = (_Port[0x3] & 0x2) ? 1 : 0;
+
+   *next_event          = 0;
 
    if ((A & 0x18c0) == 0x18c0)
    {
       static const uint8_t sig[4] = { 0x00, 0xAA, 0x55, 0x03 };
 
-      ret = (A & 0xC) ? 0xFF : sig[A & 0x3];
+      return (A & 0xC) ? 0xFF : sig[A & 0x3];
    }
-   else
+
+   /* These two start something. */
+   if (     !quiet || (A & 0xf) == 0x8 || (A & 0xf) == 0xa
+         || (int32_t)(timestamp - lastts) >= CalcNextEvent(NO_EVENT))
+      *next_event       = PCECD_Run(timestamp);
+
+   switch (A & 0xf)
    {
-      /* Which of the two channels $1805 and $1806 give */
-      const unsigned right = (_Port[0x3] & 0x2) ? 1 : 0;
+      case 0x0:
+         ret = (SCSICD_GetBSY() ? 0x80 : 0)
+             | (SCSICD_GetREQ() ? 0x40 : 0)
+             | (SCSICD_GetMSG() ? 0x20 : 0)
+             | (SCSICD_GetCD()  ? 0x10 : 0)
+             | (SCSICD_GetIO()  ? 0x08 : 0);
+         break;
 
-      PCECD_Run(timestamp);
+      case 0x1:
+         ret = SCSICD_GetDB();
+         break;
 
-      switch (A & 0xf)
-      {
-         case 0x0:
-            ret = (SCSICD_GetBSY() ? 0x80 : 0)
-                | (SCSICD_GetREQ() ? 0x40 : 0)
-                | (SCSICD_GetMSG() ? 0x20 : 0)
-                | (SCSICD_GetCD()  ? 0x10 : 0)
-                | (SCSICD_GetIO()  ? 0x08 : 0);
-            break;
+      case 0x2:
+      case 0x4:
+      case 0xb:
+         ret = _Port[A & 0xf];
+         break;
 
-         case 0x1:
-            ret = SCSICD_GetDB();
-            break;
+      case 0x3:
+         bBRAMEnabled = false;
+         ret          = _Port[0x3];
+         _Port[0x3]  ^= 2;
+         break;
 
-         case 0x2:
-         case 0x4:
-         case 0xb:
-            ret = _Port[A & 0xf];
-            break;
+      case 0x5:
+         ret = RawPCMVolumeCache[right] & 0xff;
+         break;
 
-         case 0x3:
-            bBRAMEnabled = false;
-            ret          = _Port[0x3];
-            _Port[0x3]  ^= 2;
-            break;
+      case 0x6:
+         ret = ((uint16_t)RawPCMVolumeCache[right]) >> 8;
+         break;
 
-         case 0x5:
-            ret = RawPCMVolumeCache[right] & 0xff;
-            break;
+      case 0x7:
+         ret = ReadSubchannel();
+         break;
 
-         case 0x6:
-            ret = ((uint16_t)RawPCMVolumeCache[right]) >> 8;
-            break;
+      case 0x8:
+         ret         = read_1808(timestamp);
+         quiet       = false;
+         *next_event = CalcNextEvent(NO_EVENT);
+         break;
 
-         case 0x7:
-            ret = ReadSubchannel();
-            break;
+      case 0xa:
+         ADPCM.ReadPending = 19 * 3;
+         ret               = ADPCM.ReadBuffer;
+         *next_event       = CalcNextEvent(NO_EVENT);
+         break;
 
-         case 0x8:
-            ret = read_1808(timestamp);
-            break;
+      case 0xc:
+         ret = (ADPCM.EndReached         ? 0x01 : 0)
+             | (ADPCM.Playing            ? 0x08 : 0)
+             | ((ADPCM.WritePending > 0) ? 0x04 : 0)
+             | ((ADPCM.ReadPending > 0)  ? 0x80 : 0);
+         break;
 
-         case 0xa:
-            ADPCM.ReadPending = 19 * 3;
-            ret               = ADPCM.ReadBuffer;
-            break;
-
-         case 0xc:
-            ret = (ADPCM.EndReached         ? 0x01 : 0)
-                | (ADPCM.Playing            ? 0x08 : 0)
-                | ((ADPCM.WritePending > 0) ? 0x04 : 0)
-                | ((ADPCM.ReadPending > 0)  ? 0x80 : 0);
-            break;
-
-         case 0xd:
-            ret = ADPCM.LastCmd;
-            break;
-      }
+      case 0xd:
+         ret = ADPCM.LastCmd;
+         break;
    }
-
-   *next_event = CalcNextEvent(0x7FFFFFFF);
 
    return ret;
 }
@@ -530,6 +547,7 @@ static void ADPCM_Command(uint8_t V)
 int32_t MDFN_FASTCALL PCECD_Write(uint32_t timestamp, uint32_t A, uint8_t V)
 {
    PCECD_Run(timestamp);
+   quiet = false;
 
    switch (A & 0xf)
    {
@@ -600,6 +618,7 @@ int32_t MDFN_FASTCALL PCECD_Write(uint32_t timestamp, uint32_t A, uint8_t V)
 
       case 0xb: /* DMA from the drive to the ADPCM RAM */
          _Port[0xb] = V;
+         scsicd_ne  = SCSICD_NextEvent(false);
          break;
 
       case 0xd:
@@ -632,7 +651,7 @@ int32_t MDFN_FASTCALL PCECD_Write(uint32_t timestamp, uint32_t A, uint8_t V)
          break;
    }
 
-   return CalcNextEvent(0x7FFFFFFF);
+   return CalcNextEvent(NO_EVENT);
 }
 
 #define FILTER_TAPS 7
@@ -864,17 +883,18 @@ int32_t MDFN_FASTCALL PCECD_Run(uint32_t in_timestamp)
       }
 
       if (Fader.Clocked)
-         Fader_Run(chunk_clocks);
+         Fader_Run(chunk_clocks, running_ts);
 
       ADPCM_Run(chunk_clocks, running_ts);
       scsicd_ne = SCSICD_Run(running_ts);
+      quiet     = cd_bus.settled;
 
       clocks -= chunk_clocks;
    }
 
    lastts = in_timestamp;
 
-   return CalcNextEvent(0x7FFFFFFF);
+   return CalcNextEvent(NO_EVENT);
 }
 
 void PCECD_ResetTS(uint32_t ts_base)
@@ -987,6 +1007,7 @@ int PCECD_StateAction(StateMem *sm, int load, int data_only)
       SubChannelFIFO.in_count  %= SUBCHANNEL_FIFO_SIZE + 1;
 
       irq_line = -1;
+      quiet    = false;
       Fader_SyncWhich();
       SCSICD_SetACK(ACKStatus);
       SCSICD_SetRST(_Port[0x4] & 0x2);

@@ -12,6 +12,7 @@
 typedef struct
 {
    uint8_t DB;
+   bool settled;        /* Nothing goes on until a signal or the time changes */
    uint32_t signals;
 } scsicd_bus_t;
 
@@ -50,7 +51,11 @@ void SCSICD_Init(mixer_t *sound, uint32_t TransferRate,
       uint32_t SystemClock);
 void SCSICD_Power(int32_t system_timestamp);
 
-/* Returns the number of clocks to the next event */
+/* The number of clocks to the next event. Until the drive has settled, it needs
+ * more of them. */
+int32_t SCSICD_NextEvent(bool settled);
+
+/* Returns that */
 int32_t SCSICD_Run(int32_t system_timestamp);
 void SCSICD_ResetTS(uint32_t ts_base);
 

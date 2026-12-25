@@ -1017,14 +1017,40 @@ static void RunPhase(void)
    }
 }
 
+int32_t SCSICD_NextEvent(bool settled)
+{
+   int32_t next_time = (CDReadTimer > 0) ? CDReadTimer : 0x7fffffff;
+
+   if (cdda.CDDAStatus == CDDASTATUS_PLAYING)
+   {
+      /* Every sixth sample of the disc comes with a byte of the subchannels,
+       * and may be the first of a sector. Two are put out for each. A command
+       * goes on with any sample. */
+      const uint32_t samples  = (settled ? ((6 - cdda.CDDAReadPos % 6) % 6) * 2 : 0)
+         + (cdda.OversamplePos & 1);
+      const int32_t cdda_next = (int32_t)((cdda.CDDADiv
+               + samples * cdda.CDDADivAcc + ((1 << 20) - 1)) >> 20);
+
+      if (cdda_next > 0 && cdda_next < next_time)
+         next_time = cdda_next;
+   }
+
+   return next_time;
+}
+
 int32_t SCSICD_Run(int32_t system_timestamp)
 {
    const int32_t run_time = system_timestamp - lastts;
    const bool rst         = (cd_bus.signals & SCSICD_RST_mask) != 0;
-   int32_t next_time      = 0x7fffffff;
+   uint32_t signals;
+   uint32_t phase;
 
    monotonic_timestamp   += run_time;
    lastts                 = system_timestamp;
+
+   /* First, as the subchannels of a data sector tell how to play as well */
+   if (cdda.CDDAStatus == CDDASTATUS_PLAYING)
+      RunCDDA(system_timestamp, run_time);
 
    if (CDReadTimer > 0)
    {
@@ -1034,8 +1060,8 @@ int32_t SCSICD_Run(int32_t system_timestamp)
       pce_led_state[LED_CD] = !cd.data_transfer_done;
    }
 
-   if (cdda.CDDAStatus == CDDASTATUS_PLAYING)
-      RunCDDA(system_timestamp, run_time);
+   signals = cd_bus.signals;
+   phase   = CurrentPhase;
 
    if (rst && !cd.last_RST_signal)
    {
@@ -1048,25 +1074,14 @@ int32_t SCSICD_Run(int32_t system_timestamp)
       RunPhase();
    }
 
-   if (CDReadTimer > 0)
-      next_time = CDReadTimer;
+   cd_bus.settled = signals == cd_bus.signals && phase == CurrentPhase;
 
    if (cdda.CDDAStatus == CDDASTATUS_PLAYING)
-   {
-      /* Sound is made in pairs of samples, from one of the disc */
-      const int32_t cdda_next = (int32_t)((cdda.CDDADiv
-               + ((cdda.OversamplePos & 1) ? cdda.CDDADivAcc : 0)
-               + ((1 << 20) - 1)) >> 20);
-
-      if (cdda_next > 0 && cdda_next < next_time)
-         next_time = cdda_next;
-
       pce_led_state[LED_CD] = 1;
-   }
    else if (cdda.CDDAStatus == CDDASTATUS_PAUSED)
       pce_led_state[LED_CD] = 0;
 
-   return next_time;
+   return SCSICD_NextEvent(cd_bus.settled);
 }
 
 void SCSICD_SetTransferRate(uint32_t TransferRate)
