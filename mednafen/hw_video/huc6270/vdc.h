@@ -33,19 +33,6 @@ typedef struct
 	uint16 pattern_data[4];
 } SPRLE;
 
-typedef struct
-{
-	// In the case the VDC access doesn't cause a VRAM read/write, only ReadCount/WriteCount will be set to 0.
-	uint32 ReadStart;
-	uint32 ReadCount;
-	uint32 WriteStart;
-	uint32 WriteCount;
-
-	uint32 RegRWIndex;
-	bool RegWriteDone;
-	bool RegReadDone;
-} VDC_SimulateResult;
-
 // Pixels lent by VDC::Run()
 typedef struct
 {
@@ -69,191 +56,6 @@ public:
 
 	int32 Reset(void) MDFN_WARN_UNUSED_RESULT;
 
-	// ResetSimulate(), SimulateWrite(), and SimulateRead() are intended to handle VRAM read/write breakpoints.
-	// SimulateWrite() and SimulateRead() will return the VRAM address that will EVENTUALLY be written(upper 32-bits) and/or read(lower 32-bits) to
-	// due to the access, or 0xFFFFFFFF in the upper or lower 32-bits if no VRAM access of that type occurs.
-	//
-	// The feature is intended to support block moves to VRAM in a single instruction.  It may not function properly if the address passed to SimulateRead()
-	// or SimulateWrite() alternates(even if just once) between the data port high byte and control port between calls to ResetSimulate()
-	//  Call to reset simulation state.
-
-
-	INLINE void ResetSimulate(void)
-	{
-		Simulate_MAWR = MAWR;
-		Simulate_MARR = MARR;
-
-		Simulate_select = select;
-		Simulate_CR = CR;
-
-		Simulate_LENR = LENR;
-	}
-
-	INLINE void SimulateRead(uint32 A, VDC_SimulateResult *result)
-	{
-		result->ReadCount = 0;
-		result->WriteCount = 0;
-		result->RegReadDone = false;
-		result->RegWriteDone = false;
-
-		if(A & 0x2)
-		{
-			result->RegReadDone = true;
-			result->RegRWIndex = Simulate_select;
-		}
-
-		if((A & 0x3) == 0x3 && Simulate_select == 0x02)
-		{
-			Simulate_MARR += vram_inc_tab[(Simulate_CR >> 11) & 0x3];
-
-			result->ReadStart = Simulate_MARR;
-			result->ReadCount = 1;
-		}
-	}
-
-	INLINE void SimulateWrite(uint32 A, uint8 V, VDC_SimulateResult *result)
-	{
-		result->ReadCount = 0;
-		result->WriteCount = 0;
-		result->RegReadDone = false;
-		result->RegWriteDone = false;
-
-		const unsigned int msb = A & 1;
-
-		switch(A & 0x3)
-		{
-		case 0x00:
-			Simulate_select = V & 0x1F;
-			break;
-
-		case 0x02:
-		case 0x03:
-			result->RegWriteDone = true;
-			result->RegRWIndex = Simulate_select;
-
-			switch(Simulate_select)
-			{
-			case 0x00:
-				VDC_REGSETP(Simulate_MAWR, V, msb);
-				break;
-
-	        case 0x01:
-				VDC_REGSETP(Simulate_MARR, V, msb);
-				Simulate_MARR += vram_inc_tab[(Simulate_CR >> 11) & 0x3];
-
-				result->ReadStart = Simulate_MARR;
-				result->ReadCount = 1;
-				break;
-
-			case 0x02:
-				if(msb)
-				{
-					result->WriteStart = Simulate_MAWR;
-					result->WriteCount = 1;
-
-					Simulate_MAWR += vram_inc_tab[(Simulate_CR >> 11) & 0x3];
-				}
-				break;
-
-			case 0x12:
-				VDC_REGSETP(Simulate_LENR, V, msb);
-				if(msb)
-				{
-					result->ReadStart = SOUR;
-					result->ReadCount = Simulate_LENR + 1;
-
-					if(DCR & 0x4)
-						result->ReadStart = (result->ReadStart - (result->ReadCount - 1)) & 0xFFFF;
-
-					result->WriteStart = DESR;
-					result->WriteCount = Simulate_LENR + 1;      
-
-				    if(DCR & 0x8)
-						result->WriteStart = (result->WriteStart - (result->WriteCount - 1)) & 0xFFFF;
-				}
-				break;
-			}
-			break;
-		}
-	}
-
-	INLINE void SimulateRead16(bool A, VDC_SimulateResult *result)
-	{
-		result->ReadCount = 0;
-		result->WriteCount = 0;
-		result->RegReadDone = false;
-		result->RegWriteDone = false;
-
-		if(A & 0x2)
-		{
-			result->RegReadDone = true;
-			result->RegRWIndex = Simulate_select;
-		}
-
-		if(A && Simulate_select == 0x02)
-		{
-			Simulate_MARR += vram_inc_tab[(Simulate_CR >> 11) & 0x3];
-
-			result->ReadStart = Simulate_MARR;
-			result->ReadCount = 1;
-		}
-	}
-
-	INLINE void SimulateWrite16(bool A, uint16 V, VDC_SimulateResult *result)
-	{
-		result->ReadCount = 0;
-		result->WriteCount = 0;
-		result->RegReadDone = false;
-		result->RegWriteDone = false;
-
-		if(!A)
-			Simulate_select = V & 0x1F;
-		else
-		{
-			result->RegWriteDone = true;
-			result->RegRWIndex = Simulate_select;
-
-			switch(Simulate_select)
-			{
-			case 0x00:
-				Simulate_MAWR = V;
-				break;
-
-			case 0x01:
-				Simulate_MARR = V;
-				Simulate_MARR += vram_inc_tab[(Simulate_CR >> 11) & 0x3];
-
-				result->ReadStart = Simulate_MARR;
-				result->ReadCount = 1;
-				break;
-
-			case 0x02:
-				result->WriteStart = Simulate_MAWR;
-				result->WriteCount = 1;
-
-				Simulate_MAWR += vram_inc_tab[(Simulate_CR >> 11) & 0x3];
-				break;
-
-			case 0x12:
-				Simulate_LENR = V;
-				result->ReadStart = SOUR;
-				result->ReadCount = Simulate_LENR + 1;
-
-				if(DCR & 0x4)
-					result->ReadStart = (result->ReadStart - (result->ReadCount - 1)) & 0xFFFF;
-
-				result->WriteStart = DESR;
-				result->WriteCount = Simulate_LENR + 1;      
-
-				if(DCR & 0x8)
-					result->WriteStart = (result->WriteStart - (result->WriteCount - 1)) & 0xFFFF;
-				break;
-
-			}
-		}
-	}
-
-
 	int32 HSync(bool);
 	int32 VSync(bool);
 
@@ -276,35 +78,6 @@ public:
 	void HDS_Start(void);
 
 	int StateAction(StateMem *sm, const unsigned load, const bool data_only, const char *sname);
-
-	// Peek(VRAM/SAT) and Poke(VRAM/SAT) work in 16-bit VRAM word units.
-	INLINE uint16 PeekVRAM(uint16 Address)
-	{
-		if(Address < VRAM_Size)
-			return(VRAM[Address]);
-		else
-			return(0);
-	}
-
-	INLINE uint16 PeekSAT(uint8 Address)
-	{
-		return(SAT[Address]);
-	}
-
-	INLINE void PokeVRAM(uint16 Address, const uint16 Data)
-	{
-		if(Address < VRAM_Size)
-		{
-			VRAM[Address] = Data;
-			FixTileCache(Address);
-		}
-	}
-
-	INLINE void PokeSAT(uint8 Address, const uint16 Data)
-	{
-		SAT[Address] = Data;
-	}
-
 
 	INLINE uint16 GetHSR(void)
 	{
@@ -358,8 +131,6 @@ private:
 	};
 
 	int VRAM_Size; // = 0x8000;
-	int VRAM_SizeMask; // = VRAM_Size - 1; //0x7FFF;
-	int VRAM_BGTileNoMask; // = VRAM_SizeMask / 16; //0x7FF;
 
 	void (*IRQHook)(bool);
 	bool (*WSHook)(int32);
@@ -398,16 +169,11 @@ private:
 	void CalcWidthStartEnd(uint32 &display_width, uint32 &start, uint32 &end);
 	void DrawBG(uint16 *target, int enabled);
 	void DrawSprites(uint16 *target, int enabled);
+	void FindSprites(void);
 	void FetchSpriteData(void);
 	void PackSprites(void);
 	void UnpackSprites(void);
 
-
-	uint8 Simulate_select;
-	uint16 Simulate_MAWR;
-	uint16 Simulate_MARR;
-	uint16 Simulate_CR;
-	uint16 Simulate_LENR;
 
 	int32 sat_dma_counter;
 
@@ -496,6 +262,11 @@ private:
 	int32 pixel_copy_count;
 	uint32 userle; // User layer enable.
 	bool unlimited_sprites;
+
+	// A bit for each sprite that is on a line, worked out from the SAT when it is first needed after a change
+	enum { SPRITE_LINES = 1024 + 64 };
+	uint32 sprite_lines[SPRITE_LINES][2];
+	bool sprite_lines_valid;
 
 	int active_sprites;
 	enum { SPRITE_STATE_SIZE = 4 + 4 + 1 + 4 * 2 };

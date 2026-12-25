@@ -158,6 +158,7 @@ private:
 	bpp_t color_table_cache[0x200 * 2];	// * 2 for user layer disabling stuff.
 	uint16 pixel_buffer[2][2048];		// Only for pixels a VDC could not lend.
 	uint16 mix_buffer[2048];			// SuperGrafx only.
+	uint16 blank_line[2][2048];			// SuperGrafx only. What a VDC puts out in its borders.
 	uint16 color_table[0x200];
 	bpp_t surf_clut[2][512];
 

@@ -21,7 +21,10 @@
 #include <mednafen/video.h>
 
 #include <math.h>
+#include <compat/intrinsics.h>
+
 #include "vdc.h"
+#include "pixels.h"
 
 #define ULE_BG		1
 #define ULE_SPR		2
@@ -424,6 +427,7 @@ int32 VDC::Run(int32 clocks, uint16 *scratch, bool skip, VDC_Span *span)
 						if(DVSSR > (VRAM_Size - 0x100))
 							len = VRAM_Size - DVSSR;
 						memcpy(SAT, &VRAM[DVSSR], len * sizeof(uint16));
+						sprite_lines_valid = false;
 					}
 				}
 				else
@@ -654,11 +658,8 @@ void VDC::DrawBG(uint16 *target, int enabled)
 		const uint16 bat = bat_line[bat_x];
 		const uint16 pal_or = (bat >> 8) & 0xF0;
 		const uint64 row = bg_tile_cache[bat & 0xFFF][line_sub] & row_mask;
-		uint8 pix[8];
 
-		memcpy(pix, &row, 8);
-		for(i = 0; i < 8; i++)
-			target[x + i] = pix[i] | pal_or;
+		pixels_tile(&target[x], &row, pal_or);
 
 		bat_x = (bat_x + 1) & bat_width_mask;
 		BG_XOffset++;
@@ -674,20 +675,58 @@ static const unsigned int sprite_height_tab[4] = { 16, 32, 64, 64 };
 static const unsigned int sprite_height_no_mask[4] = { ~0U, ~2U, ~6U, ~6U };
 static const unsigned int sprite_width_tab[2] = { 16, 32 };
 
+void VDC::FindSprites(void)
+{
+	unsigned i, y;
+
+	memset(sprite_lines, 0, sizeof(sprite_lines));
+
+	for(i = 0; i < 64; i++)
+	{
+		const unsigned word = i >> 5;
+		const uint32 bit = (uint32)1 << (i & 31);
+		const unsigned top = SAT[i * 4 + 0] & 0x3FF;
+		const unsigned bottom = top + sprite_height_tab[(SAT[i * 4 + 3] >> 12) & 3];
+
+		for(y = top; y < bottom; y++)
+			sprite_lines[y][word] |= bit;
+	}
+
+	sprite_lines_valid = true;
+}
+
 void VDC::FetchSpriteData(void)
 {
-	const int32 line = (int32)RCRCount + 0x40;
+	const uint32 line = RCRCount + 0x40;
+	unsigned word = 0;
+	uint32 found = 0;
 
 	active_sprites = 0;
 
-	// First, grab the up to 16 sprites.
-	for(int i = 0; i < 64; i++)
-	{
-		// Unsigned, so that it also covers the lines above the sprite.
-		const uint32 line_in_sprite = line - (int32)(SAT[i * 4 + 0] & 0x3FF);
+	if(!sprite_lines_valid)
+		FindSprites();
 
-		if(line_in_sprite >= sprite_height_tab[(SAT[i * 4 + 3] >> 12) & 3])
+	if(line < SPRITE_LINES)
+		found = sprite_lines[line][0];
+	else
+		word = 1;
+
+	// First, grab the up to 16 sprites.
+	for(;;)
+	{
+		if(!found)
+		{
+			if(word)
+				break;
+			word = 1;
+			found = sprite_lines[line][1];
 			continue;
+		}
+
+		const unsigned i = word * 32 + compat_ctz(found);
+		const uint32 line_in_sprite = line - (SAT[i * 4 + 0] & 0x3FF);
+
+		found &= found - 1;
 
 		uint16 x = (SAT[i * 4 + 1] & 0x3FF);
 		uint16 no = (SAT[i * 4 + 2] >> 1) & 0x3FF;	// Todo, cg mode bit
@@ -771,7 +810,10 @@ void VDC::FetchSpriteData(void)
 
 void VDC::DrawSprites(uint16 *target, int enabled)
 {
-	MDFN_ALIGN(16) uint16 sprite_line_buf[1024];
+	// With room for the sprites that are partly off the line
+	enum { MARGIN = 32 };
+	MDFN_ALIGN(16) uint16 line_buf[MARGIN + 1024 + MARGIN];
+	uint16 *const sprite_line_buf = &line_buf[MARGIN];
 	uint32 display_width, start, end;
 	int32 lo, hi;
 	int32 x;
@@ -794,17 +836,23 @@ void VDC::DrawSprites(uint16 *target, int enabled)
 	{
 		const int32 pos = (int32)SpriteList[i].x - 0x20 + (int32)start;
 
+		if(pos >= (int32)end)
+			continue;
 		if(lo > pos)
 			lo = pos;
 		if(hi < pos + 16)
 			hi = pos + 16;
 	}
+
+	// The loops take 8 pixels at a time, and so do the ends of the line.
+	lo &= ~7;
+	hi = (hi + 7) & ~7;
+	if(lo < hi)
+		memset(&sprite_line_buf[lo], 0, (hi - lo) * sizeof(uint16));
 	if(lo < (int32)start)
 		lo = start;
 	if(hi > (int32)end)
 		hi = end;
-	if(lo < hi)
-		memset(&sprite_line_buf[lo], 0, (hi - lo) * sizeof(uint16));
 
 	for(i = active_sprites - 1; i >= 0; i--)
 	{
@@ -814,18 +862,11 @@ void VDC::DrawSprites(uint16 *target, int enabled)
 		const uint16 attr = 0x100 | spr->palette_index | ((spr->flags & SPRF_PRIORITY) ? 0x200 : 0);
 		uint64 rows[2];
 		uint8 pix[16];
-		int32 first = 0;
-		int32 last = 16;
-		uint16 *dest;
 
 		if(!(pd[0] | pd[1] | pd[2] | pd[3]))
 			continue;
 
-		if(pos < (int32)start)
-			first = (int32)start - pos;
-		if(pos + 16 > (int32)end)
-			last = (int32)end - pos;
-		if(first >= last)
+		if(pos + 16 <= (int32)start || pos >= (int32)end)
 			continue;
 
 		if(spr->flags & SPRF_HFLIP)
@@ -843,6 +884,8 @@ void VDC::DrawSprites(uint16 *target, int enabled)
 		if((spr->flags & SPRF_SPRITE0) && (CR & 0x01))
 		{
 			bool hit = false;
+			const int32 first = (pos < (int32)start) ? (int32)start - pos : 0;
+			const int32 last = (pos + 16 > (int32)end) ? (int32)end - pos : 16;
 
 			for(x = first; x < last; x++)
 				hit |= pix[x] && (sprite_line_buf[pos + x] & 0xF);
@@ -854,30 +897,12 @@ void VDC::DrawSprites(uint16 *target, int enabled)
 			}
 		}
 
-		if(first == 0 && last == 16)
-		{
-			dest = &sprite_line_buf[pos];
-			for(x = 0; x < 16; x++)
-				dest[x] = pix[x] ? (uint16)(pix[x] | attr) : dest[x];
-		}
-		else
-		{
-			for(x = first; x < last; x++)
-				if(pix[x])
-					sprite_line_buf[pos + x] = pix[x] | attr;
-		}
+		pixels_sprite(&sprite_line_buf[pos], pix, attr);
 	}
 
-	if(enabled)
-	{
-		for(x = lo; x < hi; x++)
-		{
-			const uint16 spr = sprite_line_buf[x];
-			const uint16 bg = target[x];
+	if(enabled && lo < hi)
+		pixels_overlay(&target[lo], &sprite_line_buf[lo], hi - lo);
 
-			target[x] = ((spr & 0x0F) && (!(bg & 0x0F) || (spr & 0x200))) ? (uint16)(spr & 0x1FF) : bg;
-		}
-	}
 	active_sprites = 0;
 }
 
@@ -1094,6 +1119,7 @@ int32 VDC::Reset(void)
 {
 	memset(VRAM, 0, sizeof(VRAM));
 	memset(SAT, 0, sizeof(SAT));
+	sprite_lines_valid = false;
 	memset(SpriteList, 0, sizeof(SpriteList));
 
 	memset(bg_tile_cache, 0, sizeof(bg_tile_cache));
@@ -1212,8 +1238,6 @@ void VDC::SetVRAMSize(const uint32 par_VRAM_Size)
 	assert(par_VRAM_Size >= 16 && par_VRAM_Size <= 65536);
 
 	VRAM_Size = par_VRAM_Size;
-	VRAM_SizeMask = VRAM_Size - 1;
-	VRAM_BGTileNoMask = VRAM_SizeMask / 16;
 
 	// for(uint32 A = std::min<uint32>(old_VRAM_Size, par_VRAM_Size); A < 65536; A += 16)
 	//  FixTileCache(A);
@@ -1384,6 +1408,7 @@ int VDC::StateAction(StateMem *sm, const unsigned load, const bool data_only, co
 
 		VDMA_CycleCounter &= 0x1;
 		//
+		sprite_lines_valid = false;
 		UnpackSprites();
 		if(active_sprites < 0 || active_sprites > 64 * 2)
 			active_sprites = 0;

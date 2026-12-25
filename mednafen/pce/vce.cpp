@@ -28,6 +28,7 @@
 #include <mednafen/video.h>
 #include "vce.h"
 #include <mednafen/hw_video/huc6270/vdc.h>
+#include <mednafen/hw_video/huc6270/pixels.h>
 #include "pcecd.h"
 #include <math.h>
 #include <mednafen/settings.h>
@@ -208,6 +209,7 @@ VCE::VCE(const bool want_sgfx, const uint32 vram_size)
 	SetVDCUnlimitedSprites(false);
 
 	memset(surf_clut, 0, sizeof(surf_clut));
+	memset(blank_line, 0, sizeof(blank_line));
 
 	SetShowHorizOS(false);
 }
@@ -448,6 +450,7 @@ void VCE::MixVDCs(uint16 *out, const VDC_Span *spans, int32 count)
 {
 	static const uint8 prio_select[4] = { 1, 1, 0, 0 };
 	static const uint8 prio_shift[4] = { 4, 0, 4, 0 };
+	static const enum pixels_mix mix_mode[4] = { PIXELS_FIRST, PIXELS_SPRITES_2, PIXELS_BACKGROUND_2, PIXELS_FIRST };
 	const uint16 *pixels[2];
 	int32 pos = 0;
 	unsigned chip;
@@ -458,10 +461,14 @@ void VCE::MixVDCs(uint16 *out, const VDC_Span *spans, int32 count)
 
 		if(!pixels[chip])
 		{
-			int32 i;
-			for(i = 0; i < count; i++)
-				pixel_buffer[chip][i] = spans[chip].fill;
-			pixels[chip] = pixel_buffer[chip];
+			// It is the same one all the time
+			if(blank_line[chip][0] != spans[chip].fill)
+			{
+				unsigned i;
+				for(i = 0; i < 2048; i++)
+					blank_line[chip][i] = spans[chip].fill;
+			}
+			pixels[chip] = blank_line[chip];
 		}
 	}
 
@@ -472,7 +479,6 @@ void VCE::MixVDCs(uint16 *out, const VDC_Span *spans, int32 count)
 		uint16 *dest = out + pos;
 		int32 run = count - pos;
 		int in_window = 0;
-		int32 i;
 		uint8 pb;
 
 		for(chip = 0; chip < 2; chip++)
@@ -501,42 +507,17 @@ void VCE::MixVDCs(uint16 *out, const VDC_Span *spans, int32 count)
 
 		case 1:
 			// A transparent pixel falls through to the other, disabled chip
-			for(i = 0; i < run; i++)
-				dest[i] = (a[i] & 0xF) ? (a[i] & 0x1FF) : 0;
+			pixels_single(dest, a, run, 1);
 			break;
 
 		case 2:
-			for(i = 0; i < run; i++)
-				dest[i] = b[i] & 0x1FF;
+			pixels_single(dest, b, run, 0);
 			break;
 
 		case 3:
-			switch(pb >> 2)
-			{
-			default:
-				for(i = 0; i < run; i++)
-					dest[i] = ((a[i] & 0xF) ? a[i] : b[i]) & 0x1FF;
-				break;
-
-			/* Dai MakaiMura uses setting 1, and expects VDC #2 sprites in front of VDC #1 background, but
-				behind VDC #1's sprites.
-			*/
-			case 1:
-				for(i = 0; i < run; i++)
-				{
-					const bool behind = (b[i] & 0x100) && !(a[i] & 0x100) && (b[i] & 0xF);
-					dest[i] = ((a[i] & 0xF) && !behind ? a[i] : b[i]) & 0x1FF;
-				}
-				break;
-
-			case 2:
-				for(i = 0; i < run; i++)
-				{
-					const bool behind = (a[i] & 0x100) && !(b[i] & 0x100) && (b[i] & 0xF);
-					dest[i] = ((a[i] & 0xF) && !behind ? a[i] : b[i]) & 0x1FF;
-				}
-				break;
-			}
+			// Dai MakaiMura uses setting 1, and expects VDC #2 sprites in front of VDC #1 background, but
+			// behind VDC #1's sprites.
+			pixels_mix(dest, a, b, run, mix_mode[pb >> 2]);
 			break;
 		}
 		pos += run;
