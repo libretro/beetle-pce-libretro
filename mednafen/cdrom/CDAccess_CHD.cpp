@@ -295,76 +295,32 @@ CDAccess_CHD::~CDAccess_CHD()
     free(hunkmem);
 }
 
-bool CDAccess_CHD::Read_CHD_Hunk_RAW(uint8_t *buf, int32_t lba, CHDFILE_TRACK_INFO* track)
+/* Lends the sector in the decoded hunk, until the next call. NULL if the hunk
+ * cannot be read. */
+const uint8_t *CDAccess_CHD::LendSector(int32_t lba, const CHDFILE_TRACK_INFO* track)
 {
   const chd_header *head = chd_get_header(chd);
   int cad = lba - track->LBA + track->fileOffset;
   int sph = head->hunkbytes / (2352 + 96);
-  int hunknum = cad / sph; //(cad * head->unitbytes) / head->hunkbytes;
-  int hunkofs = cad % sph; //(cad * head->unitbytes) % head->hunkbytes;
-  int err = CHDERR_NONE;
+  int hunknum = cad / sph;
+  int hunkofs = cad % sph;
 
   /* each hunk holds ~8 sectors, optimize when reading contiguous sectors */
   if (hunknum != oldhunk)
   {
-    err = chd_read(chd, hunknum, hunkmem);
+    int err = chd_read(chd, hunknum, hunkmem);
+
     if (err != CHDERR_NONE)
+    {
       log_cb(RETRO_LOG_ERROR, "chd_read_sector failed lba=%d error=%d\n", lba, err);
-    else
-      oldhunk = hunknum;
+      oldhunk = -1;
+      return NULL;
+    }
+
+    oldhunk = hunknum;
   }
 
-  memcpy(buf, hunkmem + hunkofs * (2352 + 96), 2352);
-
-  return err;
-}
-
-bool CDAccess_CHD::Read_CHD_Hunk_M1(uint8_t *buf, int32_t lba, CHDFILE_TRACK_INFO* track)
-{
-  const chd_header *head = chd_get_header(chd);
-  int cad = lba - track->LBA + track->fileOffset;
-  int sph = head->hunkbytes / (2352 + 96);
-  int hunknum = cad / sph; //(cad * head->unitbytes) / head->hunkbytes;
-  int hunkofs = cad % sph; //(cad * head->unitbytes) % head->hunkbytes;
-  int err = CHDERR_NONE;
-
-  /* each hunk holds ~8 sectors, optimize when reading contiguous sectors */
-  if (hunknum != oldhunk)
-  {
-    err = chd_read(chd, hunknum, hunkmem);
-    if (err != CHDERR_NONE)
-      log_cb(RETRO_LOG_ERROR, "chd_read_sector failed lba=%d error=%d\n", lba, err);
-    else
-      oldhunk = hunknum;
-  }
-
-  memcpy(buf + 16, hunkmem + hunkofs * (2352 + 96), 2048);
-
-  return err;
-}
-
-bool CDAccess_CHD::Read_CHD_Hunk_M2(uint8_t *buf, int32_t lba, CHDFILE_TRACK_INFO* track)
-{
-  const chd_header *head = chd_get_header(chd);
-  int cad = lba - track->LBA + track->fileOffset;
-  int sph = head->hunkbytes / (2352 + 96);
-  int hunknum = cad / sph; //(cad * head->unitbytes) / head->hunkbytes;
-  int hunkofs = cad % sph; //(cad * head->unitbytes) % head->hunkbytes;
-  int err = CHDERR_NONE;
-
-  /* each hunk holds ~8 sectors, optimize when reading contiguous sectors */
-  if (hunknum != oldhunk)
-  {
-    err = chd_read(chd, hunknum, hunkmem);
-    if (err != CHDERR_NONE)
-      log_cb(RETRO_LOG_ERROR, "chd_read_sector failed lba=%d error=%d\n", lba, err);
-    else
-      oldhunk = hunknum;
-  }
-
-  memcpy(buf + 16, hunkmem + hunkofs * (2352 + 96), 2336);
-
-  return err;
+  return hunkmem + hunkofs * (2352 + 96);
 }
 
 bool CDAccess_CHD::Read_Raw_Sector(uint8_t *buf, int32_t lba)
@@ -448,46 +404,40 @@ bool CDAccess_CHD::Read_Raw_Sector(uint8_t *buf, int32_t lba)
   }
   else
   {
+    const uint8_t *sector = LendSector(lba, ct);
+
+    if (!sector)
+      memset(buf, 0, 2352);
+    else switch (ct->DIFormat)
     {
-      switch (ct->DIFormat)
-      {
       case DI_FORMAT_AUDIO:
-        Read_CHD_Hunk_RAW(buf, lba, ct);
         if (ct->RawAudioMSBFirst)
-          Endian_A16_Swap(buf, 588 * 2);
+        {
+          for (int i = 0; i < 2352; i += 2)
+          {
+            buf[i + 0] = sector[i + 1];
+            buf[i + 1] = sector[i + 0];
+          }
+        }
+        else
+          memcpy(buf, sector, 2352);
         break;
 
       case DI_FORMAT_MODE1:
-        Read_CHD_Hunk_M1(buf, lba, ct);
+        memcpy(buf + 16, sector, 2048);
         encode_mode1_sector(lba + 150, buf);
         break;
 
       case DI_FORMAT_MODE1_RAW:
       case DI_FORMAT_MODE2_RAW:
       case DI_FORMAT_CDI_RAW:
-        Read_CHD_Hunk_RAW(buf, lba, ct);
+        memcpy(buf, sector, 2352);
         break;
 
       case DI_FORMAT_MODE2:
-        Read_CHD_Hunk_M2(buf, lba, ct);
+        memcpy(buf + 16, sector, 2336);
         encode_mode2_sector(lba + 150, buf);
         break;
-
-      // FIXME: M2F1, M2F2, does sub-header come before or after user data(standards say before, but I wonder
-      // about cdrdao...).
-      case DI_FORMAT_MODE2_FORM1:
-        // ct->fp->read(buf + 24, 2048);
-        //encode_mode2_form1_sector(lba + 150, buf);
-        break;
-
-      case DI_FORMAT_MODE2_FORM2:
-        //ct->fp->read(buf + 24, 2324);
-        //encode_mode2_form2_sector(lba + 150, buf);
-        break;
-      }
-
-      //if(ct->SubchannelMode)
-      //   ct->fp->read(buf + 2352, 96);
     }
   } // end if audible part of audio track read.
 

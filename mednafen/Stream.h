@@ -26,6 +26,11 @@ class Stream
 
  virtual void seek(int64 offset, int whence) = 0;
  virtual int64 tell(void) = 0;
+
+ // Reads from an absolute position. The stream's own position is undefined
+ // afterwards.
+ virtual uint64 read_at(void *data, uint64 count, int64 offset);
+
  virtual int64 size(void) = 0;
  virtual void close(void) = 0;	// Flushes(in the case of writeable streams) and closes the stream.
 				// Necessary since this operation can fail(running out of disk space, for instance),

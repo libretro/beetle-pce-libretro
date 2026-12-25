@@ -19,14 +19,7 @@ extern int setting_pce_resamp_quality;
 extern int setting_pce_multitap;
 extern int setting_pce_scaling;
 extern uint32_t setting_pce_cdspeed;
-extern std::string setting_pce_cdbios;
-extern std::string setting_pce_gecdbios;
+extern const char *setting_pce_cdbios;
+extern const char *setting_pce_gecdbios;
 
-// This should assert() or something if the setting isn't found, since it would
-// be a totally tubular error!
-uint64 MDFN_GetSettingUI(const char *name);
-int64 MDFN_GetSettingI(const char *name);
-double MDFN_GetSettingF(const char *name);
-bool MDFN_GetSettingB(const char *name);
-std::string MDFN_GetSettingS(const char *name);
 #endif

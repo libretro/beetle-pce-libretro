@@ -83,10 +83,6 @@ ifneq ($(HAVE_GRIFFIN), 1)
 		$(MEDNAFEN_DIR)/hw_video/huc6270/vdc.cpp
 endif
 
-ifeq ($(NEED_BLIP), 1)
-	SOURCES_C += $(MEDNAFEN_DIR)/sound/Blip_Buffer.c
-endif
-
 ifeq ($(HAVE_HES), 1)
 	SOURCES_CXX += $(CORE_EMU_DIR)/hes.cpp
 endif
@@ -135,7 +131,6 @@ ifneq ($(HAVE_GRIFFIN),1)
 		$(CDROM_DIR)/lec.cpp \
 		$(CDROM_DIR)/galois.cpp \
 		$(CDROM_DIR)/recover-raw.cpp \
-		$(CDROM_DIR)/l-ec.cpp \
 		$(CDROM_DIR)/edc_crc32.cpp \
 		$(CDROM_DIR)/scsicd.cpp
 endif

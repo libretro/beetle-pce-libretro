@@ -67,6 +67,26 @@ int64_t FileStream::tell(void)
    return filestream_tell(fp);
 }
 
+uint64_t FileStream::read_at(void *data, uint64_t count, int64_t offset)
+{
+   int64_t ret;
+
+   if (!fp)
+      return 0;
+
+   /* One call where the file system can do it, and no read-ahead buffer in
+    * between */
+   if ((ret = filestream_read_at(fp, data, count, offset)) < 0)
+   {
+      if (filestream_seek(fp, offset, RETRO_VFS_SEEK_POSITION_START) < 0)
+         return 0;
+      if ((ret = filestream_read(fp, data, count)) < 0)
+         return 0;
+   }
+
+   return ret;
+}
+
 int64_t FileStream::size(void)
 {
    if (!fp)

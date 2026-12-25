@@ -122,6 +122,9 @@ uint64 MemoryStream::read(void *data, uint64 count)
    if((uint64)position > (data_buffer_size - count))
       count = data_buffer_size - position;
 
+   if(!count)
+      return 0;
+
    memmove(data, &data_buffer[position], count);
    position += count;
 
@@ -161,6 +164,19 @@ void MemoryStream::seek(int64 offset, int whence)
   grow_if_necessary(new_position);
 
  position = new_position;
+}
+
+uint64 MemoryStream::read_at(void *data, uint64 count, int64 offset)
+{
+   if(offset < 0 || (uint64)offset >= data_buffer_size)
+      return 0;
+
+   if(count > data_buffer_size - offset)
+      count = data_buffer_size - offset;
+
+   memcpy(data, &data_buffer[offset], count);
+
+   return count;
 }
 
 int64 MemoryStream::tell(void)

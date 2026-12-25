@@ -46,6 +46,7 @@ class MemoryStream : public Stream
  virtual void write(const void *data, uint64 count);
  virtual void seek(int64 offset, int whence);
  virtual int64 tell(void);
+ virtual uint64 read_at(void *data, uint64 count, int64 offset);
  virtual int64 size(void);
  virtual void close(void);
 

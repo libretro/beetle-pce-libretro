@@ -21,7 +21,7 @@ extern uint8 BaseRAM[32768];
 extern bool PCE_ACEnabled; // Arcade Card emulation enabled?
 extern void PCE_Power(void);
 
-extern MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, const char *ext);
+extern MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool persistent, const char *ext);
 extern MDFN_COLD int PCE_LoadCD(std::vector<CDIF *> *CDInterfaces);
 extern MDFN_COLD void PCE_CloseGame(void);
 

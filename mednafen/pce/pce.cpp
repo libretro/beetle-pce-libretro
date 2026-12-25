@@ -30,6 +30,8 @@
 #include "../FileStream.h"
 #include "../sound/OwlResampler.h"
 
+extern std::string retro_base_directory;
+
 static std::vector<CDIF*> *cdifs = NULL;
 
 HuC6280 HuCPU;
@@ -242,11 +244,11 @@ static void SetCDSettings(void)
 	PCECD_Settings cd_settings;
 	memset(&cd_settings, 0, sizeof(PCECD_Settings));
 
-	cdpsgvolume = (double)MDFN_GetSettingUI("pce.cdpsgvolume") / 100;
-	cd_settings.CDDA_Volume = (double)MDFN_GetSettingUI("pce.cddavolume") / 100;
-	cd_settings.ADPCM_Volume = (double)MDFN_GetSettingUI("pce.adpcmvolume") / 100;
-	cd_settings.ADPCM_ExtraPrecision = MDFN_GetSettingB("pce.adpcmextraprec");
-	cd_settings.CD_Speed = MDFN_GetSettingUI("pce.cdspeed");
+	cdpsgvolume = (double)setting_pce_cdpsgvolume / 100;
+	cd_settings.CDDA_Volume = (double)setting_pce_cddavolume / 100;
+	cd_settings.ADPCM_Volume = (double)setting_pce_adpcmvolume / 100;
+	cd_settings.ADPCM_ExtraPrecision = setting_pce_adpcmextraprec;
+	cd_settings.CD_Speed = setting_pce_cdspeed;
 
 	PCECD_SetSettings(&cd_settings);
 	psg->SetVolume(0.678 * cdpsgvolume);
@@ -267,19 +269,23 @@ static const struct
 	{ 0, "" }
 };
 
-MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, const char *ext)
+MDFN_COLD int PCE_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool persistent, const char *ext)
 {
 	uint32 crc;
 
 	// Nothing but an optional copier header
 	if(!(size & ~(size_t)512))
+	{
+		if(file)
+			file_close(file);
 		return 0;
+	}
 
 	IsSGX = false;
 
 	LoadCommonPre();
 
-	crc = HuC_Load(data, size, MDFN_GetSettingB("pce.disable_bram_hucard"));
+	crc = HuC_Load(data, size, file, persistent);
 
 	if(!strcmp(ext, "sgx"))
 		IsSGX = true;
@@ -306,7 +312,7 @@ static MDFN_COLD void LoadCommonPre(void)
 		HRBufs[ch] = new OwlBuffer();
 
 	// FIXME:  Make these globals less global!
-	PCE_ACEnabled = MDFN_GetSettingB("pce.arcadecard");
+	PCE_ACEnabled = setting_pce_arcadecard;
 
 	HuCPU.Init(0);
 
@@ -324,13 +330,10 @@ static MDFN_COLD void LoadCommonPre(void)
 static MDFN_COLD int LoadCommon(void)
 { 
 	int i;
-	IsSGX |= MDFN_GetSettingB("pce.forcesgx") ? 1 : 0;
-
-	// Don't modify IsSGX past this point.
-	const uint32 vram_size = MDFN_GetSettingUI("pce.vramsize");
+	const uint32 vram_size = 32768;
 
 	vce = new VCE(IsSGX, vram_size);
-	vce->SetVDCUnlimitedSprites(MDFN_GetSettingB("pce.nospritelimit"));
+	vce->SetVDCUnlimitedSprites(setting_pce_nospritelimit);
 
 	for(i = 0xF8; i < 0xFC; i++)
 	{
@@ -346,9 +349,9 @@ static MDFN_COLD int LoadCommon(void)
 	HuCPU.SetReadHandler(0xFF, IORead);
 	HuCPU.SetWriteHandler(0xFF, IOWrite);
 	
-	HuCPU.SetOverclock(MDFN_GetSettingUI("pce.ocmultiplier"));
+	HuCPU.SetOverclock(setting_pce_overclocked);
 
-	int psgrevision = MDFN_GetSettingI("pce.psgrevision");
+	int psgrevision = setting_pce_psgrevision;
 
 	if(psgrevision == PCE_PSG::_REVISION_COUNT)
 	{
@@ -369,7 +372,7 @@ static MDFN_COLD int LoadCommon(void)
 	for(unsigned int i = 0; i < 0x100; i++)
 		NonCheatPCERead[i] = HuCPU.GetReadHandler(i);
 
-	vce->SetShowHorizOS(MDFN_GetSettingB("pce.h_overscan")); 
+	vce->SetShowHorizOS(setting_pce_h_overscan); 
 
 	return(1);
 }
@@ -447,8 +450,7 @@ MDFN_COLD int PCE_LoadCD(std::vector<CDIF *> *CDInterfaces)
 
 	LoadCommonPre();
 
-	const char *bios_sname = DetectGECD((*CDInterfaces)[0]) ? "pce.gecdbios" : "pce.cdbios";
-	std::string bios_path = MDFN_GetSettingS("filesys.path_firmware") + "/" + MDFN_GetSettingS(bios_sname).c_str();
+	std::string bios_path = retro_base_directory + "/" + (DetectGECD((*CDInterfaces)[0]) ? setting_pce_gecdbios : setting_pce_cdbios);
 
 	MDFNFILE *fp = file_open(bios_path.c_str());
 	if (!fp)
@@ -457,10 +459,14 @@ MDFN_COLD int PCE_LoadCD(std::vector<CDIF *> *CDInterfaces)
 		return 0;
 	}
 
-	bool disable_bram_cd = MDFN_GetSettingB("pce.disable_bram_cd");
+	if(!(fp->size & ~(int64)512))
+	{
+		MDFN_DispMessage("Firmware is empty: '%s'", bios_path.c_str());
+		file_close(fp);
+		return 0;
+	}
 
-	HuC_Load(fp->data, fp->size, disable_bram_cd, PCE_ACEnabled ? SYSCARD_ARCADE : SYSCARD_3);
-	file_close(fp);
+	HuC_Load(fp->data, fp->size, fp, false, false, PCE_ACEnabled ? SYSCARD_ARCADE : SYSCARD_3);
 
 	ADPCMBuf = new RavenBuffer();
 	for(unsigned lr = 0; lr < 2; lr++)
@@ -526,7 +532,6 @@ static MDFN_COLD void Cleanup(void)
 
 MDFN_COLD void PCE_CloseGame(void)
 {
-	HuC_SaveNV();
 	Cleanup();
 }
 
@@ -737,7 +742,7 @@ static bool SetSoundRate(double rate)
 	if(rate > 0)
 	{
 		uint8_t i;
-		HRRes = new OwlResampler(PCE_MASTER_CLOCK / 12, rate, MDFN_GetSettingF("pce.resamp_rate_error"), 20, MDFN_GetSettingUI("pce.resamp_quality"));
+		HRRes = new OwlResampler(PCE_MASTER_CLOCK / 12, rate, 0.0000009, 20, setting_pce_resamp_quality);
 		for(i = 0; i < 2; i++)
 			HRRes->ResetBufResampState(HRBufs[i]);
 	}
@@ -752,8 +757,8 @@ void SettingsChanged(void)
 
 	PCEINPUT_SettingChanged("input");
 
-	HuCPU.SetOverclock(MDFN_GetSettingUI("pce.ocmultiplier"));
+	HuCPU.SetOverclock(setting_pce_overclocked);
 
-	vce->SetVDCUnlimitedSprites(MDFN_GetSettingB("pce.nospritelimit"));
-	vce->SetShowHorizOS(MDFN_GetSettingB("pce.h_overscan"));
+	vce->SetVDCUnlimitedSprites(setting_pce_nospritelimit);
+	vce->SetShowHorizOS(setting_pce_h_overscan);
 }

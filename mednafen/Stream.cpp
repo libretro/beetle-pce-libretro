@@ -46,3 +46,9 @@ int Stream::get_line(std::string &str)
 
  return(-1);
 }
+
+uint64 Stream::read_at(void *data, uint64 count, int64 offset)
+{
+ seek(offset, SEEK_SET);
+ return read(data, count);
+}

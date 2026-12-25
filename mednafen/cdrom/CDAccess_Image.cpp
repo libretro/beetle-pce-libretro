@@ -1096,8 +1096,9 @@ bool CDAccess_Image::Read_Raw_Sector(uint8_t *buf, int32_t lba)
    {
       if(ct->AReader)
       {
-         int16_t AudioBuf[588 * 2];
-         uint64_t frames_read = ct->AReader->Read((ct->FileOffset / 4) + (lba - ct->LBA) * 588, AudioBuf, 588);
+         /* Decoded in place: the sector buffer is as good as any other */
+         int16_t *audio       = (int16_t*)buf;
+         uint64_t frames_read = ct->AReader->Read((ct->FileOffset / 4) + (lba - ct->LBA) * 588, audio, 588);
 
          ct->LastSamplePos += frames_read;
 
@@ -1105,10 +1106,11 @@ bool CDAccess_Image::Read_Raw_Sector(uint8_t *buf, int32_t lba)
             frames_read = 0;
 
          if(frames_read < 588)
-            memset((uint8_t *)AudioBuf + frames_read * 2 * sizeof(int16_t), 0, (588 - frames_read) * 2 * sizeof(int16_t));
+            memset(buf + frames_read * 2 * sizeof(int16_t), 0, (588 - frames_read) * 2 * sizeof(int16_t));
 
-         for(int i = 0; i < 588 * 2; i++)
-            MDFN_en16lsb(buf + i * 2, AudioBuf[i]);
+#ifdef MSB_FIRST
+         Endian_A16_Swap(buf, 588 * 2);
+#endif
       }
       else	// Binary, woo.
       {
@@ -1120,30 +1122,30 @@ bool CDAccess_Image::Read_Raw_Sector(uint8_t *buf, int32_t lba)
          if(ct->SubchannelMode)
             SeekPos += 96 * (lba - ct->LBA);
 
-         ct->fp->seek(SeekPos, SEEK_SET);
+         long DataLen = DI_Size_Table[ct->DIFormat];
 
          switch(ct->DIFormat)
          {
             case DI_FORMAT_AUDIO:
-               ct->fp->read(buf, 2352);
+               ct->fp->read_at(buf, DataLen, SeekPos);
 
                if(ct->RawAudioMSBFirst)
                   Endian_A16_Swap(buf, 588 * 2);
                break;
 
             case DI_FORMAT_MODE1:
-               ct->fp->read(buf + 12 + 3 + 1, 2048);
+               ct->fp->read_at(buf + 16, DataLen, SeekPos);
                encode_mode1_sector(lba + 150, buf);
                break;
 
             case DI_FORMAT_MODE1_RAW:
             case DI_FORMAT_MODE2_RAW:
             case DI_FORMAT_CDI_RAW:
-               ct->fp->read(buf, 2352);
+               ct->fp->read_at(buf, DataLen, SeekPos);
                break;
 
             case DI_FORMAT_MODE2:
-               ct->fp->read(buf + 16, 2336);
+               ct->fp->read_at(buf + 16, DataLen, SeekPos);
                encode_mode2_sector(lba + 150, buf);
                break;
 
@@ -1151,19 +1153,19 @@ bool CDAccess_Image::Read_Raw_Sector(uint8_t *buf, int32_t lba)
                // FIXME: M2F1, M2F2, does sub-header come before or after user data(standards say before, but I wonder
                // about cdrdao...).
             case DI_FORMAT_MODE2_FORM1:
-               ct->fp->read(buf + 24, 2048);
+               ct->fp->read_at(buf + 24, DataLen, SeekPos);
                //encode_mode2_form1_sector(lba + 150, buf);
                break;
 
             case DI_FORMAT_MODE2_FORM2:
-               ct->fp->read(buf + 24, 2324);
+               ct->fp->read_at(buf + 24, DataLen, SeekPos);
                //encode_mode2_form2_sector(lba + 150, buf);
                break;
 
          }
 
          if(ct->SubchannelMode)
-            ct->fp->read(buf + 2352, 96);
+            ct->fp->read_at(buf + 2352, 96, SeekPos + DataLen);
       }
    } // end if audible part of audio track read.
 

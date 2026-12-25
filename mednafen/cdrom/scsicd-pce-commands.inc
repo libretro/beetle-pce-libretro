@@ -156,7 +156,7 @@ static void DoNEC_PCE_PAUSE(const uint8_t *cdb)
 static void DoNEC_PCE_READSUBQ(const uint8_t *cdb)
 {
  uint8_t *SubQBuf = cd.SubQBuf[QMode_Time];
- uint8_t data_in[8192];
+ uint8_t data_in[10];
 
  memset(data_in, 0x00, 10);
 
@@ -192,7 +192,7 @@ static void DoNEC_PCE_GETDIRINFO(const uint8_t *cdb)
  //	Returned data lengths on real PCE are not confirmed.
  //	Mode 0x03 behavior not tested on real PCE
 
- uint8_t data_in[2048];
+ uint8_t data_in[4];
  uint32 data_in_size = 0;
 
  memset(data_in, 0, sizeof(data_in));

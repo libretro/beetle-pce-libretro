@@ -33,7 +33,9 @@ static bool BRAM_Disabled;       // Cached at game load, don't remove this cachi
 ArcadeCard *arcade_card = NULL;
 
 static MCGenjin *mcg = NULL;
-static uint8 *HuCROM = NULL;
+static uint8 *HuCROM = NULL;			// Never written to
+static uint8 *HuCROMAlloc = NULL;		// The copy HuCROM points to, if one had to be made
+static struct MDFNFILE *HuCROMFile = NULL;	// The loaded file it points into otherwise, or NULL if the frontend lends it
 static uint8 *ROMMap[0x100] = { NULL };
 
 bool IsPopulous;
@@ -49,11 +51,19 @@ static uint8 *SysCardRAM = NULL;
 
 static void Cleanup(void)
 {
-	if(HuCROM)
+	if(HuCROMAlloc)
 	{
-		delete[] HuCROM;
-		HuCROM = NULL;
+		delete[] HuCROMAlloc;
+		HuCROMAlloc = NULL;
 	}
+
+	if(HuCROMFile)
+	{
+		file_close(HuCROMFile);
+		HuCROMFile = NULL;
+	}
+
+	HuCROM = NULL;
 
 	if(PopRAM)
 	{
@@ -182,7 +192,7 @@ static DECLFW(MCG_WriteHandler)
 	mcg->Write(HuCPU.Timestamp(), A, V);
 }
 
-uint32 HuC_Load(const uint8_t *data, size_t size, bool DisableBRAM, SysCardType syscard)
+uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool persistent, bool DisableBRAM, SysCardType syscard)
 {
 	uint32 crc = 0;
 	const uint32 sf2_threshold = 2048 * 1024;
@@ -201,15 +211,8 @@ uint32 HuC_Load(const uint8_t *data, size_t size, bool DisableBRAM, SysCardType 
 	}
 	m_len = (len + 8191) &~ 8191;
 
-	if(size >= 8192)
-	{
-		uint8 buf[8192];
-
-		memcpy(buf, data, 8192);
-
-		if(!memcmp(buf + 0x1FD0, "MCGENJIN", 8))
-			mcg_mapper = true;
-	}
+	if(size >= 8192 && !memcmp(data + 0x1FD0, "MCGENJIN", 8))
+		mcg_mapper = true;
 
 	if(!syscard && m_len >= sf2_threshold && !mcg_mapper)
 	{
@@ -275,9 +278,22 @@ uint32 HuC_Load(const uint8_t *data, size_t size, bool DisableBRAM, SysCardType 
 		goto BRAM_Init; // SO EVIL YES EVVIIIIIL(FIXME)
 	}
 
-	HuCROM = new uint8[m_len];
-	memset(HuCROM, 0xFF, m_len);
-	memcpy(HuCROM, data, min_T<uint64>(m_len, size));
+	if(m_len == size && (file || persistent))
+	{
+		// Run from where it already is
+		HuCROM = (uint8 *)data;
+		HuCROMFile = file;
+		file = NULL;
+	}
+	else
+	{
+		const size_t copy_len = min_T<uint64>(m_len, size);
+
+		HuCROMAlloc = new uint8[m_len];
+		memcpy(HuCROMAlloc, data, copy_len);
+		memset(HuCROMAlloc + copy_len, 0xFF, m_len - copy_len);
+		HuCROM = HuCROMAlloc;
+	}
 	crc = encoding_crc32(0, HuCROM, min_T<uint64>(m_len, len));
 
 	if(m_len == 0x60000)
@@ -416,7 +432,10 @@ uint32 HuC_Load(const uint8_t *data, size_t size, bool DisableBRAM, SysCardType 
 	}	// end else to if(syscard)
 
 BRAM_Init:
-		
+
+	if(file)
+		file_close(file);
+
 	BRAM_Disabled = DisableBRAM;
 	if(BRAM_Disabled)
 		UseBRAM = false;
@@ -436,20 +455,6 @@ BRAM_Init:
 	return crc;
 }
 
-
-bool IsBRAMUsed(void)
-{
-	if(BRAM_Disabled)
-		return(false);
-
-	if(memcmp(SaveRAM, BRAM_Init_String, 8)) // HUBM string is modified/missing
-		return(1);
-
-	for(int x = 8; x < 2048; x++)
-		if(SaveRAM[x]) return(1);
-
-	return(0);
-}
 
 int HuC_StateAction(StateMem *sm, const unsigned load, const bool data_only)
 {
@@ -483,46 +488,6 @@ int HuC_StateAction(StateMem *sm, const unsigned load, const bool data_only)
 	return ret;
 }
 
-void HuC_SaveNV(void)
-{
-	if(mcg)
-	{
-		for(unsigned i = 0; i < mcg->GetNVPDC(); i++)
-		{
-			uint32 nvs = mcg->GetNVSize(i);
-
-			if(nvs)
-			{
-				char buf[32];
-
-				//MDFN_DumpToFile(MDFN_MakeFName(MDFNMKF_SAV, 0, buf), mcg->ReadNV(i), nvs);
-			}
-		}
-	}
-
-	if(IsPopulous)
-	{
-		if(PopRAM)
-		{
-			//MDFN_DumpToFile(MDFN_MakeFName(MDFNMKF_SAV, 0, "sav"), PopRAM, 32768);
-		}
-	}
-	else if(IsTsushin)
-	{
-		if(TsushinRAM)
-		{
-			//MDFN_DumpToFile(MDFN_MakeFName(MDFNMKF_SAV, 0, "sav"), TsushinRAM, 32768);
-		}
-	}
-	else if(!BRAM_Disabled && IsBRAMUsed())
-	{
-		//MDFN_DumpToFile(MDFN_MakeFName(MDFNMKF_SAV, 0, "sav"), SaveRAM, 2048);
-	}
-}
-
-//
-// HuC_Kill() may be called before HuC_Load*() is called or even after it errors out, so we have a separate HuC_SaveNV()
-// to prevent save game file corruption in case of error.
 void HuC_Kill(void)
 {
 	Cleanup();

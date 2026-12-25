@@ -34,6 +34,7 @@ class FileStream : public Stream
       virtual void write(const void *data, uint64_t count);
       virtual void seek(int64_t offset, int whence);
       virtual int64_t tell(void);
+      virtual uint64_t read_at(void *data, uint64_t count, int64_t offset);
       virtual int64_t size(void);
       virtual void close(void);
 

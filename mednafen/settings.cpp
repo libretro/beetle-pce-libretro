@@ -16,9 +16,6 @@
  */
 
 #include "mednafen.h"
-#include <errno.h>
-#include <string.h>
-#include <string>
 #include "settings.h"
 
 int setting_pce_arcadecard = 1;
@@ -37,110 +34,5 @@ int setting_pce_resamp_quality = 3;
 int setting_pce_multitap = 1;
 int setting_pce_scaling = 0;
 uint32_t setting_pce_cdspeed = 1;
-std::string setting_pce_cdbios = "syscard3.pce";
-std::string setting_pce_gecdbios = "gexpress.pce";
-
-uint64 MDFN_GetSettingUI(const char *name)
-{
-   if (!strcmp("pce.cddavolume", name))
-      return setting_pce_cddavolume;
-   if (!strcmp("pce.adpcmvolume", name))
-      return setting_pce_adpcmvolume;
-   if (!strcmp("pce.cdpsgvolume", name))
-      return setting_pce_cdpsgvolume;
-   if (!strcmp("pce.cdspeed", name))
-      return setting_pce_cdspeed;
-   if (!strcmp("pce.ocmultiplier", name))
-      return setting_pce_overclocked;
-   if (!strcmp("pce.slstart", name))
-      return setting_pce_initial_scanline;
-   if (!strcmp("pce.slend", name))
-      return setting_pce_last_scanline; 
-   if (!strcmp("pce.resamp_quality", name))
-      return setting_pce_resamp_quality;
-   if (!strcmp("pce.vramsize", name))
-      return 32768;
-   if (!strcmp("pce.scaling", name))
-      return setting_pce_scaling;
-   return 0;
-}
-
-int64 MDFN_GetSettingI(const char *name)
-{
-   if (!strcmp("pce.psgrevision", name))
-      return setting_pce_psgrevision;
-   return 0;
-}
-
-double MDFN_GetSettingF(const char *name)
-{
-   if (!strcmp("pce.resamp_rate_error", name))
-      return 0.0000009;
-   if (!strcmp("pce.mouse_sensitivity", name))
-      return 1.0;
-   return 0.0;
-}
-
-bool MDFN_GetSettingB(const char *name)
-{
-   if (!strcmp("cheats", name))
-      return 0;
-   /* LIBRETRO */
-   if (!strcmp("libretro.cd_load_into_ram", name))
-      return 0;
-   if (!strcmp("pce.input.multitap", name))
-      return setting_pce_multitap;
-   if (!strcmp("pce.arcadecard", name))
-      return setting_pce_arcadecard;
-   if (!strcmp("pce.nospritelimit", name))
-      return setting_pce_nospritelimit;
-   if (!strcmp("pce.forcemono", name))
-      return 0;
-   if (!strcmp("pce.disable_softreset", name))
-      return 0;
-   if (!strcmp("pce.adpcmlp", name))
-      return 0;
-   if (!strcmp("pce.forcesgx", name))
-      return 0;
-   if (!strcmp("pce.h_overscan", name))
-      return setting_pce_h_overscan;
-   if (!strcmp("pce.crop_h_overscan", name))
-      return setting_pce_crop_h_overscan;
-   if (!strcmp("pce.disable_bram_hucard", name))
-      return 0;
-   if (!strcmp("pce.disable_bram_cd", name))
-      return 0;
-   if (!strcmp("pce.adpcmextraprec", name))
-      return setting_pce_adpcmextraprec;
-   /* CDROM */
-   if (!strcmp("cdrom.lec_eval", name))
-      return 1;
-   /* FILESYS */
-   if (!strcmp("filesys.untrusted_fip_check", name))
-      return 0;
-   if (!strcmp("filesys.disablesavegz", name))
-      return 1;
-   return 0;
-}
-
-extern std::string retro_base_directory;
-
-std::string MDFN_GetSettingS(const char *name)
-{
-   if (!strcmp("pce.cdbios", name))
-      return setting_pce_cdbios;
-   if (!strcmp("pce.gecdbios", name))
-      return setting_pce_gecdbios;
-   /* FILESYS */
-   if (!strcmp("filesys.path_firmware", name))
-      return retro_base_directory;
-   if (!strcmp("filesys.path_palette", name))
-      return retro_base_directory;
-   if (!strcmp("filesys.path_sav", name))
-      return retro_base_directory;
-   if (!strcmp("filesys.path_state", name))
-      return retro_base_directory;
-   if (!strcmp("filesys.path_cheat", name))
-      return retro_base_directory;
-   return 0;
-}
+const char *setting_pce_cdbios = "syscard3.pce";
+const char *setting_pce_gecdbios = "gexpress.pce";

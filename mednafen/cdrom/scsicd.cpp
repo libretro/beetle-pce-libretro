@@ -136,7 +136,7 @@ typedef struct
 
  uint8_t PlayMode;
  int32_t CDDAVolume[2];		// 65536 = 1.0, the maximum.
- int16 CDDASectorBuffer[1176];
+ int16 CDDASectorBuffer[1176 + 48];	// A raw sector as read: the samples and 96 bytes of subchannel data
  uint32_t CDDAReadPos;
 
  int8_t CDDAStatus;
@@ -866,7 +866,7 @@ static void FinishMODESELECT6(const uint8_t *data, const uint8_t data_len)
 
 static void DoREQUESTSENSE(const uint8_t *cdb)
 {
- uint8_t data_in[8192];
+ uint8_t data_in[18];
 
  MakeSense(data_in, cd.key_pending, cd.asc_pending, cd.ascq_pending, cd.fru_pending);
 
@@ -1109,14 +1109,14 @@ static INLINE void RunCDDA(uint32_t system_timestamp, int32_t run_time)
      cdda.CDDAReadPos = 0;
 
      {
-      uint8_t tmpbuf[2352 + 96];
+      uint8_t *sector = (uint8_t *)cdda.CDDASectorBuffer;
 
-      Cur_CDIF->ReadRawSector(tmpbuf, read_sec);	//, read_sec_end, read_sec_start);
+      Cur_CDIF->ReadRawSector(sector, read_sec);	//, read_sec_end, read_sec_start);
 
-      for(int i = 0; i < 588 * 2; i++)
-       cdda.CDDASectorBuffer[i] = MDFN_de16lsb(&tmpbuf[i * 2]);
-
-      memcpy(cd.SubPWBuf, tmpbuf + 2352, 96);
+      memcpy(cd.SubPWBuf, sector + 2352, 96);
+#ifdef MSB_FIRST
+      Endian_A16_Swap(sector, 588 * 2);
+#endif
      }
      GenSubQFromSubPW();
 

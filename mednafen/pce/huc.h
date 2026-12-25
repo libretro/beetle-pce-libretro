@@ -12,8 +12,11 @@ typedef enum
 	SYSCARD_ARCADE		// 3.0 + extras
 } SysCardType;
 
-uint32 HuC_Load(const uint8_t *data, size_t size, bool DisableBRAM = false, SysCardType syscard = SYSCARD_NONE) MDFN_COLD;
-void HuC_SaveNV(void);
+struct MDFNFILE;
+
+// "file" is what "data" was read from, or NULL. HuC_Load() takes it over.
+// Without one, "persistent" says that "data" outlives the game.
+uint32 HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file, bool persistent, bool DisableBRAM = false, SysCardType syscard = SYSCARD_NONE) MDFN_COLD;
 void HuC_Kill(void) MDFN_COLD;
 
 void HuC_Update(int32 timestamp);

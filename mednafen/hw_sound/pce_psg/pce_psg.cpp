@@ -423,7 +423,8 @@ void PCE_PSG::Write(int32 timestamp, uint8 A, uint8 V)
 
 	Update(timestamp);
 
-	psg_channel *ch = &channel[select];
+	// There are only six channels: accesses to 6 and 7 return below
+	psg_channel *ch = &channel[select > 5 ? 0 : select];
 
 	switch(A)
 	{

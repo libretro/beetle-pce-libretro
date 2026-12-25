@@ -411,8 +411,7 @@ bool CDAccess_CCD::Read_Raw_Sector(uint8_t *buf, int32_t lba)
       return true; /* TODO/FIXME - see if we need to return false here? */
    }
 
-   img_stream->seek(lba * 2352, SEEK_SET);
-   img_stream->read(buf, 2352);
+   img_stream->read_at(buf, 2352, (int64)lba * 2352);
 
    subpw_interleave(&sub_data[lba * 96], buf + 2352);
 

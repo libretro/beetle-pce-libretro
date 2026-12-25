@@ -69,12 +69,17 @@ class SimpleFIFO
 
   while(happy_count)
   {
-   data[write_pos] = *happy_data;
+   uint32 run = data.size() - write_pos;
 
-   write_pos = (write_pos + 1) & (data.size() - 1);
-   in_count++;
-   happy_data++;
-   happy_count--;
+   if(run > happy_count)
+    run = happy_count;
+
+   memcpy(&data[write_pos], happy_data, run * sizeof(T));
+
+   write_pos = (write_pos + run) & (data.size() - 1);
+   in_count += run;
+   happy_data += run;
+   happy_count -= run;
   }
  }
 

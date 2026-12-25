@@ -102,7 +102,7 @@ bool MDFNMP_Init(uint32 ps, uint32 numpages)
 
    RAMPtrs = (uint8 **)calloc(numpages, sizeof(uint8 *));
 
-   CheatsActive = MDFN_GetSettingB("cheats");
+   CheatsActive = false;
    return(1);
 }
 

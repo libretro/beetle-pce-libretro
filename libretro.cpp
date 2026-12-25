@@ -775,7 +775,7 @@ static bool MDFNI_LoadCD(const char *path, const char *ext)
 }
 
 static bool MDFNI_LoadGame(const char *path, const char *ext,
-      const uint8_t *data, size_t size)
+      const uint8_t *data, size_t size, bool persistent)
 {
    MDFNFILE *GameFile          = NULL;
    const uint8_t *content_data = NULL;
@@ -814,30 +814,22 @@ static bool MDFNI_LoadGame(const char *path, const char *ext,
       content_size = GameFile->size;
    }
 
-   if(PCE_Load(content_data, content_size, ext) <= 0)
+   /* Takes over GameFile */
+   if(PCE_Load(content_data, content_size, GameFile, persistent, ext) <= 0)
       goto error;
 
    MDFN_LoadGameCheats(NULL);
    MDFNMP_InstallReadPatches();
 
-   if (GameFile)
-      file_close(GameFile);
-
    return true;
 
 error:
-   if (GameFile)
-      file_close(GameFile);
-
    return false;
 }
 
-struct retro_perf_callback perf_cb;
-retro_get_cpu_features_t perf_get_cpu_features_cb = NULL;
 retro_log_printf_t log_cb;
 static retro_set_led_state_t led_state_cb = NULL;
 static retro_video_refresh_t video_cb;
-static retro_audio_sample_t audio_cb;
 static retro_audio_sample_batch_t audio_batch_cb;
 static retro_environment_t environ_cb;
 static retro_input_poll_t input_poll_cb;
@@ -933,11 +925,6 @@ void retro_init(void)
       return;
    }
 #endif
-
-   if (environ_cb(RETRO_ENVIRONMENT_GET_PERF_INTERFACE, &perf_cb))
-      perf_get_cpu_features_cb = perf_cb.get_cpu_features;
-   else
-      perf_get_cpu_features_cb = NULL;
 
    bool yes = true;
    environ_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, &yes);
@@ -1412,6 +1399,7 @@ bool retro_load_game(const struct retro_game_info *info)
    const struct retro_game_info_ext *info_ext = NULL;
    const uint8_t *content_data                = NULL;
    size_t content_size                        = 0;
+   bool content_persistent                    = false;
    const char *content_path                   = NULL;
    char content_ext[8];
 
@@ -1425,6 +1413,7 @@ bool retro_load_game(const struct retro_game_info *info)
    {
       content_data = (const uint8_t *)info_ext->data;
       content_size = info_ext->size;
+      content_persistent = info_ext->persistent_data;
 
       /* Content path information is only required
        * if we do not have a valid data buffer */
@@ -1459,7 +1448,7 @@ bool retro_load_game(const struct retro_game_info *info)
    check_variables(false);
 
    if (!MDFNI_LoadGame(content_path, content_ext,
-         content_data, content_size))
+         content_data, content_size, content_persistent))
       return false;
 
    /* Kept until retro_deinit, so a second load reuses it */
@@ -1947,7 +1936,7 @@ void retro_set_environment(retro_environment_t cb)
       {
          "pce|sgx", /* extensions */
          false,     /* need_fullpath */
-         false      /* persistent_data */
+         true       /* persistent_data */
       },
       { NULL, false, false }
    };
@@ -1989,7 +1978,6 @@ void retro_set_environment(retro_environment_t cb)
 
 void retro_set_audio_sample(retro_audio_sample_t cb)
 {
-   audio_cb = cb;
 }
 
 void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb)
@@ -2117,55 +2105,6 @@ void retro_cheat_reset(void)
 
 void retro_cheat_set(unsigned, bool, const char *)
 {}
-
-#ifdef _WIN32
-static void sanitize_path(std::string &path)
-{
-   size_t size = path.size();
-   for (size_t i = 0; i < size; i++)
-      if (path[i] == '/')
-         path[i] = '\\';
-}
-#endif
-
-// Use a simpler approach to make sure that things go right for libretro.
-std::string MDFN_MakeFName(MakeFName_Type type, int id1, const char *cd1)
-{
-#ifdef _WIN32
-   char slash = '\\';
-#else
-   char slash = '/';
-#endif
-   std::string ret;
-   switch (type)
-   {
-   case MDFNMKF_FIRMWARE:
-      ret = retro_base_directory + slash + std::string(cd1);
-#ifdef _WIN32
-      sanitize_path(ret); // Because Windows path handling is mongoloid.
-#endif
-      break;
-
-   default:
-      break;
-   }
-
-   if (log_cb)
-      log_cb(RETRO_LOG_INFO, "MDFN_MakeFName: %s\n", ret.c_str());
-   return ret;
-}
-
-void MDFND_DispMessage(unsigned char *str)
-{
-   const char *strc = (const char*)str;
-   struct retro_message msg =
-   {
-      strc,
-      180
-   };
-
-   environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
-}
 
 void MDFN_DispMessage(const char *format, ...)
 {
