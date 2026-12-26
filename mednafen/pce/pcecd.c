@@ -232,6 +232,69 @@ static INLINE int32_t CalcNextEvent(int32_t next_event)
    return next_event;
 }
 
+/* Until playing changes the flags. Each byte is two samples, and the length
+ * only matters when it gets to the middle or the end. */
+static int32_t ADPCM_TimeToChange(void)
+{
+   const uint32_t length = ADPCM.LengthCount;
+   uint32_t bytes        = 0;
+   int64_t time;
+
+   if (ADPCM.HalfReached)
+   {
+      if (length < 32768)
+         bytes = length;
+   }
+   else if (length > 32768)
+      bytes    = length - 32768;
+
+   time        = (ADPCM.bigdiv + ADPCM.bigdivacc * (16 - ADPCM.SampleFreq)
+         * (bytes * 2) + 65535) >> 16;
+
+   return (time < NO_EVENT) ? (int32_t)time : NO_EVENT;
+}
+
+/* As CalcNextEvent(), but only for what shows in the registers, and there only
+ * for those bits of $1803. With none of them, it is what has to go in order
+ * when it catches up. */
+static int32_t CalcNextChange(int32_t next_event, unsigned irqs)
+{
+   int32_t scsicd;
+
+   if (!quiet)
+      return CalcNextEvent(next_event);
+
+   if (ADPCM.WritePending > 0 && next_event > ADPCM.WritePending)
+      next_event = ADPCM.WritePending;
+
+   if (ADPCM.ReadPending > 0 && next_event > ADPCM.ReadPending)
+      next_event = ADPCM.ReadPending;
+
+   if (ClearACKDelay > 0 && next_event > ClearACKDelay)
+      next_event = ClearACKDelay;
+
+   scsicd = (irqs & 0x10) ? scsicd_ne : SCSICD_NextSector();
+   if (next_event > scsicd)
+      next_event = scsicd;
+
+   if (ADPCM.Playing && (irqs & 0x0C))
+   {
+      const int32_t adpcm = ADPCM_TimeToChange();
+
+      if (next_event > adpcm)
+         next_event = adpcm;
+   }
+
+   return next_event;
+}
+
+/* What the CPU has to stop for. All else waits until a register is looked at,
+ * or for the end of the frame. */
+static INLINE int32_t CalcNextIRQ(void)
+{
+   return CalcNextChange(NO_EVENT, _Port[0x2]);
+}
+
 static void update_irq_state(void)
 {
    const int irq = (_Port[0x2] & _Port[0x3] & 0x7C) != 0;
@@ -428,7 +491,7 @@ uint8_t MDFN_FASTCALL PCECD_Read(uint32_t timestamp, uint32_t A,
 
    /* These two start something. */
    if (     !quiet || (A & 0xf) == 0x8 || (A & 0xf) == 0xa
-         || (int32_t)(timestamp - lastts) >= CalcNextEvent(NO_EVENT))
+         || (int32_t)(timestamp - lastts) >= CalcNextChange(NO_EVENT, 0x1C))
       *next_event       = PCECD_Run(timestamp);
 
    switch (A & 0xf)
@@ -778,14 +841,37 @@ static void ADPCM_Run(int32_t clocks, int32_t timestamp)
    UpdateADPCMIRQState();
 }
 
+/* For a time in which nothing is due at all, as the last few clocks before the
+ * CPU gets to an event. Returns false if there is something. */
+static INLINE bool skip_clocks(int32_t clocks)
+{
+   if (     !quiet
+         || (Fader.Clocked && Fader.CycleCounter <= clocks)
+         || ADPCM.bigdiv <= (int64_t)clocks << 16
+         || (ADPCM.WritePending | ADPCM.ReadPending | ClearACKDelay) > 0
+         || !SCSICD_Skip(clocks))
+      return false;
+
+   if (Fader.Clocked)
+      Fader.CycleCounter -= clocks;
+   ADPCM.bigdiv          -= (int64_t)clocks << 16;
+   if (scsicd_ne != 0x7fffffff)
+      scsicd_ne          -= clocks;
+   return true;
+}
+
 int32_t MDFN_FASTCALL PCECD_Run(uint32_t in_timestamp)
 {
    int32_t clocks     = in_timestamp - lastts;
    int32_t running_ts = lastts;
 
-   while (clocks > 0)
+   while (clocks > 0 && !skip_clocks(clocks))
    {
-      const int32_t chunk_clocks = CalcNextEvent(clocks);
+      int32_t chunk_clocks = CalcNextChange(clocks, 0);
+
+      /* The volume changes between samples. */
+      if (quiet && Fader.Clocked && Fader.Volume)
+         chunk_clocks      = CalcNextEvent(chunk_clocks);
 
       running_ts += chunk_clocks;
 
@@ -816,7 +902,7 @@ int32_t MDFN_FASTCALL PCECD_Run(uint32_t in_timestamp)
 
    lastts = in_timestamp;
 
-   return CalcNextEvent(NO_EVENT);
+   return CalcNextIRQ();
 }
 
 void PCECD_ResetTS(uint32_t ts_base)

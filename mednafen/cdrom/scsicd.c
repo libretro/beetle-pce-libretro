@@ -731,18 +731,39 @@ static void cdda_deemphasis(int32_t *sample)
    }
 }
 
+/* The mixer runs at 1/12th of the clock, and takes a fraction of 16 bits. That
+ * is this much with the 20 bits here. */
+#define TIME_UNIT (12 << 4)
+
 static void RunCDDA(uint32_t system_timestamp, int32_t run_time)
 {
-   cdda.CDDADiv -= (int64_t)run_time << 20;
+   uint64_t t;
+   uint32_t time, rest;
+   const uint32_t step_time = (uint32_t)cdda.CDDADivAcc / TIME_UNIT;
+   const uint32_t step_rest = (uint32_t)cdda.CDDADivAcc % TIME_UNIT;
 
-   while (cdda.CDDADiv <= 0)
+   cdda.CDDADiv -= (int64_t)run_time << 20;
+   if (cdda.CDDADiv > 0)
+      return;
+
+   /* The first one takes a division, and the others go on from there. */
+   t             = ((uint64_t)system_timestamp << 20) + cdda.CDDADiv;
+   time          = div3(t >> 6);
+   rest          = (uint32_t)t - time * TIME_UNIT;
+
+   for (; cdda.CDDADiv <= 0; time += step_time, rest += step_rest)
    {
       int32_t sample[2];
-      const uint64_t t      = ((uint64_t)system_timestamp << 20) + cdda.CDDADiv;
       const unsigned pos    = cdda.OversamplePos;
       const unsigned at     = pos >> 1;
 
       cdda.CDDADiv         += cdda.CDDADivAcc;
+
+      if (rest >= TIME_UNIT)
+      {
+         rest -= TIME_UNIT;
+         time++;
+      }
 
       if (!(pos & 1))
       {
@@ -784,8 +805,7 @@ static void RunCDDA(uint32_t system_timestamp, int32_t run_time)
          cdda_deemphasis(sample);
 
       if (sample[0] | sample[1])
-         /* The mixer runs at 1/12th of the clock */
-         mixer_add_cdda(mixer, div3(t >> 6), sample[0], sample[1]);
+         mixer_add_cdda(mixer, time, sample[0], sample[1]);
 
       cdda.OversamplePos = (pos + 1) & 0x1F;
    }
@@ -950,6 +970,46 @@ static void RunPhase(void)
          }
          break;
    }
+}
+
+/* When the drive next reads something, with nothing else going on */
+int32_t SCSICD_NextSector(void)
+{
+   int32_t next_time = (CDReadTimer > 0) ? CDReadTimer : 0x7fffffff;
+
+   if (cdda.CDDAStatus == CDDASTATUS_PLAYING)
+   {
+      const uint32_t samples  = (588 - cdda.CDDAReadPos) * 2
+         + (cdda.OversamplePos & 1);
+      const int32_t cdda_next = (int32_t)((cdda.CDDADiv
+               + samples * cdda.CDDADivAcc + ((1 << 20) - 1)) >> 20);
+
+      if (cdda_next < next_time)
+         next_time = cdda_next;
+   }
+
+   return next_time;
+}
+
+bool SCSICD_Skip(int32_t clocks)
+{
+   if (CDReadTimer > 0 && CDReadTimer <= clocks)
+      return false;
+
+   if (cdda.CDDAStatus == CDDASTATUS_PLAYING)
+   {
+      const int64_t left = cdda.CDDADiv - ((int64_t)clocks << 20);
+
+      if (left <= 0)
+         return false;
+      cdda.CDDADiv       = left;
+   }
+
+   if (CDReadTimer > 0)
+      CDReadTimer       -= clocks;
+   monotonic_timestamp  += clocks;
+   lastts               += clocks;
+   return true;
 }
 
 int32_t SCSICD_NextEvent(bool settled)

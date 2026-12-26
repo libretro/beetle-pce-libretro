@@ -55,6 +55,14 @@ void SCSICD_Power(int32_t system_timestamp);
  * more of them. */
 int32_t SCSICD_NextEvent(bool settled);
 
+/* The next time that the drive reads a sector, once it is settled. Until then,
+ * it only puts out audio and subchannels. */
+int32_t SCSICD_NextSector(void);
+
+/* As SCSICD_Run() for a drive that is settled, if nothing is due by then.
+ * Otherwise it returns false, and does nothing. */
+bool SCSICD_Skip(int32_t clocks);
+
 /* Returns that */
 int32_t SCSICD_Run(int32_t system_timestamp);
 void SCSICD_ResetTS(uint32_t ts_base);
