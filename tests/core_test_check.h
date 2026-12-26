@@ -1348,6 +1348,109 @@ static int check_display_start(unsigned tile)
 }
 
 /* Both of the values for the fastest dot clock give the same picture. */
+/* The background starts over with each write of its vertical scroll, even if
+ * that stays the same. Only the first line of a tile is white here, and that is
+ * every 8 lines but for where the interrupts on two lines write it. */
+static int check_scroll_writes(void)
+{
+   enum { FIRST = 64 + 100, SECOND = 64 + 149 };
+   unsigned loop, handler, i;
+   unsigned gaps   = 0;
+   unsigned whites = 0;
+   unsigned last   = 0;
+
+   memset(rom, 0xff, ROM_SIZE);
+   pc = 0;
+   op1(0x78);
+   op1(0xd4);
+   op2(0xa9, 0xff); op2(0x53, 0x01);
+   op2(0xa9, 0xf8); op2(0x53, 0x02);
+   op2(0xa2, 0xff); op1(0x9a);
+
+   /* All of the map is tile 64, which comes right after it. */
+   vdc_reg(0x05, 0x0000);
+   vdc_reg(0x00, 0x0000);
+   op2(0x03, 0x02);
+   op2(0xa0, 0x04);
+   op2(0xa2, 0x00);
+   loop = pc;
+   op2(0x13, 0x40);
+   op2(0x23, 0x00);
+   op1(0xca);
+   branch_back(0xd0, loop);
+   op1(0x88);
+   branch_back(0xd0, loop);
+   for (loop = 0; loop < 16; loop++)
+   {
+      op2(0x13, loop ? 0x00 : 0xff);
+      op2(0x23, 0x00);
+   }
+
+   /* Color 0 is black, and 1 is white. */
+   op3(0x9c, 0x0402);
+   op3(0x9c, 0x0403);
+   op3(0x9c, 0x0404);
+   op3(0x9c, 0x0405);
+   op2(0xa9, 0xff); op3(0x8d, 0x0404);
+   op2(0xa9, 0x01); op3(0x8d, 0x0405);
+
+   op2(0xa9, FIRST); op2(0x85, 0x20);
+   op2(0xa9, 0x05); op3(0x8d, 0x1402);
+   vdc_reg(0x06, FIRST);
+   vdc_reg(0x07, 0x0000);
+   vdc_reg(0x08, 0x0000);
+   vdc_reg(0x09, 0x0000);
+   vdc_reg(0x0a, 0x0202);
+   vdc_reg(0x0b, 0x031f);
+   vdc_reg(0x0c, 0x0f02);
+   vdc_reg(0x0d, 0x00ef);
+   vdc_reg(0x0e, 0x0003);
+   vdc_reg(0x05, 0x0084);
+   op1(0x58);
+   loop    = pc;
+   branch_back(0x80, loop);
+
+   handler = pc;
+   op1(0x48);                       /* pha, lda $0000 */
+   op3(0xad, 0x0000);
+   op2(0xa2, 0xe5);                 /* 3 lines: ldx, dex, bne */
+   op1(0xca);
+   op2(0xd0, 0xfd);
+   vdc_reg(0x08, 0x0000);
+   op2(0xa5, 0x20);                 /* To the other line */
+   op2(0x49, FIRST ^ SECOND);
+   op2(0x85, 0x20);
+   op2(0x03, 0x06);
+   op3(0x8d, 0x0002);
+   op2(0x23, 0x00);
+   op1(0x68);
+   op1(0x40);
+   vectors(0xe000 + handler, 0xe000 + handler, 0xe000 + handler, 0xe000);
+
+   if (!start("rom.pce", rom, ROM_SIZE, "pce"))
+      return 0;
+   run_frames(4);
+   look_down = 1;
+   run_frames(1);
+   look_down = 0;
+   stop();
+
+   for (i = 20; i < 220; i++)
+   {
+      if (!column[i])
+         continue;
+      if (whites++ && i - last != 8)
+      {
+         /* 8 lines after the writes, which are 49 lines apart */
+         if (i != (gaps ? 162u : 113u))
+            return 0;
+         gaps++;
+      }
+      last = i;
+   }
+   return whites > 20 && gaps == 2;
+}
+
 static int check_dot_clock(void)
 {
    unsigned value;
@@ -1665,6 +1768,7 @@ static int run_checks(void)
    failed += report("instruction across two pages", check_across_pages());
    failed += report("tone of the PSG", check_tone());
    failed += report("cheats", check_cheats());
+   failed += report("scroll writes", check_scroll_writes());
    failed += report("dot clock settings 2 and 3 are the same",
          check_dot_clock());
    failed += report("display that starts at the left edge",

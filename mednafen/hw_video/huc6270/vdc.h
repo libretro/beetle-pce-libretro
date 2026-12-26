@@ -155,7 +155,8 @@ int32_t VDC_VRAMTime(const vdc_t *vdc);
 /* Whether it has to be brought up to date for an access. vram_free is for when
  * the time above is not over yet. */
 bool VDC_ReadNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free);
-bool VDC_WriteNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free);
+bool VDC_WriteNeedsSync(const vdc_t *vdc, uint32_t A, uint8_t V,
+      bool vram_free);
 
 /* How many dots there are until anything changes that an access can wait for */
 int32_t VDC_NextEvent(const vdc_t *vdc);

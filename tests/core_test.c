@@ -98,6 +98,8 @@ static unsigned messages;
 static unsigned width_max;
 static int count_mixed;               /* Look for lines that start with */
 static unsigned mixed_lines;          /* more than one color */
+static int look_down;                 /* Take a pixel of each line */
+static uint16_t column[256];
 static size_t audio_frames;
 static char sys_dir[512];
 static uint8_t rom[ROM_SIZE];
@@ -321,6 +323,10 @@ static void RETRO_CALLCONV video_refresh(const void *data, unsigned width,
          if (memcmp((const uint8_t*)data + y * pitch,
                   (const uint8_t*)data + y * pitch + 8 * bpp, 8 * bpp))
             mixed_lines++;
+   if (look_down && data && bpp == 2)
+      for (y = 0; y < height && y < 256; y++)
+         column[y] = ((const uint16_t*)((const uint8_t*)data
+                  + y * pitch))[width / 2];
    if (!hashing || !data)
       return;
    dim[0]       = width;

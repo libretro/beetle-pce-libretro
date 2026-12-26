@@ -836,6 +836,59 @@ static void draw_line(vdc_t *vdc, bool skip)
       draw_sprites(vdc, vdc->linebuf, !skip);
 }
 
+/* The phases of a line, as they start. Each sets how long it takes. */
+static INLINE void start_hds_part2(vdc_t *vdc)
+{
+   vdc->HPhaseCounter = time_to_bxr_latch(vdc);
+
+   if (vdc->NeedBGYInc && !vdc->in_exhsync)
+      next_bg_line(vdc);
+   vdc->BG_YOffset = vdc->BG_YMoo;
+}
+
+static INLINE void start_hds_part3(vdc_t *vdc)
+{
+   vdc->HPhaseCounter = (vdc->HDS_cache + 1) * 8 - time_to_byr_latch(vdc)
+      - time_to_bxr_latch(vdc);
+   vdc->BG_XOffset    = vdc->BXR;
+}
+
+static INLINE void start_hdw(vdc_t *vdc, bool skip)
+{
+   vdc->NeedRCRInc = true;
+   if (vdc->VPhase != VPHASE_VDW && vdc->NeedVBIRQTest)
+   {
+      if (vdc->CR & 0x08)
+         raise_irq(vdc, STATUS_VD);
+      vdc->NeedVBIRQTest = false;
+   }
+   commit_pending(vdc);
+
+   vdc->HPhaseCounter = (vdc->HDW_cache + 1) * 8 - CYCLES_RCR_TO_END;
+   if (vdc->VPhase == VPHASE_VDW && !vdc->burst_mode)
+      draw_line(vdc, skip);
+}
+
+static INLINE void start_hdw_final(vdc_t *vdc)
+{
+   if (vdc->NeedRCRInc)
+   {
+      next_line(vdc);
+      vdc->NeedRCRInc = false;
+   }
+   vdc->HPhaseCounter = CYCLES_RCR_TO_END;
+}
+
+static INLINE void start_hde(vdc_t *vdc)
+{
+   vdc->HPhaseCounter = (vdc->HDE_cache + 1) * 8;
+}
+
+static INLINE void start_hsw(vdc_t *vdc)
+{
+   vdc->HPhaseCounter = (vdc->HSW_cache + 1) * 8;
+}
+
 static void next_hphase(vdc_t *vdc, bool skip)
 {
    if (++vdc->HPhase == HPHASE_COUNT)
@@ -848,49 +901,27 @@ static void next_hphase(vdc_t *vdc, bool skip)
          break;
 
       case HPHASE_HDS_PART2:
-         vdc->HPhaseCounter = time_to_bxr_latch(vdc);
-
-         if (vdc->NeedBGYInc && !vdc->in_exhsync)
-            next_bg_line(vdc);
-         vdc->BG_YOffset = vdc->BG_YMoo;
+         start_hds_part2(vdc);
          break;
 
       case HPHASE_HDS_PART3:
-         vdc->HPhaseCounter = (vdc->HDS_cache + 1) * 8 - time_to_byr_latch(vdc)
-            - time_to_bxr_latch(vdc);
-         vdc->BG_XOffset    = vdc->BXR;
+         start_hds_part3(vdc);
          break;
 
       case HPHASE_HDW:
-         vdc->NeedRCRInc = true;
-         if (vdc->VPhase != VPHASE_VDW && vdc->NeedVBIRQTest)
-         {
-            if (vdc->CR & 0x08)
-               raise_irq(vdc, STATUS_VD);
-            vdc->NeedVBIRQTest = false;
-         }
-         commit_pending(vdc);
-
-         vdc->HPhaseCounter = (vdc->HDW_cache + 1) * 8 - CYCLES_RCR_TO_END;
-         if (vdc->VPhase == VPHASE_VDW && !vdc->burst_mode)
-            draw_line(vdc, skip);
+         start_hdw(vdc, skip);
          break;
 
       case HPHASE_HDW_FINAL:
-         if (vdc->NeedRCRInc)
-         {
-            next_line(vdc);
-            vdc->NeedRCRInc = false;
-         }
-         vdc->HPhaseCounter = CYCLES_RCR_TO_END;
+         start_hdw_final(vdc);
          break;
 
       case HPHASE_HDE:
-         vdc->HPhaseCounter = (vdc->HDE_cache + 1) * 8;
+         start_hde(vdc);
          break;
 
       case HPHASE_HSW:
-         vdc->HPhaseCounter = (vdc->HSW_cache + 1) * 8;
+         start_hsw(vdc);
          break;
    }
 }
@@ -974,18 +1005,25 @@ static int32_t run_accesses(vdc_t *vdc, int32_t clocks)
    return chunk;
 }
 
-/* The same, for when no access waits and there is no transfer: then all that is
- * left only counts */
-static void pass_accesses(vdc_t *vdc, int32_t clocks)
+/* Whether VRAM is in use for more than the display, or an access waits */
+static INLINE bool has_accesses(const vdc_t *vdc)
 {
-   int32_t left = clocks;
+   return vdc->pending_read || vdc->pending_write
+      || vdc->DMARunning
+      || vdc->sat_dma_counter > 0
+      || (vdc->DMAPending && vdc->burst_mode)
+      || (vdc->NeedSATDMATest && vdc->VPhase != VPHASE_VDW);
+}
 
-   while (vdc->mystery_counter > 0 && left > 0)
+/* The time that has to do with accesses. While there are none, it only counts. */
+static INLINE void pass_accesses(vdc_t *vdc, int32_t clocks)
+{
+   while (vdc->mystery_counter > 0 && clocks > 0)
    {
-      const int32_t chunk   = (left < vdc->mystery_counter)
-         ? left : vdc->mystery_counter;
+      const int32_t chunk   = (clocks < vdc->mystery_counter)
+         ? clocks : vdc->mystery_counter;
 
-      left                 -= chunk;
+      clocks               -= chunk;
       vdc->mystery_counter -= chunk;
       if (!vdc->mystery_counter)
       {
@@ -994,78 +1032,175 @@ static void pass_accesses(vdc_t *vdc, int32_t clocks)
             vdc->mystery_counter = 16;
       }
    }
+}
 
+static INLINE void pass_sprite_fetch(vdc_t *vdc, int32_t clocks)
+{
    vdc->sprite_cg_fetch_counter = (vdc->sprite_cg_fetch_counter > clocks)
       ? vdc->sprite_cg_fetch_counter - clocks : 0;
+}
+
+/* Where the pixels of a run go */
+typedef struct
+{
+   VDC_Span *spans;             /* NULL if they are not needed */
+   VDC_Span *lent;              /* The one that is in the line buffer */
+   uint16_t *scratch;
+   unsigned count;
+} vdc_out_t;
+
+static INLINE void put_dots(vdc_t *vdc, vdc_out_t *out, int32_t dots)
+{
+   if (vdc->pixel_copy_count > 0)
+   {
+      if (out->lent)
+         out->lent->count   += dots;
+      else if (out->spans)
+      {
+         out->lent           = &out->spans[out->count++];
+         out->lent->pixels   = &vdc->linebuf[vdc->pixel_desu];
+         out->lent->count    = dots;
+      }
+      vdc->pixel_desu       += dots;
+      vdc->pixel_copy_count -= dots;
+   }
+   else if (out->spans)
+   {
+      VDC_Span *span = &out->spans[out->count];
+
+      if (out->count && !span[-1].pixels)
+         span[-1].count += dots;
+      else
+      {
+         span->pixels    = NULL;
+         span->count     = dots;
+         out->count++;
+      }
+   }
+}
+
+/* The next line is about to be drawn. Only one of its own that is shorter than
+ * that of the VCE gets here with pixels. */
+static INLINE void keep_pixels(vdc_out_t *out)
+{
+   if (out->lent)
+   {
+      memcpy(out->scratch, out->lent->pixels,
+            out->lent->count * sizeof(uint16_t));
+      out->lent->pixels = out->scratch;
+      out->scratch     += out->lent->count;
+      out->lent         = NULL;
+   }
+}
+
+/* Goes through the phases of a line, for as long as there are no accesses, and
+ * returns what is left of "clocks" then. */
+static int32_t run_phases(vdc_t *vdc, vdc_out_t *out, int32_t clocks)
+{
+   const int32_t start = clocks;
+   int32_t fetching    = clocks;        /* Up to where the sprites are done */
+
+/* Ends one, or else the run ends in it */
+#define END_PHASE(phase) \
+   if (vdc->HPhaseCounter > clocks) \
+   { \
+      vdc->HPhase = phase; \
+      break; \
+   } \
+   if (vdc->HPhaseCounter > 0) \
+   { \
+      put_dots(vdc, out, vdc->HPhaseCounter); \
+      clocks -= vdc->HPhaseCounter; \
+   }
+
+/* With what may start a line, and with that a transfer */
+#define START_LINE(phase, function) \
+   function(vdc); \
+   fetching = clocks; \
+   if (has_accesses(vdc)) \
+   { \
+      vdc->HPhase = phase; \
+      pass_accesses(vdc, start - clocks); \
+      return clocks; \
+   }
+
+   switch (vdc->HPhase)
+   {
+      for (;;)
+      {
+         START_LINE(HPHASE_HDS, start_hds)
+      case HPHASE_HDS:
+         END_PHASE(HPHASE_HDS)
+         start_hds_part2(vdc);
+      case HPHASE_HDS_PART2:
+         END_PHASE(HPHASE_HDS_PART2)
+         start_hds_part3(vdc);
+      case HPHASE_HDS_PART3:
+         END_PHASE(HPHASE_HDS_PART3)
+         keep_pixels(out);
+         start_hdw(vdc, !out->spans);
+      case HPHASE_HDW:
+         END_PHASE(HPHASE_HDW)
+         START_LINE(HPHASE_HDW_FINAL, start_hdw_final)
+      case HPHASE_HDW_FINAL:
+         END_PHASE(HPHASE_HDW_FINAL)
+         start_hde(vdc);
+      case HPHASE_HDE:
+         END_PHASE(HPHASE_HDE)
+         start_hsw(vdc);
+      case HPHASE_HSW:
+         END_PHASE(HPHASE_HSW)
+      }
+   }
+
+#undef END_PHASE
+#undef START_LINE
+
+   if (clocks > 0)
+   {
+      put_dots(vdc, out, clocks);
+      vdc->HPhaseCounter -= clocks;
+   }
+   pass_sprite_fetch(vdc, fetching);
+   pass_accesses(vdc, start);
+   return 0;
 }
 
 unsigned VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch,
       VDC_Span *spans)
 {
-   unsigned count = 0;
-   VDC_Span *lent = NULL;       /* The one that is in the line buffer */
+   vdc_out_t out;
+
+   out.spans   = spans;
+   out.lent    = NULL;
+   out.scratch = scratch;
+   out.count   = 0;
 
    while (clocks > 0)
    {
-      int32_t chunk = (clocks < vdc->HPhaseCounter)
-         ? clocks : vdc->HPhaseCounter;
+      int32_t chunk;
 
-      /* Between these there are only the phases of the line. */
-      if (vdc->sat_dma_counter > 0 || vdc->DMARunning
-            || (vdc->DMAPending && vdc->burst_mode)
-            || (vdc->NeedSATDMATest && vdc->VPhase != VPHASE_VDW))
-         chunk = run_accesses(vdc, chunk);
-      else if (vdc->mystery_counter > 0 || vdc->sprite_cg_fetch_counter > 0)
+      if (!has_accesses(vdc))
       {
-         if (vdc->pending_read || vdc->pending_write)
-            chunk = run_accesses(vdc, chunk);
-         else
-            pass_accesses(vdc, chunk);
+         clocks = run_phases(vdc, &out, clocks);
+         continue;
       }
 
-      if (vdc->pixel_copy_count > 0)
-      {
-         if (lent)
-            lent->count        += chunk;
-         else if (spans)
-         {
-            lent                = &spans[count++];
-            lent->pixels        = &vdc->linebuf[vdc->pixel_desu];
-            lent->count         = chunk;
-         }
-         vdc->pixel_desu       += chunk;
-         vdc->pixel_copy_count -= chunk;
-      }
-      else if (spans)
-      {
-         if (count && !spans[count - 1].pixels)
-            spans[count - 1].count += chunk;
-         else
-         {
-            spans[count].pixels     = NULL;
-            spans[count++].count    = chunk;
-         }
-      }
-
+      chunk               = run_accesses(vdc, (clocks < vdc->HPhaseCounter)
+            ? clocks : vdc->HPhaseCounter);
+      put_dots(vdc, &out, chunk);
+      clocks             -= chunk;
       vdc->HPhaseCounter -= chunk;
+
       while (vdc->HPhaseCounter <= 0)
       {
-         /* The next line is drawn there. Only one of its own that is shorter
-          * than that of the VCE gets here with pixels. */
-         if (lent && vdc->HPhase == HPHASE_HDS_PART3)
-         {
-            memcpy(scratch, lent->pixels, lent->count * sizeof(uint16_t));
-            lent->pixels = scratch;
-            scratch     += lent->count;
-            lent         = NULL;
-         }
+         if (vdc->HPhase == HPHASE_HDS_PART3)
+            keep_pixels(&out);
          next_hphase(vdc, !spans);
       }
-
-      clocks -= chunk;
    }
 
-   return count;
+   return out.count;
 }
 
 /* Until the last access to VRAM has gone through */
@@ -1113,8 +1248,11 @@ bool VDC_ReadNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free)
    return (A & 0x3) == 0x3 && vdc->select == 0x02 && !vram_free;
 }
 
-bool VDC_WriteNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free)
+bool VDC_WriteNeedsSync(const vdc_t *vdc, uint32_t A, uint8_t V,
+      bool vram_free)
 {
+   uint16_t now;
+
    if (!(A & 0x2))
       return false;
 
@@ -1128,9 +1266,25 @@ bool VDC_WriteNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free)
          /* The lower half waits for the upper one. */
          return (A & 0x1)
             && (!vram_free || vdc->pending_read || vdc->pending_write);
+
+      /* These do nothing if they stay the same, and that is what often goes to
+       * the upper half. */
+      case 0x05: now = vdc->CR;  break;
+      case 0x06: now = vdc->RCR; break;
+      case 0x07: now = vdc->BXR; break;
+      case 0x09: now = vdc->MWR; break;
+      case 0x0a: now = vdc->HSR; break;
+      case 0x0b: now = vdc->HDR; break;
+      case 0x0c: now = vdc->VSR; break;
+      case 0x0d: now = vdc->VDR; break;
+      case 0x0e: now = vdc->VCR; break;
+      case 0x0f: now = vdc->DCR; break;
+
+      default:
+         return true;
    }
 
-   return true;
+   return ((A & 0x1) ? now >> 8 : now & 0xFF) != V;
 }
 
 /* As VDC_Write() would do it */

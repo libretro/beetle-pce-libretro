@@ -977,7 +977,7 @@ void VCE_WriteVDC(uint32_t A, uint8_t V)
    if (vram_free(chip) && VDC_WriteVRAM(&VDC[chip], A, V))
       return;
 
-   if (!VDC_WriteNeedsSync(&VDC[chip], A, vram_free(chip)))
+   if (!VDC_WriteNeedsSync(&VDC[chip], A, V, vram_free(chip)))
       VDC_Write(&VDC[chip], A, V);
    else
    {
