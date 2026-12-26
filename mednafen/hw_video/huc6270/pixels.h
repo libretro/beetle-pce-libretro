@@ -37,23 +37,39 @@ enum pixels_mix
    _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b))
 #endif
 
-/* Eight pixels of a tile, one per byte */
+/* Eight pixels of a tile, one per byte, and which bits of these to take.
+ * palette is a multiple of 16. */
 static INLINE void pixels_tile(uint16_t *out, const uint64_t *row,
-      uint16_t palette)
+      const uint64_t *mask, unsigned palette)
 {
 #if defined(PIXELS_SSE2)
-   PIXELS_STORE(out, _mm_or_si128(_mm_unpacklo_epi8(
-               _mm_loadl_epi64((const __m128i*)row), _mm_setzero_si128()),
-            _mm_set1_epi16((short)palette)));
+#define PIXELS_8(n) { n, n, n, n, n, n, n, n }
+   static const uint16_t palettes[16][8] =
+   {
+      PIXELS_8(0x00), PIXELS_8(0x10), PIXELS_8(0x20), PIXELS_8(0x30),
+      PIXELS_8(0x40), PIXELS_8(0x50), PIXELS_8(0x60), PIXELS_8(0x70),
+      PIXELS_8(0x80), PIXELS_8(0x90), PIXELS_8(0xa0), PIXELS_8(0xb0),
+      PIXELS_8(0xc0), PIXELS_8(0xd0), PIXELS_8(0xe0), PIXELS_8(0xf0)
+   };
+#undef PIXELS_8
+   /* That is as many bytes, too. */
+   const __m128i set = PIXELS_LOAD((const uint8_t*)palettes + palette);
+
+   PIXELS_STORE(out, _mm_or_si128(set, _mm_unpacklo_epi8(_mm_and_si128(
+                  _mm_loadl_epi64((const __m128i*)row),
+                  _mm_loadl_epi64((const __m128i*)mask)),
+               _mm_setzero_si128())));
 #elif defined(PIXELS_NEON)
-   vst1q_u16(out, vorrq_u16(vmovl_u8(vld1_u8((const uint8_t*)row)),
-            vdupq_n_u16(palette)));
+   vst1q_u16(out, vorrq_u16(vmovl_u8(vand_u8(vld1_u8((const uint8_t*)row),
+                  vld1_u8((const uint8_t*)mask))),
+            vdupq_n_u16((uint16_t)palette)));
 #else
    unsigned i;
    uint8_t pix[8];
-   memcpy(pix, row, 8);
+   const uint64_t bits = *row & *mask;
+   memcpy(pix, &bits, 8);
    for (i = 0; i < 8; i++)
-      out[i] = pix[i] | palette;
+      out[i] = (uint16_t)(pix[i] | palette);
 #endif
 }
 

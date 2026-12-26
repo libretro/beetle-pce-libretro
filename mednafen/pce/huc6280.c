@@ -48,6 +48,9 @@
 
 #define IRQ_NOTES (NOTED_IRQS | NOTED_FLAG | LOOK_AGAIN | T_NEXT | T_DONE)
 
+/* As above, for when the program may be elsewhere in memory now */
+#define REMAPPED 0x4000
+
 enum
 {
    IBM_TIA = 1,
@@ -75,6 +78,12 @@ void HuC6280_FlushMPRCache(void)
 
    for (i = 0; i < 9; i++)
       set_mpr(&HuCPU, i, HuCPU.MPR[i & 0x7]);
+}
+
+void HuC6280_Remapped(void)
+{
+   HuC6280_FlushMPRCache();
+   HuCPU.IRQlow |= REMAPPED;
 }
 
 /* With overclocking, the CPU counts in fractions of a clock while it runs. */
@@ -604,8 +613,9 @@ back:
  * The program is followed by "ip", which points to where it is in memory. It
  * is good from ip_start to ip_end, where all of an instruction is sure to be
  * there. What to take off it for PC is "base". As the MPRs only change in here,
- * that is until a jump, or the end of the page. An instruction that is not in
- * one piece is put in cpu->fetched, and then ip_end is right behind its start.
+ * and other changes are noted, that is until a jump, or the end of the page.
+ * An instruction that is not in one piece is put in cpu->fetched, and then
+ * ip_end is right behind its start.
  *
  * zn has the N and Z flags: Z is set if the lower 8 bits are 0, and N if bit 7
  * or 15 is set. Those of P mean nothing while it runs.
@@ -1023,15 +1033,22 @@ void HuC6280_Run(void)
             | ((cpu->IRQlow & T_NEXT) ? T_DONE : 0);
 
          /* One that is held back can be there for long. */
-         cpu->IRQLook = HUC6280_EXIT | IRQ_NOTES
+         cpu->IRQLook = HUC6280_EXIT | IRQ_NOTES | REMAPPED
             | ((P & I_FLAG) ? 0 : cpu->IRQMask);
 
-         if (cpu->IRQlow & HUC6280_EXIT)
+         if (cpu->IRQlow & (HUC6280_EXIT | REMAPPED))
          {
-            cpu->IRQSample   = (p_sample & I_FLAG)
-               ? (irqs & HUC6280_RESET) : irqs;
-            cpu->IFlagSample = p_sample & I_FLAG;
-            goto leave;
+            if (cpu->IRQlow & HUC6280_EXIT)
+            {
+               cpu->IRQSample   = (p_sample & I_FLAG)
+                  ? (irqs & HUC6280_RESET) : irqs;
+               cpu->IFlagSample = p_sample & I_FLAG;
+               goto leave;
+            }
+
+            /* As at the end of the page */
+            cpu->IRQlow &= ~REMAPPED;
+            ip_end       = ip;
          }
 
          if (irqs & HUC6280_RESET)
@@ -1077,7 +1094,7 @@ void HuC6280_Run(void)
             ADDCYC(1);
             PUSH(PACK_P() & ~B_FLAG);
             P = (P | I_FLAG) & ~(T_FLAG | D_FLAG);
-            cpu->IRQLook = HUC6280_EXIT | IRQ_NOTES;
+            cpu->IRQLook = HUC6280_EXIT | IRQ_NOTES | REMAPPED;
             ADDCYC(1);
             RD(lo, vector);
             ADDCYC(1);
@@ -1538,7 +1555,7 @@ leave:
       timer_sync(cpu);
 
    cpu->PC             = PC_NOW();
-   cpu->IRQlow        &= ~(HUC6280_EXIT | IRQ_NOTES);
+   cpu->IRQlow        &= ~(HUC6280_EXIT | IRQ_NOTES | REMAPPED);
    cpu->bmt_alternate  = bmt_alternate;
    cpu->bmt_src        = bmt_src;
    cpu->bmt_dest       = bmt_dest;

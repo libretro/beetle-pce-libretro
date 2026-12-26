@@ -30,6 +30,11 @@ bool PCE_IsSGX(void);
 
 /* Call when cheats were set or cleared */
 void PCE_CheatsChanged(void);
+
+/* For what a cartridge has in a bank now, or NULL if only its handler knows.
+ * Follow it with HuC6280_Remapped(), or HuC6280_FlushMPRCache() while the CPU
+ * does not run. */
+void PCE_MapBank(unsigned bank, const uint8_t *data);
 MDFN_COLD void PCE_CloseGame(void);
 
 void Emulate(EmulateSpecStruct *espec);

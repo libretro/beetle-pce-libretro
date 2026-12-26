@@ -85,6 +85,9 @@ void HuC6280_SyncAndResetTimestamp(uint32_t ts_base);
 /* After changing how a bank that may be mapped is read or written */
 void HuC6280_FlushMPRCache(void);
 
+/* The same, for a handler that the CPU has called */
+void HuC6280_Remapped(void);
+
 uint8_t HuC6280_TimerRead(void);
 void HuC6280_TimerWrite(uint32_t A, uint8_t V);
 uint8_t HuC6280_IRQStatusRead(uint32_t A);

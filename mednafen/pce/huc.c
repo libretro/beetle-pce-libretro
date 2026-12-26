@@ -34,6 +34,7 @@
 #define SF2_THRESHOLD (2048 * 1024)
 
 static bool IsMCG;
+static bool IsSF2;                      /* As for its cartridge */
 static const uint8_t *HuCROM;           /* NULL with a McGenjin */
 static uint8_t *HuCROMAlloc;            /* The copy that HuCROM points to, if one had to be made */
 static struct MDFNFILE *HuCROMFile;     /* The loaded file that it points into otherwise, or NULL if the frontend lends it */
@@ -81,10 +82,26 @@ static uint8_t MDFN_FASTCALL HuCSF2Read(uint32_t A)
       + (HuCSF2Latch & HuCSF2BankMask) * SF2_FIXED];
 }
 
+static void map_sf2(void)
+{
+   unsigned i;
+   const uint8_t *data = HuCROM + SF2_FIXED
+      + (HuCSF2Latch & HuCSF2BankMask) * SF2_FIXED;
+
+   for (i = 0x40; i < 0x80; i++, data += BANK)
+      PCE_MapBank(i, data);
+}
+
 static void MDFN_FASTCALL HuCSF2Write(uint32_t A, uint8_t V)
 {
    if ((A & 0x1FF0) == 0x1FF0)
+   {
+      if (HuCSF2Latch == (A & 0xF))
+         return;
       HuCSF2Latch = A & 0xF;
+      map_sf2();
+      HuC6280_Remapped();
+   }
 }
 
 static void map_rom(unsigned bank, const uint8_t *data)
@@ -271,13 +288,12 @@ bool HuC_Load(const uint8_t *data, size_t size, struct MDFNFILE *file,
    if (sf2_mapper)
    {
       for (i = 0x40; i < 0x80; i++)
-      {
-         HuCPU.FastMap[i] = NULL;
          HuCPU.ReadMap[i] = HuCSF2Read;
-      }
 
       HuCPU.WriteMap[0]   = HuCSF2Write;
       HuCSF2Latch         = 0;
+      IsSF2               = true;
+      map_sf2();
    }
 
    if (!memcmp(HuCROM + 0x1F26, "POPULOUS", 8))
@@ -317,6 +333,7 @@ void HuC_Kill(void)
    CDRAM       = NULL;
    SysCardRAM  = NULL;
    IsMCG       = false;
+   IsSF2       = false;
 }
 
 void HuC_Power(void)
@@ -334,6 +351,8 @@ void HuC_Power(void)
       MCGenjin_Power();
 
    HuCSF2Latch = 0;
+   if (IsSF2)
+      map_sf2();
 }
 
 uint8_t *HuC_GetBatteryRAM(size_t *size)
@@ -383,7 +402,11 @@ int HuC_StateAction(StateMem *sm, int load, int data_only)
    ret = MDFNSS_StateAction(sm, load, data_only, StateRegs, "HuC", false);
 
    if (load)
+   {
       HuCSF2Latch &= 0xF;
+      if (IsSF2)
+         map_sf2();
+   }
 
    if (PCE_IsCD)
    {
@@ -395,6 +418,9 @@ int HuC_StateAction(StateMem *sm, int load, int data_only)
 
    if (IsMCG)
       ret &= MCGenjin_StateAction(sm, load, data_only);
+
+   if (load)
+      HuC6280_FlushMPRCache();
 
    return ret;
 }

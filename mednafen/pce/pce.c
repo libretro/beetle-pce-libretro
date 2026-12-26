@@ -456,6 +456,15 @@ static void ApplyRAMCheats(void)
    }
 }
 
+void PCE_MapBank(unsigned bank, const uint8_t *data)
+{
+   /* Nothing writes there without a handler for it */
+   if (CheatBank[bank])
+      NonCheatFastRead[bank] = (uint8_t*)data;
+   else
+      HuCPU.FastMap[bank]    = (uint8_t*)data;
+}
+
 void PCE_CheatsChanged(void)
 {
    size_t i, count;

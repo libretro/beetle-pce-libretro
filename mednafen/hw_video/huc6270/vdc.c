@@ -714,8 +714,8 @@ static void draw_bg(vdc_t *vdc, uint16_t *target)
    {
       bat_x = (bat_x + 1) & bat_mask;
       bat   = bat_line[bat_x];
-      row   = cache[(bat & 0xFFF) * 8] & row_mask;
-      pixels_tile(&target[x], &row, (bat >> 8) & 0xF0);
+      pixels_tile(&target[x], &cache[(bat & 0xFFF) * 8], &row_mask,
+            (bat >> 8) & 0xF0);
    }
 
    /* One for the first as it is cut, and one for each that is whole */

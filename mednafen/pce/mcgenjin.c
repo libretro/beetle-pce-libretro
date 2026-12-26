@@ -21,6 +21,7 @@
 
 #include "../mednafen.h"
 #include "mcgenjin.h"
+#include "pce.h"
 
 typedef struct
 {
@@ -44,6 +45,43 @@ static uint8_t addr_write_mask;
 static uint8_t bank_select;
 static uint8_t stmode_control;
 static uint8_t dlr;             /* Whether the data lines are reversed */
+
+static void map_chip(unsigned i)
+{
+   unsigned bank;
+   const chip_t *chip = &chips[i];
+
+   for (bank = 0; bank < 0x20; bank++)
+   {
+      const uint32_t at = ((bank << 13) | ((uint32_t)chip->bank_select << 18))
+         & (chip->size - 1);
+      PCE_MapBank(0x40 + i * 0x20 + bank, chip->size ? chip->ram + at : NULL);
+   }
+}
+
+/* What reads the same as what is there, without anything on the lines */
+static void map_rom(void)
+{
+   unsigned bank;
+   /* One bit of this has no use. */
+   const int plain = !dlr && !(stmode_control & ~1);
+
+   for (bank = 0; bank < 0x40; bank++)
+   {
+      uint32_t at = (uint32_t)(bank & 0x1F) << 13;
+      if (bank & 0x20)
+         at      |= (uint32_t)bank_select << 18;
+      PCE_MapBank(bank, (plain || (!dlr && !(bank & 0x20)))
+            ? rom + (at & rom_mask) : NULL);
+   }
+}
+
+static void map_all(void)
+{
+   map_rom();
+   map_chip(0);
+   map_chip(1);
+}
 
 int MCGenjin_Load(const uint8_t *data, size_t size, bool lend)
 {
@@ -119,6 +157,8 @@ void MCGenjin_Power(void)
       if (chips[i].size && !chips[i].nonvolatile)
          memset(chips[i].ram, 0xFF, chips[i].size);
    }
+
+   map_all();
 }
 
 uint8_t *MCGenjin_GetNV(size_t *size)
@@ -177,8 +217,12 @@ void MDFN_FASTCALL MCGenjin_Write(uint32_t A, uint8_t V)
          return;
 
       A &= 0x3FFFF;
-      if (!A)
+      if (!A && chip->bank_select != V)
+      {
          chip->bank_select = V;
+         map_chip(area - 2);
+         HuC6280_Remapped();
+      }
 
       chip->ram[(A | ((uint32_t)chip->bank_select << 18)) & (chip->size - 1)] = V;
       return;
@@ -190,7 +234,11 @@ void MDFN_FASTCALL MCGenjin_Write(uint32_t A, uint8_t V)
       case 0xD: stmode_control = V;       break;
       case 0xE: dlr            = V & 0x1; break;
       case 0xF: bank_select    = V;       break;
+      default:  return;
    }
+
+   map_rom();
+   HuC6280_Remapped();
 }
 
 int MCGenjin_StateAction(StateMem *sm, int load, int data_only)
@@ -226,6 +274,9 @@ int MCGenjin_StateAction(StateMem *sm, int load, int data_only)
       ret &= MDFNSS_StateAction(sm, load, data_only, ChipRegs,
             i ? "MCGENJIN_CS1" : "MCGENJIN_CS0", false);
    }
+
+   if (load)
+      map_all();
 
    return ret;
 }

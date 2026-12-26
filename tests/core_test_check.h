@@ -677,6 +677,95 @@ static int check_mcgenjin(void)
    return ok;
 }
 
+/* Runs the program of check_bank_switch() once, and returns what it left */
+static int next_bank(uint8_t *ram)
+{
+   ram[0x40] = 0xff;
+   ram[0x41] = 1;
+   core.run();
+   return ram[0x40];
+}
+
+/* A program that switches the bank it is in to the next of four, and then goes
+ * on in that, which stores its number. It is a cartridge as for Street Fighter
+ * II, or that of the McGenjin. */
+static int check_bank_switch(int mcgenjin)
+{
+   const size_t size   = mcgenjin ? 0x100000 : 0x280000;
+   const size_t first  = mcgenjin ? 0x2000 : 0x82000;
+   const size_t stride = mcgenjin ? 0x40000 : 0x80000;
+   uint8_t *card, *ram, *state;
+   size_t loop, state_size;
+   char cheat[32];
+   unsigned i;
+   int ok = 1;
+
+   tiny_begin();
+   tiny_op(0xa9, mcgenjin ? 0x21 : 0x41);
+   tiny_op(0x53, 0x04);             /* tam #$04 */
+   tiny_op(0x64, 0x41);
+   loop = tiny_pos;
+   tiny_op(0xa5, 0x41);
+   tiny_op(0xf0, 0xfc);             /* beq */
+   tiny_op(0x64, 0x41);
+   tiny[tiny_pos++] = 0x20;         /* jsr $4000 */
+   tiny[tiny_pos++] = 0x00;
+   tiny[tiny_pos++] = 0x40;
+   tiny_loop(loop);
+
+   if (!(card = (uint8_t*)calloc(size, 1)))
+      return 0;
+   memcpy(card, tiny, sizeof(tiny));
+   if (mcgenjin)
+      memcpy(card + 0x1fd0, "MCGENJIN", 8);
+
+   for (i = 0; i < 4; i++)
+   {
+      uint8_t *bank = card + first + i * stride;
+      const uint8_t next = (uint8_t)((i + 1) & 3);
+      const uint8_t code[] = { 0xa9, 0x00, 0x8d, 0x00, 0xff,
+         0xa9, 0x00, 0x85, 0x40, 0x60 };
+
+      memcpy(bank, code, sizeof(code));
+      bank[1] = next;
+      bank[3] = (uint8_t)(mcgenjin ? 0xff : 0xf0 + next);
+      bank[6] = (uint8_t)i;
+   }
+
+   if (!start("tiny.pce", card, size, "pce"))
+   {
+      free(card);
+      return 0;
+   }
+   ram        = (uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   state_size = core.serialize_size();
+   state      = (uint8_t*)malloc(state_size);
+   core.run();
+
+   for (i = 1; i < 7; i++)
+      ok = ok && next_bank(ram) == (int)(i & 3);
+
+   ok = ok && core.serialize(state, state_size)
+      && next_bank(ram) == 3 && next_bank(ram) == 0
+      && core.unserialize(state, state_size) && next_bank(ram) == 3;
+
+   /* Whichever of them is there, one byte is something else. */
+   sprintf(cheat, "%06x:77", (mcgenjin ? 0x21 : 0x41) * 0x2000 + 6);
+   core.cheat_set(0, true, cheat);
+   ok = ok && next_bank(ram) == 0x77 && next_bank(ram) == 0x77;
+   core.cheat_reset();
+   ok = ok && next_bank(ram) == 2;
+
+   core.reset();
+   core.run();
+   ok = ok && next_bank(ram) == 1;
+
+   free(state);
+   stop();
+   free(card);
+   return ok;
+}
+
 static const struct retro_memory_descriptor *find_map(size_t start)
 {
    unsigned i;
@@ -1496,6 +1585,8 @@ static int run_checks(void)
    failed += report("battery RAM of the Tsushin Booster",
          check_battery_ram());
    failed += report("McGenjin cartridge", check_mcgenjin());
+   failed += report("bank switch of the McGenjin", check_bank_switch(1));
+   failed += report("bank switch of Street Fighter II", check_bank_switch(0));
    failed += report("mouse, plugged in before the game",
          check_port(RETRO_DEVICE_MOUSE, 0x0f, 0x0e));
    failed += report("empty port",
