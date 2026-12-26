@@ -1139,6 +1139,28 @@ give_up:
 #define PUSH_LAST(value) do { WR_LAST(0x2100 | S, value); S--; } while (0)
 #define POP_LAST(target) do { S++; RD_LAST(target, 0x2100 | S); } while (0)
 #define FETCH(target) target = *ip++
+
+/* The end of an instruction. Where the compiler has a way for it, each goes
+ * right on to the next, instead of all from one place: a processor can tell
+ * better where that is, as it depends on what was before. */
+#if defined(__GNUC__) && !defined(__STRICT_ANSI__)
+#define DIRECT_OPCODES
+#define OPCODE(op) case 0x##op: op_##op:
+#define NEXT do { \
+   if (MDFN_UNLIKELY((cpu->IRQlow & cpu->IRQLook) || ip >= ip_end)) \
+      goto look; \
+   FETCH(opcode); \
+   goto *opcodes[opcode]; \
+} while (0)
+#define OPCODES(h) \
+   &&op_##h##0, &&op_##h##1, &&op_##h##2, &&op_##h##3, \
+   &&op_##h##4, &&op_##h##5, &&op_##h##6, &&op_##h##7, \
+   &&op_##h##8, &&op_##h##9, &&op_##h##A, &&op_##h##B, \
+   &&op_##h##C, &&op_##h##D, &&op_##h##E, &&op_##h##F
+#else
+#define OPCODE(op) case 0x##op:
+#define NEXT break
+#endif
 #define FETCH16(target) do { \
    target = ip[0] | (ip[1] << 8); \
    ip    += 2; \
@@ -1194,7 +1216,7 @@ give_up:
    } \
 }
 
-#define IMP(cycles, op) { ENDCYC(cycles); op; break; }
+#define IMP(cycles, op) { ENDCYC(cycles); op; NEXT; }
 #define SWAP(a, b) { const uint8_t tmp = a; a = b; b = tmp; }
 
 /* After SET, these are on the byte at $2000 + X instead of A. That is rare, so
@@ -1322,7 +1344,7 @@ set_##name: \
    EA += after; \
 }
 
-#define RMW_A(op) { uint8_t x = A; op; A = x; ENDCYC(1); break; }
+#define RMW_A(op) { uint8_t x = A; op; A = x; ENDCYC(1); NEXT; }
 #define RMW(mode, cycles, op) { \
    uint32_t EA; \
    uint8_t x; \
@@ -1332,7 +1354,7 @@ set_##name: \
    op; \
    LASTCYC(); \
    WR_LAST(EA, x); \
-   break; \
+   NEXT; \
 }
 #define RMW_AB(op)  RMW(EA_AB(0), 6, op)
 #define RMW_ABX(op) RMW(EA_AB(X), 6, op)
@@ -1340,7 +1362,7 @@ set_##name: \
 #define RMW_ZPX(op) RMW(EA_ZP(X), 5, op)
 #define RMW_ZP_B(op) RMW(EA_ZP(0), 5, ADDCYC(1); op)
 
-#define LD_IM(op) { uint8_t x; FETCH(x); ENDCYC(1); op; break; }
+#define LD_IM(op) { uint8_t x; FETCH(x); ENDCYC(1); op; NEXT; }
 #define LD(mode, cycles, op) { \
    uint32_t EA; \
    uint8_t x; \
@@ -1348,7 +1370,7 @@ set_##name: \
    ENDCYC(cycles); \
    RD_LAST(x, EA); \
    op; \
-   break; \
+   NEXT; \
 }
 #define LD_ZP(op)  LD(EA_ZP(0), 3, op)
 #define LD_ZPX(op) LD(EA_ZP(X), 3, op)
@@ -1365,7 +1387,7 @@ set_##name: \
    mode; \
    ENDCYC(cycles); \
    WR_LAST(EA, reg); \
-   break; \
+   NEXT; \
 }
 #define ST_ZP(reg)  ST(EA_ZP(0), 3, reg)
 #define ST_ZPX(reg) ST(EA_ZP(X), 3, reg)
@@ -1385,7 +1407,7 @@ set_##name: \
    FETCH(x); \
    ENDCYC(3); \
    left = write_vdc(cpu, left, port, x); \
-   break; \
+   NEXT; \
 }
 
 /* Block transfers go on where they were if one ends in between. */
@@ -1421,11 +1443,20 @@ set_##name: \
    POP(A); \
    POP(Y); \
    ENDCYC(2); \
-   break; \
+   NEXT; \
 }
 
 void HuC6280_Run(void)
 {
+#ifdef DIRECT_OPCODES
+   static const void *const opcodes[256] =
+   {
+      OPCODES(0), OPCODES(1), OPCODES(2), OPCODES(3),
+      OPCODES(4), OPCODES(5), OPCODES(6), OPCODES(7),
+      OPCODES(8), OPCODES(9), OPCODES(A), OPCODES(B),
+      OPCODES(C), OPCODES(D), OPCODES(E), OPCODES(F)
+   };
+#endif
    HuC6280_t *const cpu   = &HuCPU;
    int32_t left;
    const uint8_t *ip, *ip_start, *ip_end;
@@ -1568,7 +1599,7 @@ void HuC6280_Run(void)
 
       switch (opcode)
       {
-         case 0x00: /* BRK */
+         OPCODE(00) /* BRK */
             PC = PC_NOW() + 1;
             P &= ~T_FLAG;
             PUSH(PC >> 8);
@@ -1580,7 +1611,7 @@ void HuC6280_Run(void)
             ENDCYC(7);
             goto jumped;
 
-         case 0x40: /* RTI */
+         OPCODE(40) /* RTI */
             {
                uint8_t lo, hi;
                POP(P);
@@ -1594,7 +1625,7 @@ void HuC6280_Run(void)
             }
             goto jumped;
 
-         case 0x60: /* RTS */
+         OPCODE(60) /* RTS */
             {
                uint8_t lo, hi;
                POP(lo);
@@ -1604,24 +1635,24 @@ void HuC6280_Run(void)
             }
             goto jumped;
 
-         case 0x48: IMP(2, PUSH_LAST(A));
-         case 0xDA: IMP(2, PUSH_LAST(X));
-         case 0x5A: IMP(2, PUSH_LAST(Y));
-         case 0x08: IMP(2, P &= ~T_FLAG; PUSH_LAST(PACK_P() | B_FLAG));
-         case 0x68: IMP(3, POP_LAST(A); ZN(A));
-         case 0xFA: IMP(3, POP_LAST(X); ZN(X));
-         case 0x7A: IMP(3, POP_LAST(Y); ZN(Y));
+         OPCODE(48) IMP(2, PUSH_LAST(A));
+         OPCODE(DA) IMP(2, PUSH_LAST(X));
+         OPCODE(5A) IMP(2, PUSH_LAST(Y));
+         OPCODE(08) IMP(2, P &= ~T_FLAG; PUSH_LAST(PACK_P() | B_FLAG));
+         OPCODE(68) IMP(3, POP_LAST(A); ZN(A));
+         OPCODE(FA) IMP(3, POP_LAST(X); ZN(X));
+         OPCODE(7A) IMP(3, POP_LAST(Y); ZN(Y));
 
-         case 0x28: /* PLP */
+         OPCODE(28) /* PLP */
             ENDCYC(3);
             NOTE_P();
             POP_LAST(P);
             UNPACK_P();
             if (P & T_FLAG)
                cpu->IRQlow |= T_NEXT;
-            break;
+            NEXT;
 
-         case 0x4C: /* JMP */
+         OPCODE(4C) /* JMP */
             {
                const uint32_t at = PC_NOW();
                FETCH16(PC);
@@ -1632,7 +1663,7 @@ void HuC6280_Run(void)
             }
             goto went_back;
 
-         case 0x6C: /* JMP (abs) */
+         OPCODE(6C) /* JMP (abs) */
             {
                uint32_t EA;
                EA_AB(0);
@@ -1641,7 +1672,7 @@ void HuC6280_Run(void)
             }
             goto jumped;
 
-         case 0x7C: /* JMP (abs,X) */
+         OPCODE(7C) /* JMP (abs,X) */
             {
                uint32_t EA;
                EA_AB(X);
@@ -1650,7 +1681,7 @@ void HuC6280_Run(void)
             }
             goto jumped;
 
-         case 0x20: /* JSR */
+         OPCODE(20) /* JSR */
             {
                uint8_t lo, hi;
                FETCH(lo);
@@ -1663,286 +1694,286 @@ void HuC6280_Run(void)
             }
             goto jumped;
 
-         case 0xAA: IMP(1, X = A; ZN(A));
-         case 0x8A: IMP(1, A = X; ZN(A));
-         case 0xA8: IMP(1, Y = A; ZN(A));
-         case 0x98: IMP(1, A = Y; ZN(A));
-         case 0xBA: IMP(1, X = S; ZN(X));
-         case 0x9A: IMP(1, S = X);
-         case 0xCA: IMP(1, X--; ZN(X));
-         case 0x88: IMP(1, Y--; ZN(Y));
-         case 0xE8: IMP(1, X++; ZN(X));
-         case 0xC8: IMP(1, Y++; ZN(Y));
+         OPCODE(AA) IMP(1, X = A; ZN(A));
+         OPCODE(8A) IMP(1, A = X; ZN(A));
+         OPCODE(A8) IMP(1, Y = A; ZN(A));
+         OPCODE(98) IMP(1, A = Y; ZN(A));
+         OPCODE(BA) IMP(1, X = S; ZN(X));
+         OPCODE(9A) IMP(1, S = X);
+         OPCODE(CA) IMP(1, X--; ZN(X));
+         OPCODE(88) IMP(1, Y--; ZN(Y));
+         OPCODE(E8) IMP(1, X++; ZN(X));
+         OPCODE(C8) IMP(1, Y++; ZN(Y));
 
-         case 0x62: IMP(1, A = 0);
-         case 0x82: IMP(1, X = 0);
-         case 0xC2: IMP(1, Y = 0);
+         OPCODE(62) IMP(1, A = 0);
+         OPCODE(82) IMP(1, X = 0);
+         OPCODE(C2) IMP(1, Y = 0);
 
-         case 0x02: IMP(2, SWAP(X, Y));
-         case 0x22: IMP(2, SWAP(A, X));
-         case 0x42: IMP(2, SWAP(A, Y));
+         OPCODE(02) IMP(2, SWAP(X, Y));
+         OPCODE(22) IMP(2, SWAP(A, X));
+         OPCODE(42) IMP(2, SWAP(A, Y));
 
-         case 0x18: IMP(1, P &= ~C_FLAG);
-         case 0xD8: IMP(1, P &= ~D_FLAG);
-         case 0x58: IMP(1, NOTE_P(); P &= ~I_FLAG);
-         case 0xB8: IMP(1, P &= ~V_FLAG);
-         case 0x38: IMP(1, P |= C_FLAG);
-         case 0xF8: IMP(1, P |= D_FLAG);
-         case 0x78: IMP(1, NOTE_P(); P |= I_FLAG);
+         OPCODE(18) IMP(1, P &= ~C_FLAG);
+         OPCODE(D8) IMP(1, P &= ~D_FLAG);
+         OPCODE(58) IMP(1, NOTE_P(); P &= ~I_FLAG);
+         OPCODE(B8) IMP(1, P &= ~V_FLAG);
+         OPCODE(38) IMP(1, P |= C_FLAG);
+         OPCODE(F8) IMP(1, P |= D_FLAG);
+         OPCODE(78) IMP(1, NOTE_P(); P |= I_FLAG);
 
-         case 0xF4: /* SET */
+         OPCODE(F4) /* SET */
             ENDCYC(1);
             P |= T_FLAG;
             cpu->IRQlow |= T_NEXT;
-            break;
+            NEXT;
 
-         case 0x54: /* CSL */
+         OPCODE(54) /* CSL */
             ADDCYC(2);
             left = set_speed(cpu, left, 0);
             LASTCYC();
-            break;
+            NEXT;
 
-         case 0xD4: /* CSH */
+         OPCODE(D4) /* CSH */
             ADDCYC(2);
             left = set_speed(cpu, left, 1);
             LASTCYC();
-            break;
+            NEXT;
 
-         case 0x0A: RMW_A(ASL);
-         case 0x06: RMW_ZP(ASL);
-         case 0x16: RMW_ZPX(ASL);
-         case 0x0E: RMW_AB(ASL);
-         case 0x1E: RMW_ABX(ASL);
+         OPCODE(0A) RMW_A(ASL);
+         OPCODE(06) RMW_ZP(ASL);
+         OPCODE(16) RMW_ZPX(ASL);
+         OPCODE(0E) RMW_AB(ASL);
+         OPCODE(1E) RMW_ABX(ASL);
 
-         case 0x3A: RMW_A(DEC);
-         case 0xC6: RMW_ZP(DEC);
-         case 0xD6: RMW_ZPX(DEC);
-         case 0xCE: RMW_AB(DEC);
-         case 0xDE: RMW_ABX(DEC);
+         OPCODE(3A) RMW_A(DEC);
+         OPCODE(C6) RMW_ZP(DEC);
+         OPCODE(D6) RMW_ZPX(DEC);
+         OPCODE(CE) RMW_AB(DEC);
+         OPCODE(DE) RMW_ABX(DEC);
 
-         case 0x1A: RMW_A(INC);   /* 65C02 */
-         case 0xE6: RMW_ZP(INC);
-         case 0xF6: RMW_ZPX(INC);
-         case 0xEE: RMW_AB(INC);
-         case 0xFE: RMW_ABX(INC);
+         OPCODE(1A) RMW_A(INC);   /* 65C02 */
+         OPCODE(E6) RMW_ZP(INC);
+         OPCODE(F6) RMW_ZPX(INC);
+         OPCODE(EE) RMW_AB(INC);
+         OPCODE(FE) RMW_ABX(INC);
 
-         case 0x4A: RMW_A(LSR);
-         case 0x46: RMW_ZP(LSR);
-         case 0x56: RMW_ZPX(LSR);
-         case 0x4E: RMW_AB(LSR);
-         case 0x5E: RMW_ABX(LSR);
+         OPCODE(4A) RMW_A(LSR);
+         OPCODE(46) RMW_ZP(LSR);
+         OPCODE(56) RMW_ZPX(LSR);
+         OPCODE(4E) RMW_AB(LSR);
+         OPCODE(5E) RMW_ABX(LSR);
 
-         case 0x2A: RMW_A(ROL);
-         case 0x26: RMW_ZP(ROL);
-         case 0x36: RMW_ZPX(ROL);
-         case 0x2E: RMW_AB(ROL);
-         case 0x3E: RMW_ABX(ROL);
+         OPCODE(2A) RMW_A(ROL);
+         OPCODE(26) RMW_ZP(ROL);
+         OPCODE(36) RMW_ZPX(ROL);
+         OPCODE(2E) RMW_AB(ROL);
+         OPCODE(3E) RMW_ABX(ROL);
 
-         case 0x6A: RMW_A(ROR);
-         case 0x66: RMW_ZP(ROR);
-         case 0x76: RMW_ZPX(ROR);
-         case 0x6E: RMW_AB(ROR);
-         case 0x7E: RMW_ABX(ROR);
+         OPCODE(6A) RMW_A(ROR);
+         OPCODE(66) RMW_ZP(ROR);
+         OPCODE(76) RMW_ZPX(ROR);
+         OPCODE(6E) RMW_AB(ROR);
+         OPCODE(7E) RMW_ABX(ROR);
 
-         case 0x69: LD_IM(ADC);
-         case 0x65: LD_ZP(ADC);
-         case 0x75: LD_ZPX(ADC);
-         case 0x6D: LD_AB(ADC);
-         case 0x7D: LD_ABX(ADC);
-         case 0x79: LD_ABY(ADC);
-         case 0x72: LD_IND(ADC);
-         case 0x61: LD_IX(ADC);
-         case 0x71: LD_IY(ADC);
+         OPCODE(69) LD_IM(ADC);
+         OPCODE(65) LD_ZP(ADC);
+         OPCODE(75) LD_ZPX(ADC);
+         OPCODE(6D) LD_AB(ADC);
+         OPCODE(7D) LD_ABX(ADC);
+         OPCODE(79) LD_ABY(ADC);
+         OPCODE(72) LD_IND(ADC);
+         OPCODE(61) LD_IX(ADC);
+         OPCODE(71) LD_IY(ADC);
 
-         case 0x29: LD_IM(AND);
-         case 0x25: LD_ZP(AND);
-         case 0x35: LD_ZPX(AND);
-         case 0x2D: LD_AB(AND);
-         case 0x3D: LD_ABX(AND);
-         case 0x39: LD_ABY(AND);
-         case 0x32: LD_IND(AND);
-         case 0x21: LD_IX(AND);
-         case 0x31: LD_IY(AND);
+         OPCODE(29) LD_IM(AND);
+         OPCODE(25) LD_ZP(AND);
+         OPCODE(35) LD_ZPX(AND);
+         OPCODE(2D) LD_AB(AND);
+         OPCODE(3D) LD_ABX(AND);
+         OPCODE(39) LD_ABY(AND);
+         OPCODE(32) LD_IND(AND);
+         OPCODE(21) LD_IX(AND);
+         OPCODE(31) LD_IY(AND);
 
-         case 0x89: LD_IM(BIT);
-         case 0x24: LD_ZP(BIT);
-         case 0x34: LD_ZPX(BIT);
-         case 0x2C: LD_AB(BIT);
-         case 0x3C: LD_ABX(BIT);
+         OPCODE(89) LD_IM(BIT);
+         OPCODE(24) LD_ZP(BIT);
+         OPCODE(34) LD_ZPX(BIT);
+         OPCODE(2C) LD_AB(BIT);
+         OPCODE(3C) LD_ABX(BIT);
 
-         case 0xC9: LD_IM(CMP);
-         case 0xC5: LD_ZP(CMP);
-         case 0xD5: LD_ZPX(CMP);
-         case 0xCD: LD_AB(CMP);
-         case 0xDD: LD_ABX(CMP);
-         case 0xD9: LD_ABY(CMP);
-         case 0xD2: LD_IND(CMP);
-         case 0xC1: LD_IX(CMP);
-         case 0xD1: LD_IY(CMP);
+         OPCODE(C9) LD_IM(CMP);
+         OPCODE(C5) LD_ZP(CMP);
+         OPCODE(D5) LD_ZPX(CMP);
+         OPCODE(CD) LD_AB(CMP);
+         OPCODE(DD) LD_ABX(CMP);
+         OPCODE(D9) LD_ABY(CMP);
+         OPCODE(D2) LD_IND(CMP);
+         OPCODE(C1) LD_IX(CMP);
+         OPCODE(D1) LD_IY(CMP);
 
-         case 0xE0: LD_IM(CPX);
-         case 0xE4: LD_ZP(CPX);
-         case 0xEC: LD_AB(CPX);
+         OPCODE(E0) LD_IM(CPX);
+         OPCODE(E4) LD_ZP(CPX);
+         OPCODE(EC) LD_AB(CPX);
 
-         case 0xC0: LD_IM(CPY);
-         case 0xC4: LD_ZP(CPY);
-         case 0xCC: LD_AB(CPY);
+         OPCODE(C0) LD_IM(CPY);
+         OPCODE(C4) LD_ZP(CPY);
+         OPCODE(CC) LD_AB(CPY);
 
-         case 0x49: LD_IM(EOR);
-         case 0x45: LD_ZP(EOR);
-         case 0x55: LD_ZPX(EOR);
-         case 0x4D: LD_AB(EOR);
-         case 0x5D: LD_ABX(EOR);
-         case 0x59: LD_ABY(EOR);
-         case 0x52: LD_IND(EOR);
-         case 0x41: LD_IX(EOR);
-         case 0x51: LD_IY(EOR);
+         OPCODE(49) LD_IM(EOR);
+         OPCODE(45) LD_ZP(EOR);
+         OPCODE(55) LD_ZPX(EOR);
+         OPCODE(4D) LD_AB(EOR);
+         OPCODE(5D) LD_ABX(EOR);
+         OPCODE(59) LD_ABY(EOR);
+         OPCODE(52) LD_IND(EOR);
+         OPCODE(41) LD_IX(EOR);
+         OPCODE(51) LD_IY(EOR);
 
-         case 0xA9: LD_IM(LDA);
-         case 0xA5: LD_ZP(LDA);
-         case 0xB5: LD_ZPX(LDA);
-         case 0xAD: LD_AB(LDA);
-         case 0xBD: LD_ABX(LDA);
-         case 0xB9: LD_ABY(LDA);
-         case 0xB2: LD_IND(LDA);
-         case 0xA1: LD_IX(LDA);
-         case 0xB1: LD_IY(LDA);
+         OPCODE(A9) LD_IM(LDA);
+         OPCODE(A5) LD_ZP(LDA);
+         OPCODE(B5) LD_ZPX(LDA);
+         OPCODE(AD) LD_AB(LDA);
+         OPCODE(BD) LD_ABX(LDA);
+         OPCODE(B9) LD_ABY(LDA);
+         OPCODE(B2) LD_IND(LDA);
+         OPCODE(A1) LD_IX(LDA);
+         OPCODE(B1) LD_IY(LDA);
 
-         case 0xA2: LD_IM(LDX);
-         case 0xA6: LD_ZP(LDX);
-         case 0xB6: LD_ZPY(LDX);
-         case 0xAE: LD_AB(LDX);
-         case 0xBE: LD_ABY(LDX);
+         OPCODE(A2) LD_IM(LDX);
+         OPCODE(A6) LD_ZP(LDX);
+         OPCODE(B6) LD_ZPY(LDX);
+         OPCODE(AE) LD_AB(LDX);
+         OPCODE(BE) LD_ABY(LDX);
 
-         case 0xA0: LD_IM(LDY);
-         case 0xA4: LD_ZP(LDY);
-         case 0xB4: LD_ZPX(LDY);
-         case 0xAC: LD_AB(LDY);
-         case 0xBC: LD_ABX(LDY);
+         OPCODE(A0) LD_IM(LDY);
+         OPCODE(A4) LD_ZP(LDY);
+         OPCODE(B4) LD_ZPX(LDY);
+         OPCODE(AC) LD_AB(LDY);
+         OPCODE(BC) LD_ABX(LDY);
 
-         case 0x09: LD_IM(ORA);
-         case 0x05: LD_ZP(ORA);
-         case 0x15: LD_ZPX(ORA);
-         case 0x0D: LD_AB(ORA);
-         case 0x1D: LD_ABX(ORA);
-         case 0x19: LD_ABY(ORA);
-         case 0x12: LD_IND(ORA);
-         case 0x01: LD_IX(ORA);
-         case 0x11: LD_IY(ORA);
+         OPCODE(09) LD_IM(ORA);
+         OPCODE(05) LD_ZP(ORA);
+         OPCODE(15) LD_ZPX(ORA);
+         OPCODE(0D) LD_AB(ORA);
+         OPCODE(1D) LD_ABX(ORA);
+         OPCODE(19) LD_ABY(ORA);
+         OPCODE(12) LD_IND(ORA);
+         OPCODE(01) LD_IX(ORA);
+         OPCODE(11) LD_IY(ORA);
 
-         case 0xE9: LD_IM(SBC);
-         case 0xE5: LD_ZP(SBC);
-         case 0xF5: LD_ZPX(SBC);
-         case 0xED: LD_AB(SBC);
-         case 0xFD: LD_ABX(SBC);
-         case 0xF9: LD_ABY(SBC);
-         case 0xF2: LD_IND(SBC);
-         case 0xE1: LD_IX(SBC);
-         case 0xF1: LD_IY(SBC);
+         OPCODE(E9) LD_IM(SBC);
+         OPCODE(E5) LD_ZP(SBC);
+         OPCODE(F5) LD_ZPX(SBC);
+         OPCODE(ED) LD_AB(SBC);
+         OPCODE(FD) LD_ABX(SBC);
+         OPCODE(F9) LD_ABY(SBC);
+         OPCODE(F2) LD_IND(SBC);
+         OPCODE(E1) LD_IX(SBC);
+         OPCODE(F1) LD_IY(SBC);
 
-         case 0x85: ST_ZP(A);
-         case 0x95: ST_ZPX(A);
-         case 0x8D: ST_AB(A);
-         case 0x9D: ST_ABX(A);
-         case 0x99: ST_ABY(A);
-         case 0x92: ST_IND(A);
-         case 0x81: ST_IX(A);
-         case 0x91: ST_IY(A);
+         OPCODE(85) ST_ZP(A);
+         OPCODE(95) ST_ZPX(A);
+         OPCODE(8D) ST_AB(A);
+         OPCODE(9D) ST_ABX(A);
+         OPCODE(99) ST_ABY(A);
+         OPCODE(92) ST_IND(A);
+         OPCODE(81) ST_IX(A);
+         OPCODE(91) ST_IY(A);
 
-         case 0x86: ST_ZP(X);
-         case 0x96: ST_ZPY(X);
-         case 0x8E: ST_AB(X);
+         OPCODE(86) ST_ZP(X);
+         OPCODE(96) ST_ZPY(X);
+         OPCODE(8E) ST_AB(X);
 
-         case 0x84: ST_ZP(Y);
-         case 0x94: ST_ZPX(Y);
-         case 0x8C: ST_AB(Y);
+         OPCODE(84) ST_ZP(Y);
+         OPCODE(94) ST_ZPX(Y);
+         OPCODE(8C) ST_AB(Y);
 
          /* BBRi */
-         case 0x0F: LD_ZP(NOT_LAST(); JR(!(x & 0x01)));
-         case 0x1F: LD_ZP(NOT_LAST(); JR(!(x & 0x02)));
-         case 0x2F: LD_ZP(NOT_LAST(); JR(!(x & 0x04)));
-         case 0x3F: LD_ZP(NOT_LAST(); JR(!(x & 0x08)));
-         case 0x4F: LD_ZP(NOT_LAST(); JR(!(x & 0x10)));
-         case 0x5F: LD_ZP(NOT_LAST(); JR(!(x & 0x20)));
-         case 0x6F: LD_ZP(NOT_LAST(); JR(!(x & 0x40)));
-         case 0x7F: LD_ZP(NOT_LAST(); JR(!(x & 0x80)));
+         OPCODE(0F) LD_ZP(NOT_LAST(); JR(!(x & 0x01)));
+         OPCODE(1F) LD_ZP(NOT_LAST(); JR(!(x & 0x02)));
+         OPCODE(2F) LD_ZP(NOT_LAST(); JR(!(x & 0x04)));
+         OPCODE(3F) LD_ZP(NOT_LAST(); JR(!(x & 0x08)));
+         OPCODE(4F) LD_ZP(NOT_LAST(); JR(!(x & 0x10)));
+         OPCODE(5F) LD_ZP(NOT_LAST(); JR(!(x & 0x20)));
+         OPCODE(6F) LD_ZP(NOT_LAST(); JR(!(x & 0x40)));
+         OPCODE(7F) LD_ZP(NOT_LAST(); JR(!(x & 0x80)));
 
          /* BBSi */
-         case 0x8F: LD_ZP(NOT_LAST(); JR((x & 0x01)));
-         case 0x9F: LD_ZP(NOT_LAST(); JR((x & 0x02)));
-         case 0xAF: LD_ZP(NOT_LAST(); JR((x & 0x04)));
-         case 0xBF: LD_ZP(NOT_LAST(); JR((x & 0x08)));
-         case 0xCF: LD_ZP(NOT_LAST(); JR((x & 0x10)));
-         case 0xDF: LD_ZP(NOT_LAST(); JR((x & 0x20)));
-         case 0xEF: LD_ZP(NOT_LAST(); JR((x & 0x40)));
-         case 0xFF: LD_ZP(NOT_LAST(); JR((x & 0x80)));
+         OPCODE(8F) LD_ZP(NOT_LAST(); JR((x & 0x01)));
+         OPCODE(9F) LD_ZP(NOT_LAST(); JR((x & 0x02)));
+         OPCODE(AF) LD_ZP(NOT_LAST(); JR((x & 0x04)));
+         OPCODE(BF) LD_ZP(NOT_LAST(); JR((x & 0x08)));
+         OPCODE(CF) LD_ZP(NOT_LAST(); JR((x & 0x10)));
+         OPCODE(DF) LD_ZP(NOT_LAST(); JR((x & 0x20)));
+         OPCODE(EF) LD_ZP(NOT_LAST(); JR((x & 0x40)));
+         OPCODE(FF) LD_ZP(NOT_LAST(); JR((x & 0x80)));
 
-         case 0x80: JR(1);              break; /* BRA */
-         case 0x90: JR(!(P & C_FLAG));  break; /* BCC */
-         case 0xB0: JR(P & C_FLAG);     break; /* BCS */
-         case 0x50: JR(!(P & V_FLAG));  break; /* BVC */
-         case 0x70: JR(P & V_FLAG);     break; /* BVS */
-         case 0xD0: JR(!GET_Z());       break; /* BNE */
-         case 0xF0: JR(GET_Z());        break; /* BEQ */
-         case 0x10: JR(!GET_N());       break; /* BPL */
-         case 0x30: JR(GET_N());        break; /* BMI */
+         OPCODE(80) JR(1);              NEXT; /* BRA */
+         OPCODE(90) JR(!(P & C_FLAG));  NEXT; /* BCC */
+         OPCODE(B0) JR(P & C_FLAG);     NEXT; /* BCS */
+         OPCODE(50) JR(!(P & V_FLAG));  NEXT; /* BVC */
+         OPCODE(70) JR(P & V_FLAG);     NEXT; /* BVS */
+         OPCODE(D0) JR(!GET_Z());       NEXT; /* BNE */
+         OPCODE(F0) JR(GET_Z());        NEXT; /* BEQ */
+         OPCODE(10) JR(!GET_N());       NEXT; /* BPL */
+         OPCODE(30) JR(GET_N());        NEXT; /* BMI */
 
-         case 0x44: /* BSR */
+         OPCODE(44) /* BSR */
             PC = PC_NOW();
             PUSH(PC >> 8);
             PUSH(PC);
             ADDCYC(4);
             JR(1);
-            break;
+            NEXT;
 
          /* RMB, SMB */
-         case 0x07: RMW_ZP_B(x &= ~0x01);
-         case 0x17: RMW_ZP_B(x &= ~0x02);
-         case 0x27: RMW_ZP_B(x &= ~0x04);
-         case 0x37: RMW_ZP_B(x &= ~0x08);
-         case 0x47: RMW_ZP_B(x &= ~0x10);
-         case 0x57: RMW_ZP_B(x &= ~0x20);
-         case 0x67: RMW_ZP_B(x &= ~0x40);
-         case 0x77: RMW_ZP_B(x &= ~0x80);
+         OPCODE(07) RMW_ZP_B(x &= ~0x01);
+         OPCODE(17) RMW_ZP_B(x &= ~0x02);
+         OPCODE(27) RMW_ZP_B(x &= ~0x04);
+         OPCODE(37) RMW_ZP_B(x &= ~0x08);
+         OPCODE(47) RMW_ZP_B(x &= ~0x10);
+         OPCODE(57) RMW_ZP_B(x &= ~0x20);
+         OPCODE(67) RMW_ZP_B(x &= ~0x40);
+         OPCODE(77) RMW_ZP_B(x &= ~0x80);
 
-         case 0x87: RMW_ZP_B(x |= 0x01);
-         case 0x97: RMW_ZP_B(x |= 0x02);
-         case 0xA7: RMW_ZP_B(x |= 0x04);
-         case 0xB7: RMW_ZP_B(x |= 0x08);
-         case 0xC7: RMW_ZP_B(x |= 0x10);
-         case 0xD7: RMW_ZP_B(x |= 0x20);
-         case 0xE7: RMW_ZP_B(x |= 0x40);
-         case 0xF7: RMW_ZP_B(x |= 0x80);
+         OPCODE(87) RMW_ZP_B(x |= 0x01);
+         OPCODE(97) RMW_ZP_B(x |= 0x02);
+         OPCODE(A7) RMW_ZP_B(x |= 0x04);
+         OPCODE(B7) RMW_ZP_B(x |= 0x08);
+         OPCODE(C7) RMW_ZP_B(x |= 0x10);
+         OPCODE(D7) RMW_ZP_B(x |= 0x20);
+         OPCODE(E7) RMW_ZP_B(x |= 0x40);
+         OPCODE(F7) RMW_ZP_B(x |= 0x80);
 
          /* STZ */
-         case 0x64: ST_ZP(0);
-         case 0x74: ST_ZPX(0);
-         case 0x9C: ST_AB(0);
-         case 0x9E: ST_ABX(0);
+         OPCODE(64) ST_ZP(0);
+         OPCODE(74) ST_ZPX(0);
+         OPCODE(9C) ST_AB(0);
+         OPCODE(9E) ST_ABX(0);
 
-         case 0x14: RMW_ZP(TRB);
-         case 0x1C: RMW_AB(TRB);
-         case 0x04: RMW_ZP(TSB);
-         case 0x0C: RMW_AB(TSB);
+         OPCODE(14) RMW_ZP(TRB);
+         OPCODE(1C) RMW_AB(TRB);
+         OPCODE(04) RMW_ZP(TSB);
+         OPCODE(0C) RMW_AB(TSB);
 
-         case 0x83: TST(LD_ZP);
-         case 0xA3: TST(LD_ZPX);
-         case 0x93: TST(LD_AB);
-         case 0xB3: TST(LD_ABX);
+         OPCODE(83) TST(LD_ZP);
+         OPCODE(A3) TST(LD_ZPX);
+         OPCODE(93) TST(LD_AB);
+         OPCODE(B3) TST(LD_ABX);
 
-         case 0x03: ST_VDC(0);
-         case 0x13: ST_VDC(2);
-         case 0x23: ST_VDC(3);
+         OPCODE(03) ST_VDC(0);
+         OPCODE(13) ST_VDC(2);
+         OPCODE(23) ST_VDC(3);
 
-         case 0x73: BLOCK(TII, bmt_src, bmt_dest, bmt_src++; bmt_dest++);
-         case 0xC3: BLOCK(TDD, bmt_src, bmt_dest, bmt_src--; bmt_dest--);
-         case 0xD3: BLOCK(TIN, bmt_src, bmt_dest, bmt_src++);
-         case 0xE3: BLOCK(TIA, bmt_src, bmt_dest + bmt_alternate,
+         OPCODE(73) BLOCK(TII, bmt_src, bmt_dest, bmt_src++; bmt_dest++);
+         OPCODE(C3) BLOCK(TDD, bmt_src, bmt_dest, bmt_src--; bmt_dest--);
+         OPCODE(D3) BLOCK(TIN, bmt_src, bmt_dest, bmt_src++);
+         OPCODE(E3) BLOCK(TIA, bmt_src, bmt_dest + bmt_alternate,
                           bmt_src++; bmt_alternate ^= 1);
-         case 0xF3: BLOCK(TAI, bmt_src + bmt_alternate, bmt_dest,
+         OPCODE(F3) BLOCK(TAI, bmt_src + bmt_alternate, bmt_dest,
                           bmt_dest++; bmt_alternate ^= 1);
 
-         case 0x43: /* TMA */
+         OPCODE(43) /* TMA */
             {
                unsigned i;
                uint8_t x;
@@ -1952,9 +1983,9 @@ void HuC6280_Run(void)
                      A = cpu->MPR[i];
                ENDCYC(3);
             }
-            break;
+            NEXT;
 
-         case 0x53: /* TAM */
+         OPCODE(53) /* TAM */
             {
                unsigned i;
                uint8_t x;
@@ -1969,12 +2000,20 @@ void HuC6280_Run(void)
             PC = PC_NOW();
             goto jumped;
 
-         case 0xEA:
-         default:
+         OPCODE(0B) OPCODE(1B) OPCODE(2B) OPCODE(33)
+         OPCODE(3B) OPCODE(4B) OPCODE(5B) OPCODE(5C)
+         OPCODE(63) OPCODE(6B) OPCODE(7B) OPCODE(8B)
+         OPCODE(9B) OPCODE(AB) OPCODE(BB) OPCODE(CB)
+         OPCODE(DB) OPCODE(DC) OPCODE(E2) OPCODE(EB)
+         OPCODE(FB) OPCODE(FC)
+         OPCODE(EA)
             ENDCYC(1);
-            break;
+            NEXT;
       }
 
+#ifdef DIRECT_OPCODES
+look:
+#endif
       continue;
 
 went_back:
