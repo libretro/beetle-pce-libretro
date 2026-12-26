@@ -267,18 +267,27 @@ static void add_adpcm_rest(double *taps, int count)
    }
 }
 
+static void sum_taps(double *rest, const double *taps)
+{
+   int n;
+   double sum = 0;
+
+   for (n = TAPS_BEFORE + EARLY_TAPS - 1; n >= 0; n--)
+   {
+      sum    += taps[n];
+      rest[n] = sum;
+   }
+}
+
 /* What comes out at the lower rate for a change of the level. between has what
- * of it goes to each of 7 samples, from this one on. The rows are rounded so
- * that no error is left once all has come. */
-static void make_change_row(double *row, const double *taps, unsigned sample,
+ * of it goes to each of 7 samples, from this one on, and rest the sum of the
+ * taps from each one on. The rows are rounded so that no error is left once all
+ * has come. */
+static void make_change_row(double *row, const double *rest, unsigned sample,
       const double *between)
 {
-   int i, k, n;
-   double total  = 0;
+   int i, k;
    double before = 0;
-
-   for (n = 0; n < TAPS_BEFORE + EARLY_TAPS; n++)
-      total     += taps[n];
 
    for (i = 0; i < MIXER_CHANGE_ROW; i++)
    {
@@ -286,13 +295,14 @@ static void make_change_row(double *row, const double *taps, unsigned sample,
 
       for (k = 0; k < 7; k++)
       {
-         n = TAPS_BEFORE + (int)sample + k - (i - AHEAD) * MIXER_DECIMATE;
-         for (n = (n < 0) ? 0 : n; n < TAPS_BEFORE + EARLY_TAPS; n++)
-            sum += taps[n] * between[k];
+         const int n = TAPS_BEFORE + (int)sample + k
+            - (i - AHEAD) * MIXER_DECIMATE;
+         if (n < TAPS_BEFORE + EARLY_TAPS)
+            sum     += rest[(n < 0) ? 0 : n] * between[k];
       }
 
       sum    = (i == MIXER_CHANGE_ROW - 1) ? (1 << 14)
-         : floor(sum / total * (1 << 14) + 0.5);
+         : floor(sum / rest[0] * (1 << 14) + 0.5);
       row[i] = sum - before;
       before = sum;
    }
@@ -337,6 +347,7 @@ static void make_rows(mixer_t *mixer)
 #include "mixer_cdda.inc"
    };
    double taps[TAPS_BEFORE + EARLY_TAPS];
+   double rest[TAPS_BEFORE + EARLY_TAPS];
    double between[7], row[MIXER_CHANGE_ROW];
    unsigned i, k;
 
@@ -357,12 +368,13 @@ static void make_rows(mixer_t *mixer)
    }
 
    add_lowpass(taps, TAPS_BEFORE + EARLY_TAPS);
+   sum_taps(rest, taps);
 
    for (i = 0; i < MIXER_PSG_ROWS; i++)
    {
       for (k = 0; k < 7; k++)
          between[k] = psg[i & 1][k] / 2048.0;
-      make_change_row(row, taps, i / 2, between);
+      make_change_row(row, rest, i / 2, between);
       for (k = 0; k < MIXER_CHANGE_ROW; k++)
       {
          mixer->psg_rows[i][k * 2]     = (int32_t)row[k];
@@ -374,12 +386,13 @@ static void make_rows(mixer_t *mixer)
       return;
 
    add_adpcm_rest(taps, TAPS_BEFORE + EARLY_TAPS);
+   sum_taps(rest, taps);
 
    for (i = 0; i < MIXER_ADPCM_ROWS; i++)
    {
       for (k = 0; k < 7; k++)
          between[k] = adpcm[i & 63][k] / 256.0;
-      make_change_row(row, taps, i / 64, between);
+      make_change_row(row, rest, i / 64, between);
       for (k = 0; k < MIXER_CHANGE_ROW; k++)
          mixer->adpcm_rows[i][k] = (int16_t)row[k];
    }
