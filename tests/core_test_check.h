@@ -1811,6 +1811,7 @@ static int boot_results(const uint8_t *bin)
    sum += save[0x12] | (save[0x13] << 8);
 
    return ram[0x40] == 3                         /* The version */
+      && ram[0x54] == 0x80
       && !ram[0x41] && !memcmp(ram + 0x1000, data + 3 * 2048, 4096)
       && !ram[0x42] && !memcmp(cd + 0x4000, data + 5 * 2048, 5 * 2048)
       && !ram[0x43] && !ram[0x44]
@@ -1833,9 +1834,12 @@ static int boot_results(const uint8_t *bin)
 static int check_built_in_card(void)
 {
    hashes_t first;
+   enum { FRAMES = 420, HEARD = 60 };
    unsigned i, pass;
-   int ok       = 1;
-   uint8_t *bin = write_boot_disc();
+   int ok             = 1;
+   unsigned crossings = 0;
+   size_t from        = 0;
+   uint8_t *bin       = write_boot_disc();
 
    for (pass = 0; pass < 2; pass++)
    {
@@ -1847,8 +1851,11 @@ static int check_built_in_card(void)
          break;
       size = core.serialize_size();
       buf  = (uint8_t*)malloc(size);
-      for (i = 0; i < 420; i++)
+      record = (int16_t*)calloc(FRAMES, 900 * 4);
+      for (i = 0; i < FRAMES; i++)
       {
+         if (i == FRAMES - HEARD)
+            from = audio_frames;
          core.run();
          if (pass)
             ok = ok && core.serialize(buf, size) && core.unserialize(buf, size);
@@ -1856,10 +1863,22 @@ static int check_built_in_card(void)
       free(buf);
       ok   = ok && boot_results(bin);
       if (!pass)
+      {
+         /* The sound driver plays an A on the left. */
+         size_t at;
+         for (at = from + 1; at < audio_frames; at++)
+         {
+            crossings += record[at * 2] >= 0 && record[at * 2 - 2] < 0;
+            ok         = ok && abs(record[at * 2 + 1]) <= 1;
+         }
+         ok    = ok && abs((int)crossings - 880) < 12;
          first = hashes;
+      }
       else
          ok    = ok && first.video == hashes.video
             && first.audio == hashes.audio;
+      free(record);
+      record   = NULL;
       stop();
    }
 

@@ -34,6 +34,7 @@
 #include "../cdrom/CDUtility.h"
 #include "syscard.h"
 #include "syscard_font.h"
+#include "syscard_psg.h"
 
 #define N_FLAG 0x80
 #define I_FLAG 0x04
@@ -66,6 +67,8 @@
 #define CH          0x20FD
 #define DL          0x20FE
 #define DH          0x20FF
+#define TIME_SYNC   0x20E6
+#define MAIN_SYNC   0x20E7
 #define CR_LOW      0x20F3
 #define CR_HIGH     0x20F4
 #define IRQ_USER    0x20F5
@@ -259,6 +262,31 @@ static uint8_t in(uint32_t port)
 static void out(uint32_t port, uint8_t value)
 {
    HuCPU.WriteMap[0xFF]((0xFFU << 13) | port, value);
+}
+
+uint8_t SysCard_Read(uint32_t address)
+{
+   return rd(address);
+}
+
+uint8_t SysCard_ReadBank(unsigned bank, uint32_t address)
+{
+   const uint8_t *data = HuCPU.FastMap[bank & 0xFF];
+
+   if (data)
+      return data[address & 0x1FFF];
+   return HuCPU.ReadMap[bank & 0xFF](((bank & 0xFF) << 13)
+         | (address & 0x1FFF));
+}
+
+void SysCard_Write(uint32_t address, uint8_t value)
+{
+   wr(address, value);
+}
+
+void SysCard_Out(uint32_t port, uint8_t value)
+{
+   out(port, value);
 }
 
 static void pass(int cycles)
@@ -792,6 +820,7 @@ static int irq1(void)
    const uint8_t status = in(0x0000);
    uint32_t hooks[2];
    unsigned count       = 0;
+   int cycles           = 90;
 
    wr(VDC_STATUS, status);
 
@@ -806,6 +835,8 @@ static int irq1(void)
          vdc(0x08, rd16(SCROLL_Y1));
          wr(RANDOM, rd(RANDOM) + 1);
          run_colors();
+         if (rd(MAIN_SYNC) & 1)
+            cycles += SysCardPSG_Run();
          if (read_pads())
          {
             soft_reset();
@@ -837,7 +868,7 @@ static int irq1(void)
       HuCPU.PC = hooks[0];
       HuCPU.A  = (hooks[0] == rd16(HOOK_HSYNC)) ? status & 0x04 : 0;
    }
-   return 90;
+   return cycles;
 }
 
 static int irq1_end(void)
@@ -894,6 +925,10 @@ static int irq2(void)
 static int irq_timer(void)
 {
    out(0x1403, 0x01);
+
+   /* Unless the driver goes by the other interrupt, or not at all */
+   if (!rd(TIME_SYNC) && !(rd(MAIN_SYNC) & 1))
+      return SysCardPSG_Run();
    return 20;
 }
 
@@ -1267,7 +1302,7 @@ static int boot_step(job_t *job)
          }
 
          for (i = 0; i < 5; i++)
-            HuCPU.MPR[2 + i] = (uint8_t)(0x80 + boot_field(8 + i));
+            HuCPU.MPR[2 + i] = (uint8_t)(rom[0x1FF5] + boot_field(8 + i));
          HuC6280_FlushMPRCache();
 
          job->jump    = boot_field(6) | (boot_field(7) << 8);
@@ -2285,6 +2320,7 @@ static int start_boot(void)
 
    job_count      = 0;
    memset(&cplay, 0, sizeof(cplay));
+   SysCardPSG_Power();
    memcpy(HuCPU.MPR, banks, sizeof(banks));
    HuC6280_FlushMPRCache();
 
@@ -2304,7 +2340,7 @@ static int start_boot(void)
    out(0x180F, 0);
 
    wr(CR_LOW, 0x88);
-   wr(0x20E7, 0x80);
+   wr(MAIN_SYNC, 0x80);
    wr16(SATB, 0x1000);
    wr(JOY_RESET, 0x1F);
    for (i = 0; i < 4; i++)
@@ -2544,7 +2580,13 @@ static int call(unsigned fn)
          }
          return 20;
 
-      case 72: /* PSG_BIOS: nothing is ever playing */
+      case 72: /* PSG_BIOS */
+         ret_a(SysCardPSG_Call(rd(DH), rd(AL), rd(AH)));
+         return 200;
+
+      case 75: /* PSG_DRIVER */
+         return SysCardPSG_Run();
+
       case 73: /* GRP_BIOS */
          ret_error(0);
          return 60;
@@ -2673,8 +2715,11 @@ const uint8_t *SysCard_Init(size_t *size)
       rom[0x1FF7 + i * 2] = (uint8_t)(vectors[i] >> 8);
    }
 
-   HuCPU.Trap = trap;
-   *size      = sizeof(rom);
+   /* Games look here for the first bank of the RAM that a disc is loaded to. */
+   rom[0x1FF5] = 0x80;
+
+   HuCPU.Trap  = trap;
+   *size       = sizeof(rom);
    return rom;
 }
 
@@ -2683,6 +2728,7 @@ void SysCard_Power(void)
    job_count = 0;
    memset(jobs, 0, sizeof(jobs));
    memset(&cplay, 0, sizeof(cplay));
+   SysCardPSG_Power();
 }
 
 /* Up to "address", all of it is bytes. */
@@ -2734,6 +2780,7 @@ int SysCard_StateAction(StateMem *sm, int load, int data_only)
    }
 
    ret = MDFNSS_StateAction(sm, load, data_only, StateRegs, "SYSCARD", false);
+   ret &= SysCardPSG_StateAction(sm, load, data_only);
 
    if (load)
    {

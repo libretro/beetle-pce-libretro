@@ -678,6 +678,35 @@ static void boot_call(unsigned function, unsigned long ax_bx,
    op2(0x85, result);
 }
 
+/* A long note for the sound driver, in the bank at $8000 */
+static void boot_play(void)
+{
+   static const uint8_t functions[][3] =
+   {
+      { 0, 1, 0 },                                 /* On, by the picture */
+      { 2, 2, 0 },
+      { 3, 0x80, 0x80 },                           /* That of the program */
+      { 4, 0x00, 0x87 },                           /* The index at $8700 */
+      { 11, 0, 0 }
+   };
+   static const uint8_t tune[] =
+   {
+      0x02, 0x87,                                  /* Where it is */
+      0x04, 0x05, 0x87,                            /* Only channel 3 */
+      0xd0, 0, 0xdd, 0xf0, 0xe5, 0, 0xe6, 0,       /* On the left */
+      0xd5, 0xa0, 250, 0xff                        /* A of 880 Hz */
+   };
+   unsigned i;
+   for (i = 0; i < sizeof(functions) / sizeof(functions[0]); i++)
+   {
+      boot_set(0xf8, functions[i][1]);
+      boot_set(0xf9, functions[i][2]);
+      boot_set(0xff, functions[i][0]);
+      op3(0x20, 0xe0d8);                           /* PSG_BIOS */
+   }
+   memcpy(rom + 0x700, tune, sizeof(tune));
+}
+
 /* The caller frees what it returns, which is all of the disc. */
 static uint8_t *write_boot_disc(void)
 {
@@ -704,6 +733,8 @@ static uint8_t *write_boot_disc(void)
 
    memset(rom, 0, 2048);
    pc = 0;
+   op3(0xad, 0xfff5);                              /* The first CD RAM bank */
+   op2(0x85, 0x54);
    op3(0x20, 0xe05a);                              /* EX_GETVER */
    op2(0x86, 0x40);
    boot_call(0xe009, 0x30000002UL, 0x01030000UL, 0x41);   /* CD_READ */
@@ -740,6 +771,7 @@ static uint8_t *write_boot_disc(void)
    boot_call(0xe060, 0x2a0088eaUL, 0, 0x51);       /* EX_GETFNT */
    boot_call(0xe060, 0x2a2088eaUL, 0x01000000UL, 0x52);
    boot_call(0xe060, 0x2a40849fUL, 0, 0x53);
+   boot_play();
    boot_set(0x4f, 0x5a);
    loop = pc;
    op3(0x20, 0xe07b);                              /* EX_VSYNC */
@@ -748,7 +780,7 @@ static uint8_t *write_boot_disc(void)
    op3(0x8d, 0x0400);
    branch_back(0x80, loop);
 
-   if (pc > 2048)
+   if (pc > 0x700)
       exit(2);
    memcpy(data + 2 * 2048, rom, 2048);
 
