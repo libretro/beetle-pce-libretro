@@ -21,6 +21,20 @@ typedef struct
    uint16_t pattern_data[4];
 } vdc_sprite_t;
 
+/* What an entry of the SAT comes to. The pattern of a line in it is at that of
+ * its first one, plus 512 words for each 16 lines and one for each. */
+typedef struct
+{
+   uint16_t top;
+   uint16_t x;
+   uint16_t flags;
+   uint16_t pattern;            /* In VRAM */
+   uint8_t flip;                /* For the line, if it is upside down */
+   uint8_t second_planes;       /* What two planes are taken from, in words */
+   int8_t other;                /* To the pattern of the other half, or 0 */
+   uint8_t palette_index;
+} vdc_sat_t;
+
 /* What a chip puts out outside of its display */
 #define VDC_BORDER 0x100
 
@@ -110,9 +124,10 @@ typedef struct
    /* With room for the halves of all sprites, without a limit */
    vdc_sprite_t SpriteList[64 * 2];
 
-   /* A bit for each sprite that is on a line, worked out from the SAT when it
-    * is first needed after a change */
+   /* These are worked out from the SAT when they are first needed after a
+    * change. The first has a bit for each sprite that is on a line. */
    uint32_t sprite_lines[VDC_SPRITE_LINES][2];
+   vdc_sat_t sprites[64];
 
    /* The first line from each one on with sprite 0 or more sprites than fit, as
     * those can interrupt */

@@ -21,18 +21,18 @@
  * brings the sum down to the output rate.
  *
  * Nothing is ever at that rate, though. What comes in is put where it goes at
- * a 16th of it, as a filter would that takes off all that is above the
+ * a 32nd of it, as a filter would that takes off all that is above the
  * audible range. For each part of a sample that something can come in at, there
  * is a row with what the filter makes of it. */
-#define MIXER_DECIMATE  16
+#define MIXER_DECIMATE  32
 
 /* For a change of the level, these add up to 1 << 14 */
-#define MIXER_CHANGE_ROW 16
+#define MIXER_CHANGE_ROW 24
 #define MIXER_PSG_ROWS   (MIXER_DECIMATE * 2)
 #define MIXER_ADPCM_ROWS (MIXER_DECIMATE * 64)
 
 /* For a single sample. There is one more, as it goes in between two. */
-#define MIXER_SAMPLE_ROW 12
+#define MIXER_SAMPLE_ROW 24
 #define MIXER_CDDA_SHIFT 12
 #define MIXER_CDDA_ROWS  ((MIXER_DECIMATE << 16) >> MIXER_CDDA_SHIFT)
 

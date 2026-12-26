@@ -237,13 +237,39 @@ static void find_sprites(vdc_t *vdc)
    for (i = 0; i < 64; i++)
    {
       const uint16_t *sat   = &vdc->SAT[i * 4];
+      vdc_sat_t *spr        = &vdc->sprites[i];
       const unsigned word   = i >> 5;
       const uint32_t bit    = (uint32_t)1 << (i & 31);
+      const unsigned flags  = sat[3];
       const unsigned top    = sat[0] & 0x3FF;
-      const unsigned bottom = top + heights[(sat[3] >> 12) & 3];
+      const unsigned height = heights[(flags >> 12) & 3];
+      const unsigned bottom = top + height;
+      unsigned no           = (sat[2] >> 1) & 0x3FF;
 
       for (y = top; y < bottom; y++)
          vdc->sprite_lines[y][word] |= bit;
+
+      /* A larger one has the lines from bit 1 on, and the half in bit 0. */
+      no                   &= ~((height - 16) >> 3);
+      spr->other            = 0;
+      if (flags & 0x100)
+      {
+         no                &= ~1u;
+         spr->other         = 64;
+         if (flags & SPRF_HFLIP)
+         {
+            no             |= 1;
+            spr->other      = -64;
+         }
+      }
+
+      spr->top              = (uint16_t)top;
+      spr->x                = sat[1] & 0x3FF;
+      spr->flags            = (uint16_t)flags;
+      spr->pattern          = (uint16_t)(no * 64);
+      spr->flip             = (uint8_t)((flags & SPRF_VFLIP) ? height - 1 : 0);
+      spr->second_planes    = (sat[2] & 1) ? 32 : 0;
+      spr->palette_index    = (uint8_t)((flags & 0xF) << 4);
    }
 
    vdc->sprite_lines_valid = true;
@@ -288,91 +314,13 @@ static void find_busy_lines(vdc_t *vdc)
    vdc->busy_lines_valid = true;
 }
 
-/* Whether there is room for one more on the line */
-static bool sprite_room(vdc_t *vdc)
-{
-   if (vdc->active_sprites == 16)
-   {
-      if (vdc->CR & 0x2)
-         raise_irq(vdc, STATUS_OR);
-      return vdc->unlimited_sprites;
-   }
-
-   return true;
-}
-
-/* In halves of 16 pixels. y is the line in the sprite. Returns whether there was
- * room for it. */
-static bool add_sprite(vdc_t *vdc, unsigned i, uint32_t y)
-{
-   static const uint8_t height_masks[4] = { 0x00, 0x10, 0x30, 0x30 };
-
-   const uint16_t *sat     = &vdc->SAT[i * 4];
-   const uint32_t flags    = sat[3];
-   const unsigned rows     = height_masks[(flags >> 12) & 3];
-   const bool two_planes   = (vdc->MWR_cache & 0xC) == 4;
-   uint32_t no             = (sat[2] >> 1) & 0x3FF;
-   uint32_t x              = sat[1] & 0x3FF;
-   uint32_t other          = 0;          /* To the pattern of the other half */
-   const uint16_t *pattern;
-
-   if (flags & SPRF_VFLIP)
-      y     = (rows | 0xF) - y;
-
-   /* A larger one has the lines from bit 1 on, and the half in bit 0. */
-   no       = (no & ~(uint32_t)(rows >> 3)) | ((y & 0x30) >> 3);
-   if (flags & 0x100)
-   {
-      no    = (no & ~(uint32_t)1) | ((flags & SPRF_HFLIP) ? 1 : 0);
-      other = 64;
-   }
-
-   pattern  = &vdc->VRAM[no * 64 + (y & 15)];
-
-   for (;;)
-   {
-      vdc_sprite_t *spr;
-
-      if (!sprite_room(vdc))
-         return false;
-
-      spr                = &vdc->SpriteList[vdc->active_sprites++];
-      spr->x             = x;
-      spr->flags         = flags | (i ? 0 : SPRF_SPRITE0);
-      spr->palette_index = (flags & 0xF) << 4;
-
-      if (two_planes)
-      {
-         const uint16_t *from = pattern + ((sat[2] & 1) ? 32 : 0);
-
-         spr->pattern_data[0] = from[0];
-         spr->pattern_data[1] = from[16];
-         spr->pattern_data[2] = 0;
-         spr->pattern_data[3] = 0;
-      }
-      else
-      {
-         spr->pattern_data[0] = pattern[0];
-         spr->pattern_data[1] = pattern[16];
-         spr->pattern_data[2] = pattern[32];
-         spr->pattern_data[3] = pattern[48];
-      }
-
-      if (!other)
-         return true;
-
-      x       += 16;
-      pattern  = (flags & SPRF_HFLIP) ? pattern - other : pattern + other;
-      other    = 0;
-   }
-}
-
+/* In halves of 16 pixels */
 static void fetch_sprites(vdc_t *vdc)
 {
    unsigned word;
-   const uint32_t line = vdc->RCRCount + 0x40;
-
-   vdc->active_sprites = 0;
+   const uint32_t line   = vdc->RCRCount + 0x40;
+   const bool two_planes = (vdc->MWR_cache & 0xC) == 4;
+   int count             = 0;
 
    if (!vdc->sprite_lines_valid)
       find_sprites(vdc);
@@ -385,18 +333,61 @@ static void fetch_sprites(vdc_t *vdc)
 
          for (; found; found &= found - 1)
          {
-            const unsigned i  = word * 32 + compat_ctz(found);
-            const uint32_t y  = line - (vdc->SAT[i * 4] & 0x3FF);
+            const unsigned i       = word * 32 + compat_ctz(found);
+            const vdc_sat_t *sat   = &vdc->sprites[i];
+            const uint32_t y       = (line - sat->top) ^ sat->flip;
+            const uint16_t *from   = &vdc->VRAM[sat->pattern
+               + ((y & 0x30) << 3) + (y & 15)];
+            const uint32_t flags   = sat->flags | (i ? 0 : SPRF_SPRITE0);
+            uint32_t x             = sat->x;
+            int other              = sat->other;
 
-            if (!add_sprite(vdc, i, y))
-               goto full;
+            for (;;)
+            {
+               vdc_sprite_t *spr;
+
+               if (count == 16)
+               {
+                  if (vdc->CR & 0x2)
+                     raise_irq(vdc, STATUS_OR);
+                  if (!vdc->unlimited_sprites)
+                     goto full;
+               }
+
+               spr                = &vdc->SpriteList[count++];
+               spr->x             = x;
+               spr->flags         = flags;
+               spr->palette_index = sat->palette_index;
+
+               if (two_planes)
+               {
+                  spr->pattern_data[0] = from[sat->second_planes];
+                  spr->pattern_data[1] = from[sat->second_planes + 16];
+                  spr->pattern_data[2] = 0;
+                  spr->pattern_data[3] = 0;
+               }
+               else
+               {
+                  spr->pattern_data[0] = from[0];
+                  spr->pattern_data[1] = from[16];
+                  spr->pattern_data[2] = from[32];
+                  spr->pattern_data[3] = from[48];
+               }
+
+               if (!other)
+                  break;
+
+               x    += 16;
+               from += other;
+               other = 0;
+            }
          }
       }
    }
 
 full:
-   vdc->sprite_cg_fetch_counter = ((vdc->active_sprites < 16)
-         ? vdc->active_sprites : 16) * 4;
+   vdc->active_sprites          = count;
+   vdc->sprite_cg_fetch_counter = ((count < 16) ? count : 16) * 4;
 }
 
 static void next_bg_line(vdc_t *vdc)

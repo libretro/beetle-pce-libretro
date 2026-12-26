@@ -29,12 +29,12 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-/* The filter that goes before the lower rate keeps the first 22 kHz and takes
- * about 95 dB off what is within that of 112 kHz and its multiples. It only
+/* The filter that goes before the lower rate keeps the first 20 kHz and takes
+ * about 90 dB off what is within that of 56 kHz and its multiples. It only
  * exists in the rows of the mixer. The long filter then works on far less than
  * what the input would be. */
-#define EARLY_TAPS  160
-#define EARLY_BETA  9.6
+#define EARLY_TAPS  640
+#define EARLY_BETA  8.96
 
 /* What other filters add to it for changes of the level, on the side of what
  * came before */
@@ -243,7 +243,7 @@ static void add_lowpass(double *taps, int count)
    }
 }
 
-/* With poles at the 16th power, the filter for ADPCM does the same at the lower
+/* With poles at the 32nd power, the filter for ADPCM does the same at the lower
  * rate as at that of the input, but for one with this many taps before it. */
 static void add_adpcm_rest(double *taps, int count)
 {
@@ -444,7 +444,7 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
       { 10.056, 6.40, 0.90 }
    };
    double cutoff, bandwidth, transition, obw, ratio, low_rate;
-   uint32_t i, phase, advance;
+   uint32_t i, phase, advance, needed;
    uint32_t last    = 0;
    double findo     = 0;
    double *proto    = NULL;
@@ -475,14 +475,15 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
          (48000.0 + min_double(RATE_CLAMP, output_rate)) / 2 / obw);
    cutoff      = obw * (min_double(transition, low_rate) / input_rate);
    bandwidth   = (min_double(RATE_CLAMP, low_rate) / input_rate) - cutoff;
-   s->num_taps = (uint32_t)ceil(table[quality].d / bandwidth);
-   if (s->num_taps < 16)
-      s->num_taps = 16;
-   s->num_taps = (s->num_taps + TAPS_ALIGN - 1) & ~(uint32_t)(TAPS_ALIGN - 1);
+   /* Always even */
+   needed      = ((uint32_t)ceil(table[quality].d / bandwidth * 2) + 3) / 4 * 2;
+   if (needed < 8)
+      needed   = 8;
+   s->num_taps = (needed + TAPS_ALIGN - 1) & ~(uint32_t)(TAPS_ALIGN - 1);
 
    /* Again, now that there may be more taps */
    cutoff      = min_double(obw * transition / input_rate,
-         low_rate / input_rate - (table[quality].d / s->num_taps));
+         low_rate / input_rate - (table[quality].d / needed));
    if (ceil(cutoff) > 1.0)
       cutoff   = 1.0;
 
@@ -495,7 +496,7 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
          * sizeof(float) + 64);
    s->ch[0].history = (float*)calloc(2 * (size_t)s->history_size,
          sizeof(float));
-   proto            = (double*)malloc((size_t)s->num_taps * s->num_phases
+   proto            = (double*)malloc((size_t)needed * s->num_phases
          * sizeof(*proto));
    if (!s->step || !s->taps_mem || !s->ch[0].history || !proto)
    {
@@ -515,7 +516,7 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
    }
    s->step[0] = advance - last;
 
-   windowed_sinc(proto, (int)(s->num_taps * s->num_phases),
+   windowed_sinc(proto, (int)(needed * s->num_phases),
          cutoff / s->num_phases, table[quality].beta, 0);
 
    for (phase = 0; phase < s->num_phases; phase++)
@@ -523,7 +524,11 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
       float *row   = s->taps + (size_t)phase * s->num_taps;
       uint32_t sub = s->num_phases - 1
          - (uint32_t)(((uint64_t)phase * advance) % s->num_phases);
-      for (i = 0; i < s->num_taps; i++)
+
+      /* The rest is only there for the loops. */
+      for (i = 0; i < s->num_taps - needed; i++)
+         *row++ = 0;
+      for (i = 0; i < needed; i++)
          row[i] = flush_small((float)(proto[(size_t)i * s->num_phases + sub]
                   * s->num_phases));
    }
@@ -776,9 +781,9 @@ static void drop_used(state_t *s)
 static void filter_adpcm(state_t *s, float *out, unsigned count,
       const int32_t *changes)
 {
-   /* The radius and angle, times or to the power of 16 */
-   static const double a = 1.3102895393102993;
-   static const double b = -0.4890881067597333;
+   /* From the radius to the power of 32, and 32 times the angle */
+   static const double a = 0.7386824633065294;
+   static const double b = -0.23920717617381987;
    unsigned i;
    double furthest = 0;
    int32_t level   = s->adpcm_level;
@@ -849,12 +854,12 @@ static void filter_block(state_t *s, unsigned from, unsigned count)
 
       level[0]  += psg[i * 2];
       d          = (int64_t)level[0] * 1024 - below[0];
-      below[0]  += d >> 10;
+      below[0]  += d >> 9;
       out[0][i]  = (float)(int32_t)(d >> 16) + rest;
 
       level[1]  += psg[i * 2 + 1];
       d          = (int64_t)level[1] * 1024 - below[1];
-      below[1]  += d >> 10;
+      below[1]  += d >> 9;
       out[1][i]  = (float)(int32_t)(d >> 16) + rest;
    }
 
