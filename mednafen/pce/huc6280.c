@@ -62,6 +62,10 @@ enum
 
 HuC6280_t HuCPU;
 
+/* Those of the round that skip_rounds() has kept, or 0 without one. It is for
+ * the memory that was there then. */
+static uint32_t kept_cycles;
+
 static INLINE void set_mpr(HuC6280_t *cpu, unsigned i, uint8_t bank)
 {
    uint8_t *r        = cpu->FastMap[bank];
@@ -70,6 +74,7 @@ static INLINE void set_mpr(HuC6280_t *cpu, unsigned i, uint8_t bank)
    cpu->MPR[i]       = bank;
    cpu->FastPageR[i] = r ? (uintptr_t)r - i * 8192 : 0;
    cpu->FastPageW[i] = w ? (uintptr_t)w - i * 8192 : 0;
+   kept_cycles       = 0;
 }
 
 void HuC6280_FlushMPRCache(void)
@@ -414,113 +419,387 @@ static NO_INLINE uint32_t sbc_decimal(uint32_t a, uint32_t x, uint32_t carry)
 /* The N and Z flags as below, for when N is not that of what Z is about */
 #define ZN_BIT(z, n) zn = (z) | (((n) & 0x80) << 8)
 
-/* Bytes of the longest loop that skip_rounds() is asked about */
-#define SHORT_LOOP 12
+/* Bytes that a loop goes back at most for skip_rounds() to be asked about it */
+#define SHORT_LOOP 20
 
-/* Games wait for an interrupt in a loop that looks at a byte of memory and goes
- * back, thousands of times in a frame. Until the next event, there is nothing
- * that could change this byte. If another round ends with everything as it is
- * right now, so do all of them until then.
+/* Instructions of the longest round */
+#define ROUND_MAX 24
+
+/* Of a round, one cell for each register and for each byte that it counts in */
+#define CELL_MAX 6
+#define CELL_NONE CELL_MAX
+
+typedef struct
+{
+   const uint8_t *seen[ROUND_MAX * 4]; /* What it looked at or wrote, and its
+                                        * program */
+   uint8_t seen_len[ROUND_MAX * 4];
+   uint8_t *at[CELL_MAX];              /* None for A, X and Y */
+   uint8_t value[CELL_MAX];
+   uint8_t moved[CELL_MAX];            /* What was added up to now */
+
+   /* Branches that went by a cell which is counted in */
+   uint8_t branch_cell[ROUND_MAX];
+   uint8_t branch_value[ROUND_MAX];
+   uint8_t branch_on_n[ROUND_MAX];
+   unsigned branches;
+
+   unsigned seen_count;
+   unsigned cells;
+   unsigned loaded;                    /* Registers with another value since */
+   unsigned used;                      /* Those that were looked at before */
+} round_t;
+
+static INLINE void round_sees(round_t *r, const uint8_t *data, unsigned len)
+{
+   r->seen[r->seen_count]       = data;
+   r->seen_len[r->seen_count++] = (uint8_t)len;
+}
+
+static INLINE uint8_t round_reg(round_t *r, unsigned reg)
+{
+   r->used |= (1 << reg) & ~r->loaded;
+   return r->value[reg];
+}
+
+static INLINE void round_load(round_t *r, unsigned reg, uint8_t value)
+{
+   r->value[reg] = value;
+   r->loaded    |= 1 << reg;
+}
+
+static const uint8_t *round_data(const HuC6280_t *cpu, round_t *r, uint32_t EA)
+{
+   unsigned i;
+   const uint8_t *data;
+   const uintptr_t page = cpu->FastPageR[EA >> 13];
+
+   if (!page)
+      return NULL;
+   data = (const uint8_t*)(page + EA);
+   for (i = 3; i < r->cells; i++)
+      if (r->at[i] == data)
+         return NULL;
+   round_sees(r, data, 1);
+   return data;
+}
+
+/* It may write only what is there already. */
+static int round_writes(const HuC6280_t *cpu, round_t *r, uint32_t EA,
+      uint8_t value)
+{
+   unsigned i;
+   const uint8_t *data;
+   const uintptr_t page = cpu->FastPageW[EA >> 13];
+
+   if (!page)
+      return 0;
+   data = (const uint8_t*)(page + EA);
+   for (i = 3; i < r->cells; i++)
+      if (r->at[i] == data)
+         return 0;
+   round_sees(r, data, 1);
+   return *data == value;
+}
+
+/* The cell for a byte that it counts in, which nothing else may look at */
+static unsigned round_counter(const HuC6280_t *cpu, round_t *r, uint32_t EA)
+{
+   unsigned i;
+   uint8_t *data;
+   const uintptr_t page = cpu->FastPageW[EA >> 13];
+
+   if (!page || page != cpu->FastPageR[EA >> 13])
+      return CELL_NONE;
+   data = (uint8_t*)(page + EA);
+   for (i = 3; i < r->cells; i++)
+      if (r->at[i] == data)
+         return i;
+   if (r->cells == CELL_MAX)
+      return CELL_NONE;
+
+   r->at[r->cells]    = data;
+   r->value[r->cells] = *data;
+   r->moved[r->cells] = 0;
+   return r->cells++;
+}
+
+/* How many rounds go the same way at a branch, if value is what it went by in
+ * the first, and step is added in each. on_n is for one by the N flag. */
+static uint32_t rounds_alike(uint8_t value, uint8_t step, int on_n,
+      uint32_t most)
+{
+   uint32_t i;
+   const uint8_t was = on_n ? (value & 0x80) : !value;
+
+   if (!step)
+      return most;
+   if (!on_n && step == 0xFF && value)
+      return value;
+   if (!on_n && step == 1 && value)
+      return 0x100 - value;
+
+   for (i = 1; i < most; i++)
+   {
+      value += step;
+      if ((on_n ? (value & 0x80) : !value) != was)
+         break;
+   }
+   return i;
+}
+
+/* For loops that do not end up in the same state, not to look at all of their
+ * rounds */
+static struct
+{
+   uint8_t pause[64]; /* Rounds to go until the next look */
+   uint8_t last[64];
+} loops;
+
+/* The last round that left everything as it was. It does so again if all that
+ * it saw is still the same. */
+static struct
+{
+   round_t r;
+   uint32_t was[ROUND_MAX * 4]; /* What it saw */
+   uint32_t PC;
+   uint32_t regs;
+   uint32_t zn;
+   uint8_t S;
+} kept;
+
+static INLINE uint32_t round_saw(const round_t *r, unsigned i)
+{
+   uint32_t ret;
+
+   if (r->seen_len[i] == 1)
+      return *r->seen[i];
+   memcpy(&ret, r->seen[i], 4);
+   return ret;
+}
+
+/* The registers after skip_rounds() */
+static struct
+{
+   uint32_t zn;
+   uint8_t reg[3];
+} skipped;
+
+/* Games wait for an interrupt in a loop that looks at memory and goes back,
+ * thousands of times in a frame, or count down to pass the time. Until the next
+ * event, there is nothing else that could change what is in memory. So have a
+ * look at what the next round would do. If that leaves everything as it is, but
+ * for what it counts in, do as many as go the same way and end before the event
+ * in one step. The rest goes as always.
  *
  * This is for when the CPU has just gone back to PC. regs has A, X, Y and P. It
- * returns what is left after as many rounds as end before the event, and the
- * rest goes as always. */
+ * returns what is left then. If that is less than before, the registers are in
+ * "skipped". P is as it was. */
 static NO_INLINE int32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
-      uint32_t regs, uint32_t old_zn, int32_t left)
+      uint32_t regs, uint32_t old_zn, int32_t left, unsigned slot)
 {
-   enum { IMMEDIATE, ZERO_PAGE, ABSOLUTE };
-   enum { LOAD, COMPARE, AND_A, BIT_A };
+   enum { IMMEDIATE, ZERO_PAGE, ZERO_PAGE_X, ZERO_PAGE_Y, ABSOLUTE,
+      ABSOLUTE_X, ABSOLUTE_Y, INDIRECT, INDIRECT_X, INDIRECT_Y };
+   enum { LOAD, COMPARE, AND_BITS, OR_BITS, EOR_BITS, TEST, STORE, COUNT };
+   enum { REG_A, REG_X, REG_Y, REG_0 };
 
-   uint8_t reg[3];
+   static const uint8_t mode_cycles[] = { 2, 4, 4, 4, 5, 5, 5, 7, 7, 7 };
+
+   round_t *const r  = &kept.r;
    uint32_t rounds;
-   uint32_t zn          = old_zn;
-   uint32_t cycles      = 0;
-   uint8_t P            = (uint8_t)(regs >> 24);
-   uint8_t *counter     = NULL; /* Goes up by one in each round */
-   int seen             = 0;    /* If the flags are those of a test */
-   const uintptr_t page = cpu->FastPageR[PC >> 13];
-   const uint8_t *from  = (const uint8_t*)(page + PC);
-   const uint8_t *op    = from;
+   unsigned i, step;
+   uint32_t at       = PC;
+   uint32_t zn       = old_zn;
+   unsigned zn_cell  = CELL_NONE;
+   int zn_set        = 0;
+   int zn_used       = 0;    /* As it was before the round */
+   uint32_t cycles   = 0;
+   const uint8_t old = (uint8_t)(regs >> 24);
+   uint8_t P         = old;
+   uint8_t S         = cpu->S;
 
-   /* Not if an interrupt comes first, nor for programs that are not in one
-    * piece of memory */
-   if (     left <= 0 || (cpu->IRQlow & cpu->IRQLook) || !page
-         || (PC ^ (PC + SHORT_LOOP + 2)) >> 13)
+   /* Not if an interrupt comes first */
+   if (left <= 0 || (cpu->IRQlow & cpu->IRQLook) || (P & T_FLAG))
       return left;
 
-   reg[0] = (uint8_t)regs;
-   reg[1] = (uint8_t)(regs >> 8);
-   reg[2] = (uint8_t)(regs >> 16);
-
-   for (;;)
+   if (     kept_cycles && kept.PC == PC && kept.regs == regs
+         && kept.zn == old_zn && kept.S == S)
    {
-      unsigned kind, which, mode;
+      for (i = 0; i < r->seen_count; i++)
+         if (round_saw(r, i) != kept.was[i])
+            break;
+      if (i == r->seen_count)
+      {
+         rounds         = (uint32_t)(left - 1) / kept_cycles;
+         skipped.reg[0] = (uint8_t)regs;
+         skipped.reg[1] = (uint8_t)(regs >> 8);
+         skipped.reg[2] = (uint8_t)(regs >> 16);
+         skipped.zn     = old_zn;
+         return left - (int32_t)(rounds * kept_cycles);
+      }
+   }
+   kept_cycles     = 0;
+
+   r->value[REG_A] = (uint8_t)regs;
+   r->value[REG_X] = (uint8_t)(regs >> 8);
+   r->value[REG_Y] = (uint8_t)(regs >> 16);
+   r->moved[REG_A] = r->moved[REG_X] = r->moved[REG_Y] = 0;
+   r->branches     = 0;
+   r->seen_count   = 0;
+   r->cells        = 3;
+   r->loaded       = 0;
+   r->used         = 0;
+
+   for (step = 0; ; step++)
+   {
+      unsigned kind, reg, mode, cell;
       uint32_t EA;
-      uint8_t x;
-      const uint8_t code = op[0];
+      uint8_t x, code;
+      const uint8_t *op;
+      const uint8_t *data;
+      int taken;
+      const uintptr_t page = cpu->FastPageR[at >> 13];
+
+      if (step == ROUND_MAX || !page || (at & 0x1FFF) > 0x2000 - 7)
+         goto give_up;
+      op   = (const uint8_t*)(page + at);
+      code = op[0];
+      round_sees(r, op, 4);
 
       switch (code)
       {
-#define OP(k, w, m) kind = k; which = w; mode = m; break
-         case 0xA9: OP(LOAD, 0, IMMEDIATE);
-         case 0xA5: OP(LOAD, 0, ZERO_PAGE);
-         case 0xAD: OP(LOAD, 0, ABSOLUTE);
-         case 0xA2: OP(LOAD, 1, IMMEDIATE);
-         case 0xA6: OP(LOAD, 1, ZERO_PAGE);
-         case 0xAE: OP(LOAD, 1, ABSOLUTE);
-         case 0xA0: OP(LOAD, 2, IMMEDIATE);
-         case 0xA4: OP(LOAD, 2, ZERO_PAGE);
-         case 0xAC: OP(LOAD, 2, ABSOLUTE);
-         case 0xC9: OP(COMPARE, 0, IMMEDIATE);
-         case 0xC5: OP(COMPARE, 0, ZERO_PAGE);
-         case 0xCD: OP(COMPARE, 0, ABSOLUTE);
-         case 0xE0: OP(COMPARE, 1, IMMEDIATE);
-         case 0xE4: OP(COMPARE, 1, ZERO_PAGE);
-         case 0xEC: OP(COMPARE, 1, ABSOLUTE);
-         case 0xC0: OP(COMPARE, 2, IMMEDIATE);
-         case 0xC4: OP(COMPARE, 2, ZERO_PAGE);
-         case 0xCC: OP(COMPARE, 2, ABSOLUTE);
-         case 0x29: OP(AND_A, 0, IMMEDIATE);
-         case 0x25: OP(AND_A, 0, ZERO_PAGE);
-         case 0x2D: OP(AND_A, 0, ABSOLUTE);
-         case 0x89: OP(BIT_A, 0, IMMEDIATE);
-         case 0x24: OP(BIT_A, 0, ZERO_PAGE);
-         case 0x2C: OP(BIT_A, 0, ABSOLUTE);
+#define OP(k, w, m) kind = k; reg = w; mode = m; break
+#define OP_A(base, k) \
+         case base + 0x09: OP(k, REG_A, IMMEDIATE); \
+         case base + 0x05: OP(k, REG_A, ZERO_PAGE); \
+         case base + 0x15: OP(k, REG_A, ZERO_PAGE_X); \
+         case base + 0x0D: OP(k, REG_A, ABSOLUTE); \
+         case base + 0x1D: OP(k, REG_A, ABSOLUTE_X); \
+         case base + 0x19: OP(k, REG_A, ABSOLUTE_Y); \
+         case base + 0x12: OP(k, REG_A, INDIRECT); \
+         case base + 0x01: OP(k, REG_A, INDIRECT_X); \
+         case base + 0x11: OP(k, REG_A, INDIRECT_Y)
+         OP_A(0x00, OR_BITS);
+         OP_A(0x20, AND_BITS);
+         OP_A(0x40, EOR_BITS);
+         OP_A(0xA0, LOAD);
+         OP_A(0xC0, COMPARE);
+         case 0xA2: OP(LOAD, REG_X, IMMEDIATE);
+         case 0xA6: OP(LOAD, REG_X, ZERO_PAGE);
+         case 0xB6: OP(LOAD, REG_X, ZERO_PAGE_Y);
+         case 0xAE: OP(LOAD, REG_X, ABSOLUTE);
+         case 0xBE: OP(LOAD, REG_X, ABSOLUTE_Y);
+         case 0xA0: OP(LOAD, REG_Y, IMMEDIATE);
+         case 0xA4: OP(LOAD, REG_Y, ZERO_PAGE);
+         case 0xB4: OP(LOAD, REG_Y, ZERO_PAGE_X);
+         case 0xAC: OP(LOAD, REG_Y, ABSOLUTE);
+         case 0xBC: OP(LOAD, REG_Y, ABSOLUTE_X);
+         case 0xE0: OP(COMPARE, REG_X, IMMEDIATE);
+         case 0xE4: OP(COMPARE, REG_X, ZERO_PAGE);
+         case 0xEC: OP(COMPARE, REG_X, ABSOLUTE);
+         case 0xC0: OP(COMPARE, REG_Y, IMMEDIATE);
+         case 0xC4: OP(COMPARE, REG_Y, ZERO_PAGE);
+         case 0xCC: OP(COMPARE, REG_Y, ABSOLUTE);
+         case 0x89: OP(TEST, REG_A, IMMEDIATE);
+         case 0x24: OP(TEST, REG_A, ZERO_PAGE);
+         case 0x34: OP(TEST, REG_A, ZERO_PAGE_X);
+         case 0x2C: OP(TEST, REG_A, ABSOLUTE);
+         case 0x3C: OP(TEST, REG_A, ABSOLUTE_X);
+         /* TST, by what comes before the address */
+         case 0x83: OP(TEST, REG_0, ZERO_PAGE);
+         case 0xA3: OP(TEST, REG_0, ZERO_PAGE_X);
+         case 0x93: OP(TEST, REG_0, ABSOLUTE);
+         case 0xB3: OP(TEST, REG_0, ABSOLUTE_X);
+         case 0x85: OP(STORE, REG_A, ZERO_PAGE);
+         case 0x95: OP(STORE, REG_A, ZERO_PAGE_X);
+         case 0x8D: OP(STORE, REG_A, ABSOLUTE);
+         case 0x9D: OP(STORE, REG_A, ABSOLUTE_X);
+         case 0x99: OP(STORE, REG_A, ABSOLUTE_Y);
+         case 0x86: OP(STORE, REG_X, ZERO_PAGE);
+         case 0x8E: OP(STORE, REG_X, ABSOLUTE);
+         case 0x84: OP(STORE, REG_Y, ZERO_PAGE);
+         case 0x8C: OP(STORE, REG_Y, ABSOLUTE);
+         case 0x64: OP(STORE, REG_0, ZERO_PAGE);
+         case 0x74: OP(STORE, REG_0, ZERO_PAGE_X);
+         case 0x9C: OP(STORE, REG_0, ABSOLUTE);
+         case 0x9E: OP(STORE, REG_0, ABSOLUTE_X);
+         case 0xE6: case 0xC6: OP(COUNT, REG_0, ZERO_PAGE);
+         case 0xEE: case 0xCE: OP(COUNT, REG_0, ABSOLUTE);
+#undef OP_A
 #undef OP
 
-         case 0xEE: /* INC abs */
-            EA      = op[1] | (op[2] << 8);
-            if (     counter || !cpu->FastPageW[EA >> 13]
-                  || cpu->FastPageW[EA >> 13] != cpu->FastPageR[EA >> 13])
-               return left;
-            counter = (uint8_t*)(cpu->FastPageW[EA >> 13] + EA);
-            if ((size_t)(counter - from) < SHORT_LOOP + 2)
-               return left;
-            seen    = 0;
-            cycles += 7;
-            op     += 3;
-            continue;
+         case 0x1A: case 0x3A: cell = REG_A; goto count_reg;
+         case 0xE8: case 0xCA: cell = REG_X; goto count_reg;
+         case 0xC8: case 0x88: cell = REG_Y; goto count_reg;
+
+         case 0x48: x = round_reg(r, REG_A); goto push;
+         case 0xDA: x = round_reg(r, REG_X); goto push;
+         case 0x5A: x = round_reg(r, REG_Y); goto push;
+         case 0x68: reg = REG_A; goto pull;
+         case 0xFA: reg = REG_X; goto pull;
+         case 0x7A: reg = REG_Y; goto pull;
+
+         case 0x8A: x = round_reg(r, REG_X); reg = REG_A; goto transfer;
+         case 0x98: x = round_reg(r, REG_Y); reg = REG_A; goto transfer;
+         case 0xAA: x = round_reg(r, REG_A); reg = REG_X; goto transfer;
+         case 0xA8: x = round_reg(r, REG_A); reg = REG_Y; goto transfer;
+
+         case 0x62: round_load(r, REG_A, 0); goto one_byte;
+         case 0x82: round_load(r, REG_X, 0); goto one_byte;
+         case 0xC2: round_load(r, REG_Y, 0); goto one_byte;
+         case 0x18: P &= ~C_FLAG;             goto one_byte;
+         case 0x38: P |= C_FLAG;              goto one_byte;
+         case 0xB8: P &= ~V_FLAG;             goto one_byte;
+         case 0x58: /* CLI and SEI, if they change nothing */
+            if (P & I_FLAG)
+               goto give_up;
+            goto one_byte;
+         case 0x78:
+            if (!(P & I_FLAG))
+               goto give_up;
+            goto one_byte;
+         case 0xEA: goto one_byte;
 
          case 0x4C: /* JMP */
-            if ((uint32_t)(op[1] | (op[2] << 8)) != PC)
-               return left;
+            at      = op[1] | (op[2] << 8);
             cycles += 4;
-            goto back;
+            goto jumped;
+
+         case 0x20: /* JSR */
+            at += 2;
+            if (     !round_writes(cpu, r, 0x2100 | S, (uint8_t)(at >> 8))
+                  || !round_writes(cpu, r, 0x2100 | (uint8_t)(S - 1),
+                     (uint8_t)at))
+               goto give_up;
+            S      -= 2;
+            at      = op[1] | (op[2] << 8);
+            cycles += 7;
+            goto jumped;
+
+         case 0x60: /* RTS */
+            if (!(data = round_data(cpu, r, 0x2100 | (uint8_t)(S + 1))))
+               goto give_up;
+            at      = *data;
+            if (!(data = round_data(cpu, r, 0x2100 | (uint8_t)(S + 2))))
+               goto give_up;
+            at      = ((at | (*data << 8)) + 1) & 0xFFFF;
+            S      += 2;
+            cycles += 7;
+            goto jumped;
+
+         case 0x80: /* BRA */
+            taken = 1;
+            goto branch;
 
          default:
             if ((code & 0x0F) == 0x0F) /* BBR, BBS */
             {
-               const uint8_t *data;
-
-               if (!cpu->FastPageR[1])
-                  return left;
-               data    = (const uint8_t*)(cpu->FastPageR[1]
-                     + (0x2000 | op[1]));
-               if (     data == counter
-                     || ((*data >> ((code >> 4) & 7)) & 1) != code >> 7)
-                  return left;
+               if (!(data = round_data(cpu, r, 0x2000 | op[1])))
+                  goto give_up;
+               taken   = ((*data >> ((code >> 4) & 7)) & 1) == code >> 7;
                cycles += 4;
                op     += 1;
+               at     += 1;
             }
             else if ((code & 0x1F) == 0x10)
             {
@@ -530,80 +809,249 @@ static NO_INLINE int32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
                   : (flag == 1) ? (P & V_FLAG) != 0
                   : (flag == 2) ? (P & C_FLAG) != 0 : !(zn & 0xFF);
 
-               if (set != ((code >> 5) & 1))
-                  return left;
+               taken = set == ((code >> 5) & 1);
+               if (flag == 0 || flag == 3)
+               {
+                  if (!zn_set)
+                     zn_used = 1;
+                  else if (zn_cell != CELL_NONE)
+                  {
+                     r->branch_cell[r->branches]    = (uint8_t)zn_cell;
+                     r->branch_value[r->branches]   = (uint8_t)zn;
+                     r->branch_on_n[r->branches++]  = flag == 0;
+                  }
+               }
             }
-            else if (code != 0x80) /* BRA */
-               return left;
+            else
+               goto give_up;
 
-            if (op + 2 + (int8_t)op[1] != from)
-               return left;
-            cycles += 4;
-            goto back;
+         branch:
+            cycles += taken ? 4 : 2;
+            at      = (at + 2 + (taken ? (int8_t)op[1] : 0)) & 0xFFFF;
+            goto jumped;
+
+         push:
+            if (!round_writes(cpu, r, 0x2100 | S, x))
+               goto give_up;
+            S--;
+            cycles += 1;
+            goto one_byte;
+
+         pull:
+            S++;
+            if (!(data = round_data(cpu, r, 0x2100 | S)))
+               goto give_up;
+            x       = *data;
+            cycles += 2;
+         transfer:
+            round_load(r, reg, x);
+            zn      = x;
+            zn_cell = CELL_NONE;
+            zn_set  = 1;
+            goto one_byte;
+
+         count_reg:
+            /* INC A, INX and INY; the others go down. */
+            x              = (code == 0x1A || code == 0xE8 || code == 0xC8)
+               ? 1 : 0xFF;
+            r->value[cell] += x;
+            if (!(r->loaded & (1 << cell)))
+            {
+               /* Most often an index */
+               if (r->used & (1 << cell))
+                  goto give_up;
+               r->moved[cell] += x;
+            }
+            zn             = r->value[cell];
+            zn_cell        = (r->loaded & (1 << cell)) ? CELL_NONE : cell;
+            zn_set         = 1;
+         one_byte:
+            cycles += 2;
+            at      = (at + 1) & 0xFFFF;
+            goto jumped;
+      }
+
+      cycles += mode_cycles[mode];
+      if (kind == TEST && reg == REG_0)
+      {
+         op++;
+         at++;
+         cycles += 3;
       }
 
       if (mode == IMMEDIATE)
       {
-         x       = op[1];
-         op     += 2;
-         cycles += 2;
+         x   = op[1];
+         at += 2;
       }
       else
       {
-         const uint8_t *data;
-
-         if (mode == ZERO_PAGE)
+         switch (mode)
          {
-            EA      = 0x2000 | op[1];
-            op     += 2;
-            cycles += 4;
+            case ZERO_PAGE:
+               EA  = 0x2000 | op[1];
+               break;
+            case ZERO_PAGE_X:
+               EA  = 0x2000 | (uint8_t)(op[1] + round_reg(r, REG_X));
+               break;
+            case ZERO_PAGE_Y:
+               EA  = 0x2000 | (uint8_t)(op[1] + round_reg(r, REG_Y));
+               break;
+            case ABSOLUTE:
+            case ABSOLUTE_X:
+            case ABSOLUTE_Y:
+               EA  = op[1] | (op[2] << 8);
+               if (mode != ABSOLUTE)
+                  EA += round_reg(r, (mode == ABSOLUTE_X) ? REG_X : REG_Y);
+               at++;
+               break;
+            default:
+               x = op[1];
+               if (mode == INDIRECT_X)
+                  x += round_reg(r, REG_X);
+               if (!(data = round_data(cpu, r, 0x2000 | x)))
+                  goto give_up;
+               EA  = *data;
+               x++;
+               if (!(data = round_data(cpu, r, 0x2000 | x)))
+                  goto give_up;
+               EA |= *data << 8;
+               if (mode == INDIRECT_Y)
+                  EA += round_reg(r, REG_Y);
+               break;
          }
-         else
+         at += 2;
+
+         if (kind == STORE)
          {
-            EA      = op[1] | (op[2] << 8);
-            op     += 3;
-            cycles += 5;
+            if (!round_writes(cpu, r, EA,
+                     (uint8_t)((reg == REG_0) ? 0 : round_reg(r, reg))))
+               goto give_up;
+            at &= 0xFFFF;
+            goto jumped;
          }
 
-         if (!cpu->FastPageR[EA >> 13])
-            return left;
-         data = (const uint8_t*)(cpu->FastPageR[EA >> 13] + EA);
-         if (data == counter)
-            return left;
-         x    = *data;
+         if (kind == COUNT)
+         {
+            if ((cell = round_counter(cpu, r, EA)) == CELL_NONE)
+               goto give_up;
+            x              = (code & 0x20) ? 1 : 0xFF;
+            r->value[cell] += x;
+            r->moved[cell] += x;
+            zn             = r->value[cell];
+            zn_cell        = cell;
+            zn_set         = 1;
+            cycles        += 2;
+            at            &= 0xFFFF;
+            goto jumped;
+         }
+
+         if (!(data = round_data(cpu, r, EA)))
+            goto give_up;
+         x = *data;
       }
 
-      seen = 1;
+      at     &= 0xFFFF;
+      zn_cell = CELL_NONE;
+      zn_set  = 1;
 
       switch (kind)
       {
          case LOAD:
-            zn         = reg[which] = x;
+            round_load(r, reg, x);
+            zn = x;
             break;
          case COMPARE:
-            zn         = (uint8_t)(reg[which] - x);
-            P          = (P & ~C_FLAG) | (reg[which] >= x);
+            {
+               const uint8_t value = round_reg(r, reg);
+               zn = (uint8_t)(value - x);
+               P  = (P & ~C_FLAG) | (value >= x);
+            }
             break;
-         case AND_A:
-            zn         = reg[0] &= x;
+         case TEST:
+            P  = (P & ~V_FLAG) | (x & V_FLAG);
+            ZN_BIT(x & ((reg == REG_0) ? op[0] : round_reg(r, REG_A)), x);
             break;
-         case BIT_A:
-            P          = (P & ~V_FLAG) | (x & V_FLAG);
-            ZN_BIT(x & reg[0], x);
+         default:
+            zn = round_reg(r, REG_A);
+            zn = (kind == AND_BITS) ? (zn & x)
+               : (kind == OR_BITS)  ? (zn | x) : (zn ^ x);
+            round_load(r, REG_A, (uint8_t)zn);
             break;
       }
+
+jumped:
+      if (at == PC)
+         break;
    }
 
-back:
-   if (     (counter && !seen) || zn != old_zn
-         || (reg[0] | (reg[1] << 8) | (reg[2] << 16) | ((uint32_t)P << 24))
-            != regs)
+   /* The next one has to begin like this one. */
+   if (S != cpu->S || P != old)
+      goto give_up;
+   for (i = 0; i < 3; i++)
+   {
+      if (r->loaded & (1 << i))
+      {
+         if (r->value[i] != (uint8_t)(regs >> (i * 8)))
+            goto give_up;
+         r->moved[i] = 0;
+      }
+      else if (r->moved[i] && (r->used & (1 << i)))
+         goto give_up;
+   }
+   if (zn_cell != CELL_NONE && !r->moved[zn_cell])
+      zn_cell = CELL_NONE;
+   if (zn_used && (zn_cell != CELL_NONE
+            || !(zn & 0xFF)       != !(old_zn & 0xFF)
+            || !(zn & 0x8080)     != !(old_zn & 0x8080)))
+      goto give_up;
+
+   /* Nothing else may have looked at what it counts in. */
+   for (i = 3; i < r->cells; i++)
+   {
+      unsigned j;
+      for (j = 0; j < r->seen_count; j++)
+         if ((size_t)(r->at[i] - r->seen[j]) < r->seen_len[j])
+            goto give_up;
+   }
+
+   loops.last[slot] = 0;
+   rounds           = (uint32_t)(left - 1) / cycles;
+   for (i = 0; i < r->branches; i++)
+   {
+      const uint32_t most = rounds_alike(r->branch_value[i],
+            r->moved[r->branch_cell[i]], r->branch_on_n[i], rounds);
+      if (rounds > most)
+         rounds = most;
+   }
+   if (!rounds)
       return left;
 
-   rounds          = (uint32_t)(left - 1) / cycles;
-   if (counter)
-      *counter    += (uint8_t)rounds;
+   for (i = 0; i < 3; i++)
+      skipped.reg[i] = (uint8_t)((regs >> (i * 8)) + r->moved[i] * rounds);
+   for (; i < r->cells; i++)
+      *r->at[i]      += (uint8_t)(r->moved[i] * rounds);
+   skipped.zn        = (zn_cell == CELL_NONE) ? zn
+      : (uint8_t)(zn + r->moved[zn_cell] * (rounds - 1));
+
+   if (     r->cells == 3 && zn == old_zn
+         && !(r->moved[REG_A] | r->moved[REG_X] | r->moved[REG_Y]))
+   {
+      for (i = 0; i < r->seen_count; i++)
+         kept.was[i] = round_saw(r, i);
+      kept.PC        = PC;
+      kept.regs      = regs;
+      kept.zn        = zn;
+      kept.S         = S;
+      kept_cycles    = cycles;
+   }
+
    return left - (int32_t)(rounds * cycles);
+
+give_up:
+   loops.last[slot]  = (uint8_t)((loops.last[slot] * 2 + 1) & 127);
+   loops.pause[slot] = loops.last[slot];
+   return left;
 }
 
 /* From here on, everything works on the locals of HuC6280_Run().
@@ -1530,8 +1978,27 @@ void HuC6280_Run(void)
       continue;
 
 went_back:
-      left = skip_rounds(cpu, PC_NOW(), A | (X << 8) | (Y << 16)
-            | ((uint32_t)P << 24), zn, left);
+      {
+         const unsigned slot = (uintptr_t)ip % sizeof(loops.pause);
+
+         if (loops.pause[slot])
+            loops.pause[slot]--;
+         else
+         {
+            const int32_t before = left;
+
+            cpu->S = S;
+            left   = skip_rounds(cpu, PC_NOW(), A | (X << 8) | (Y << 16)
+                  | ((uint32_t)P << 24), zn, left, slot);
+            if (left != before)
+            {
+               A  = skipped.reg[0];
+               X  = skipped.reg[1];
+               Y  = skipped.reg[2];
+               zn = skipped.zn;
+            }
+         }
+      }
       if (MDFN_LIKELY(ip >= ip_start))
          continue;
 

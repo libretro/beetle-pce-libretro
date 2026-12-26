@@ -677,6 +677,100 @@ static int check_mcgenjin(void)
    return ok;
 }
 
+/* Loops that count their rounds at $20, until an interrupt once in a frame. It
+ * notes the count, which goes by how many cycles a round takes: there are 455
+ * on each of the 262 lines. */
+static int check_loops(void)
+{
+   enum { LOOP = 0x60, HANDLER = 0x100, HANDLER_CYCLES = 60, NOTES = 0x40 };
+   static const uint8_t setup[] = {
+      0x78, 0xd4,                      /* sei, csh */
+      0xa9, 0xff, 0x53, 0x01,          /* lda #$ff, tam #$01 */
+      0xa9, 0xf8, 0x53, 0x02,          /* lda #$f8, tam #$02 */
+      0xa2, 0xff, 0x9a, 0xe8,          /* ldx #$ff, txs, inx */
+      0x64, 0x20, 0x64, 0x21,          /* stz $20, stz $21 */
+      0x64, 0x22, 0x64, 0x23,          /* stz $22, stz $23 */
+      0x03, 0x0a, 0x13, 0x02, 0x23, 0x02, /* The size of the picture */
+      0x03, 0x0b, 0x13, 0x1f, 0x23, 0x03,
+      0x03, 0x0c, 0x13, 0x02, 0x23, 0x0f,
+      0x03, 0x0d, 0x13, 0xef, 0x23, 0x00,
+      0x03, 0x0e, 0x13, 0x03, 0x23, 0x00,
+      0x03, 0x05, 0x13, 0x08, 0x23, 0x00, /* The interrupt after it */
+      0xa9, 0x05, 0x8d, 0x02, 0x14,    /* lda #5, sta $1402 */
+      0xa9, 0x07, 0x58                 /* lda #7, cli */
+   };
+   static const uint8_t handler[] = {
+      0x48, 0xda, 0xad, 0x00, 0x00,    /* pha, phx, lda $0000 */
+      0xa6, 0x21, 0xa5, 0x20,          /* ldx $21, lda $20 */
+      0x95, NOTES, 0xe6, 0x21,         /* sta NOTES,x, inc $21 */
+      0x64, 0x22,                      /* stz $22 */
+      0xfa, 0x68, 0x40                 /* plx, pla, rti */
+   };
+   static const struct
+   {
+      uint8_t cycles;
+      uint8_t code[20];
+   } loops[] = {
+      /* inc $20, bra */
+      { 10, { 0xe6, 0x20, 0x80, 0xfc } },
+      /* inc $2020, jmp */
+      { 11, { 0xee, 0x20, 0x20, 0x4c, LOOP, 0xe0 } },
+      /* inc $20, lda $23, beq */
+      { 14, { 0xe6, 0x20, 0xa5, 0x23, 0xf0, 0xfa } },
+      /* inc $20, stz $2222, lda #7, sta $24, tst #1, $23, bne, bra */
+      { 30, { 0xe6, 0x20, 0x9c, 0x22, 0x22, 0xa9, 0x07, 0x85, 0x24,
+         0x83, 0x01, 0x23, 0xd0, 0x02, 0x80, 0xf0 } },
+      /* pha, pla, bbs0 $23, inc $20, jsr, bra; rts */
+      { 37, { 0x48, 0x68, 0x8f, 0x23, 0x02, 0xe6, 0x20,
+         0x20, LOOP + 12, 0xe0, 0x80, 0xf4, 0x60 } },
+      /* stz $22, inc $22, inc $20, bra */
+      { 20, { 0x64, 0x22, 0xe6, 0x22, 0xe6, 0x20, 0x80, 0xf8 } },
+      /* inc $20, ldx #30, dex, bne, bra */
+      { 190, { 0xe6, 0x20, 0xa2, 0x1e, 0xca, 0xd0, 0xfd, 0x80, 0xf7 } },
+      /* inc $20, ldy #125, iny, bpl, bra */
+      { 28, { 0xe6, 0x20, 0xa0, 0x7d, 0xc8, 0x10, 0xfd, 0x80, 0xf7 } }
+   };
+   unsigned i, j;
+   int ok = 1;
+
+   for (i = 0; i < sizeof(loops) / sizeof(loops[0]); i++)
+   {
+      const uint8_t *ram;
+      const int cycles = loops[i].cycles;
+
+      tiny_begin();
+      memset(tiny, 0xea, LOOP);
+      memcpy(tiny, setup, sizeof(setup));
+      memcpy(tiny + LOOP, loops[i].code, sizeof(loops[i].code));
+      memcpy(tiny + HANDLER, handler, sizeof(handler));
+      tiny[0x1ff8] = 0x00;
+      tiny[0x1ff9] = 0xe1;
+
+      if (!start("tiny.pce", tiny, BANK, "pce"))
+         return 0;
+      for (j = 0; j < 20; j++)
+         core.run();
+      ram = (const uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+
+      ok  = ok && ram[0x21] > 15 && ram[0x22] < 2;
+      for (j = 4; j < 15; j++)
+      {
+         const int count = (uint8_t)(ram[NOTES + j] - ram[NOTES + j - 1]);
+         const int all   = (455 * 262 - HANDLER_CYCLES) / cycles;
+         const int off   = (int8_t)(uint8_t)(count - all);
+
+         if (off < -2 || off > 2)
+         {
+            printf("loop %u: %d rounds more\n", i, off);
+            ok = 0;
+            break;
+         }
+      }
+      stop();
+   }
+   return ok;
+}
+
 /* Runs the program of check_bank_switch() once, and returns what it left */
 static int next_bank(uint8_t *ram)
 {
@@ -1584,6 +1678,7 @@ static int run_checks(void)
          check_transfer());
    failed += report("battery RAM of the Tsushin Booster",
          check_battery_ram());
+   failed += report("loops that count", check_loops());
    failed += report("McGenjin cartridge", check_mcgenjin());
    failed += report("bank switch of the McGenjin", check_bank_switch(1));
    failed += report("bank switch of Street Fighter II", check_bank_switch(0));
