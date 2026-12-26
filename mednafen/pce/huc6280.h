@@ -24,6 +24,8 @@ typedef struct
    uint32_t fine_ts;            /* In master clocks times overclock_rate */
    uint32_t fine_event_ts;      /* As above, next_event_ts */
    uint32_t cycle_cost;         /* As above, 3 or 12 */
+   uint32_t fine_end;           /* As above, the end of the last cycle before
+                                   or in which the next event is due */
    uint32_t IRQlow;
    uint32_t IRQLook;            /* What there is to look at in IRQlow */
    uint32_t IRQMask;
@@ -52,6 +54,8 @@ typedef struct
    uint16_t bmt_length;
 
    uint8_t A, X, Y, S, P;
+   uint8_t latch;               /* The last read of what is not memory */
+   uint8_t fetched[8];          /* An instruction that is not all in one page */
    uint8_t speed;
    uint8_t IODataBuffer;
    uint8_t timer_status;

@@ -1133,6 +1133,26 @@ bool VDC_WriteNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free)
    return true;
 }
 
+/* As VDC_Write() would do it */
+bool VDC_WriteVRAM(vdc_t *vdc, uint32_t A, uint8_t V)
+{
+   if (vdc->select != 0x02 || !(A & 0x2)
+         || vdc->pending_read || vdc->pending_write)
+      return false;
+
+   if (!(A & 0x1))
+      vdc->write_latch = V;
+   else
+   {
+      vdc->pending_write_addr  = vdc->MAWR;
+      vdc->pending_write_latch = vdc->write_latch | (V << 8);
+      vdc->MAWR               += vram_inc_tab[(vdc->CR >> 11) & 0x3];
+      write_vram(vdc, vdc->pending_write_addr, vdc->pending_write_latch);
+   }
+
+   return true;
+}
+
 uint8_t VDC_Read(vdc_t *vdc, uint32_t A)
 {
    uint8_t ret = 0;

@@ -161,6 +161,10 @@ bool VDC_WriteNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free);
 int32_t VDC_NextEvent(const vdc_t *vdc);
 
 void VDC_Write(vdc_t *vdc, uint32_t A, uint8_t V);
+/* The short way for data that goes to VRAM, while that is free. Returns false
+ * for any other write, or if an access waits. */
+bool VDC_WriteVRAM(vdc_t *vdc, uint32_t A, uint8_t V);
+
 uint8_t VDC_Read(vdc_t *vdc, uint32_t A);
 
 int VDC_StateAction(StateMem *sm, int load, int data_only, unsigned chip);

@@ -412,6 +412,52 @@ static int check_waiting(void)
    return ok && found > 30;
 }
 
+/* Runs a program that starts with the last two bytes of a page and goes on in
+ * the next. SET has to count for the instruction after it, and for no other. */
+static int check_across_pages(void)
+{
+   static const uint8_t before[] = { 0xad, 0x34 };      /* lda $2234 */
+   static const uint8_t after[]  = {
+      0x22,
+      0x18, 0xf4, 0x65, 0x50,          /* clc, set, adc $50 */
+      0xf4, 0xea, 0x65, 0x50,          /* set, nop, adc $50 */
+      0x85, 0x51,                      /* sta $51 */
+      0x08, 0x68, 0x85, 0x52,          /* php, pla, sta $52 */
+      0x64, 0x40, 0x60                 /* stz $40, rts */
+   };
+   uint8_t *ram;
+   size_t loop;
+   int ok;
+
+   tiny_begin();
+   tiny_op(0x53, 0x04);             /* tam #$04, the same RAM behind it */
+   tiny_op(0x64, 0x40);
+   tiny_op(0xa2, 0x60);             /* ldx #$60 */
+   loop = tiny_pos;
+   tiny_op(0xa5, 0x40);
+   tiny_op(0xf0, 0xfc);             /* beq */
+   tiny[tiny_pos++] = 0x20;         /* jsr $3ffe */
+   tiny[tiny_pos++] = 0xfe;
+   tiny[tiny_pos++] = 0x3f;
+   tiny_loop(loop);
+
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   core.run();
+   ram = (uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+   memcpy(ram + 0x1ffe, before, sizeof(before));
+   memcpy(ram, after, sizeof(after));
+   ram[0x234] = 0x11;
+   ram[0x50]  = 0x22;
+   ram[0x60]  = 0x44;
+   ram[0x40]  = 1;
+   core.run();
+   ok = !ram[0x40] && ram[0x60] == 0x66 && ram[0x51] == 0x33
+      && !(ram[0x52] & 0x20);
+   stop();
+   return ok;
+}
+
 /* A square wave of 32 samples of 254 clocks on the left, and once it is off,
  * silence: whatever went up has come down again. */
 static int check_tone(void)
@@ -1433,6 +1479,7 @@ static int run_checks(void)
 
    failed += report("SuperGrafx by extension", check_supergrafx());
    failed += report("interrupts while the program waits", check_waiting());
+   failed += report("instruction across two pages", check_across_pages());
    failed += report("tone of the PSG", check_tone());
    failed += report("cheats", check_cheats());
    failed += report("dot clock settings 2 and 3 are the same",

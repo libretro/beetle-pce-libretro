@@ -41,7 +41,12 @@
 /* As above, for when IRQLook has to be worked out again */
 #define LOOK_AGAIN 0x800
 
-#define IRQ_NOTES (NOTED_IRQS | NOTED_FLAG | LOOK_AGAIN)
+/* As above, for the T flag, which only counts for a single instruction. It is
+ * before that one, and then after it. */
+#define T_NEXT 0x1000
+#define T_DONE 0x2000
+
+#define IRQ_NOTES (NOTED_IRQS | NOTED_FLAG | LOOK_AGAIN | T_NEXT | T_DONE)
 
 enum
 {
@@ -176,32 +181,11 @@ void HuC6280_SyncAndResetTimestamp(uint32_t ts_base)
    set_fine_event(&HuCPU);
 }
 
-/* These four are called by the CPU, and everything that they call sees the
- * time in clocks. */
-static NO_INLINE void events_slow(HuC6280_t *cpu)
+/* Everything that these call sees the time in clocks. */
+static void events_slow(HuC6280_t *cpu)
 {
    time_from_cpu(cpu);
    run_events(cpu);
-   time_to_cpu(cpu);
-}
-
-static NO_INLINE uint8_t read_slow(HuC6280_t *cpu, uint32_t address)
-{
-   uint8_t ret;
-   const unsigned bank = cpu->MPR[address >> 13];
-
-   time_from_cpu(cpu);
-   ret = cpu->ReadMap[bank]((bank << 13) | (address & 0x1FFF));
-   time_to_cpu(cpu);
-   return ret;
-}
-
-static NO_INLINE void write_slow(HuC6280_t *cpu, uint32_t address, uint8_t V)
-{
-   const unsigned bank = cpu->MPR[address >> 13];
-
-   time_from_cpu(cpu);
-   cpu->WriteMap[bank]((bank << 13) | (address & 0x1FFF), V);
    time_to_cpu(cpu);
 }
 
@@ -217,15 +201,60 @@ static void note_irqs(HuC6280_t *cpu)
    }
 }
 
-static NO_INLINE void last_events(HuC6280_t *cpu)
+/* Mostly there is no difference in the end. */
+static void drop_note(HuC6280_t *cpu)
+{
+   if ((cpu->IRQlow & cpu->IRQMask) == (uint32_t)cpu->IRQSample)
+      cpu->IRQlow &= ~NOTED_IRQS;
+}
+
+static void last_events(HuC6280_t *cpu)
 {
    note_irqs(cpu);
    events_slow(cpu);
 }
 
-/* Some cycles and the last one, for when an event is due in any of them */
-static NO_INLINE void last_cycles(HuC6280_t *cpu, uint32_t cycles)
+/* HuC6280_Run() has the time as what is left of it: the cycles until the next
+ * event is due, which is when there are none. It hands that over to these, for
+ * whatever may look at the time or pass it, and gets back what is left then. */
+static INLINE void time_from_left(HuC6280_t *cpu, int32_t left)
 {
+   cpu->fine_ts = cpu->fine_end - (uint32_t)left * cpu->cycle_cost;
+}
+
+static INLINE int32_t count_left(HuC6280_t *cpu)
+{
+   const int32_t time = (int32_t)(cpu->fine_event_ts - cpu->fine_ts);
+   /* Rounded up. It is one of the two, and these need no division. */
+   const int32_t left = (cpu->cycle_cost == 3) ? (time + 2) / 3
+      : (time + 11) / 12;
+
+   cpu->fine_end      = cpu->fine_ts + (uint32_t)left * cpu->cycle_cost;
+   return left;
+}
+
+static NO_INLINE int32_t due_events(HuC6280_t *cpu, int32_t left)
+{
+   time_from_left(cpu, left);
+   events_slow(cpu);
+   return count_left(cpu);
+}
+
+/* In the last cycle of an instruction */
+static NO_INLINE int32_t due_last(HuC6280_t *cpu, int32_t left)
+{
+   time_from_left(cpu, left);
+   last_events(cpu);
+   return count_left(cpu);
+}
+
+/* Some cycles and the last one, for when an event is due in any of them. left
+ * is from before these. */
+static NO_INLINE int32_t due_cycles(HuC6280_t *cpu, int32_t left,
+      uint32_t cycles)
+{
+   time_from_left(cpu, left);
+
    cpu->fine_ts += cycles * cpu->cycle_cost;
    if ((int32_t)(cpu->fine_event_ts - cpu->fine_ts) <= 0)
       events_slow(cpu);
@@ -233,28 +262,116 @@ static NO_INLINE void last_cycles(HuC6280_t *cpu, uint32_t cycles)
    cpu->fine_ts += cpu->cycle_cost;
    if ((int32_t)(cpu->fine_event_ts - cpu->fine_ts) <= 0)
       last_events(cpu);
+
+   return count_left(cpu);
 }
 
-static NO_INLINE uint8_t last_read(HuC6280_t *cpu, uint32_t address)
+/* What it read is in "latch" */
+static NO_INLINE int32_t read_slow(HuC6280_t *cpu, int32_t left,
+      uint32_t address)
 {
-   note_irqs(cpu);
-   return read_slow(cpu, address);
+   const unsigned bank = cpu->MPR[address >> 13];
+
+   time_from_left(cpu, left);
+   time_from_cpu(cpu);
+   cpu->latch = cpu->ReadMap[bank]((bank << 13) | (address & 0x1FFF));
+   time_to_cpu(cpu);
+   return count_left(cpu);
 }
 
-static NO_INLINE void last_write(HuC6280_t *cpu, uint32_t address, uint8_t V)
+static NO_INLINE int32_t write_slow(HuC6280_t *cpu, int32_t left,
+      uint32_t address, uint8_t V)
+{
+   const unsigned bank = cpu->MPR[address >> 13];
+
+   time_from_left(cpu, left);
+   time_from_cpu(cpu);
+   cpu->WriteMap[bank]((bank << 13) | (address & 0x1FFF), V);
+   time_to_cpu(cpu);
+   return count_left(cpu);
+}
+
+static NO_INLINE int32_t last_read(HuC6280_t *cpu, int32_t left,
+      uint32_t address)
 {
    note_irqs(cpu);
-   write_slow(cpu, address, V);
+   left = read_slow(cpu, left, address);
+   drop_note(cpu);
+   return left;
+}
+
+static NO_INLINE int32_t last_write(HuC6280_t *cpu, int32_t left,
+      uint32_t address, uint8_t V)
+{
+   note_irqs(cpu);
+   left = write_slow(cpu, left, address, V);
+   drop_note(cpu);
+   return left;
 }
 
 /* The bank is always that of the I/O page. Bit 31 tells these from a write by
  * the program. */
-static NO_INLINE void write_vdc(HuC6280_t *cpu, uint32_t port, uint8_t V)
+static NO_INLINE int32_t write_vdc(HuC6280_t *cpu, int32_t left, uint32_t port,
+      uint8_t V)
 {
    note_irqs(cpu);
+   time_from_left(cpu, left);
    time_from_cpu(cpu);
    cpu->WriteMap[0xFF](0x80000000U | (0xFF << 13) | port, V);
    time_to_cpu(cpu);
+   drop_note(cpu);
+   return count_left(cpu);
+}
+
+/* The new speed already counts for what comes next. */
+static NO_INLINE int32_t set_speed(HuC6280_t *cpu, int32_t left, int high)
+{
+   time_from_left(cpu, left);
+   cpu->speed      = high ? 1 : 0;
+   cpu->cycle_cost = high ? 3 : 12;
+   return count_left(cpu);
+}
+
+/* The first instruction from PC on, for when it is not all in one page of
+ * memory */
+static NO_INLINE int32_t fetch_slow(HuC6280_t *cpu, int32_t left, uint32_t PC)
+{
+   static const uint8_t lengths[256] =
+   {
+      1, 2, 1, 2, 2, 2, 2, 2, 1, 2, 1, 1, 3, 3, 3, 3,
+      2, 2, 2, 2, 2, 2, 2, 2, 1, 3, 1, 1, 3, 3, 3, 3,
+      3, 2, 1, 2, 2, 2, 2, 2, 1, 2, 1, 1, 3, 3, 3, 3,
+      2, 2, 2, 1, 2, 2, 2, 2, 1, 3, 1, 1, 3, 3, 3, 3,
+      1, 2, 1, 2, 2, 2, 2, 2, 1, 2, 1, 1, 3, 3, 3, 3,
+      2, 2, 2, 2, 1, 2, 2, 2, 1, 3, 1, 1, 1, 3, 3, 3,
+      1, 2, 1, 1, 2, 2, 2, 2, 1, 2, 1, 1, 3, 3, 3, 3,
+      2, 2, 2, 7, 2, 2, 2, 2, 1, 3, 1, 1, 3, 3, 3, 3,
+      2, 2, 1, 3, 2, 2, 2, 2, 1, 2, 1, 1, 3, 3, 3, 3,
+      2, 2, 2, 4, 2, 2, 2, 2, 1, 3, 1, 1, 3, 3, 3, 3,
+      2, 2, 2, 3, 2, 2, 2, 2, 1, 2, 1, 1, 3, 3, 3, 3,
+      2, 2, 2, 4, 2, 2, 2, 2, 1, 3, 1, 1, 3, 3, 3, 3,
+      2, 2, 1, 7, 2, 2, 2, 2, 1, 2, 1, 1, 3, 3, 3, 3,
+      2, 2, 2, 7, 1, 2, 2, 2, 1, 3, 1, 1, 1, 3, 3, 3,
+      2, 2, 1, 7, 2, 2, 2, 2, 1, 2, 1, 1, 3, 3, 3, 3,
+      2, 2, 2, 7, 1, 2, 2, 2, 1, 3, 1, 1, 1, 3, 3, 3
+   };
+   unsigned i;
+
+   for (i = 0; !i || i < lengths[cpu->fetched[0]]; i++)
+   {
+      const uint32_t at    = (PC + i) & 0xFFFF;
+      const uintptr_t page = cpu->FastPageR[at >> 13];
+
+      if (page)
+         cpu->fetched[i]   = *(const uint8_t*)(page + at);
+      else
+      {
+         left              = read_slow(cpu, left, at);
+         cpu->fetched[i]   = cpu->latch;
+      }
+   }
+
+   return left;
 }
 
 /* These give the carry in bit 8. */
@@ -297,10 +414,10 @@ static NO_INLINE uint32_t sbc_decimal(uint32_t a, uint32_t x, uint32_t carry)
  * right now, so do all of them until then.
  *
  * This is for when the CPU has just gone back to PC. regs has A, X, Y and P. It
- * returns the time after as many rounds as end before the event, and what is
- * left goes as always. */
-static NO_INLINE uint32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
-      uint32_t regs, uint32_t old_zn, uint32_t ts)
+ * returns what is left after as many rounds as end before the event, and the
+ * rest goes as always. */
+static NO_INLINE int32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
+      uint32_t regs, uint32_t old_zn, int32_t left)
 {
    enum { IMMEDIATE, ZERO_PAGE, ABSOLUTE };
    enum { LOAD, COMPARE, AND_A, BIT_A };
@@ -312,7 +429,6 @@ static NO_INLINE uint32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
    uint8_t P            = (uint8_t)(regs >> 24);
    uint8_t *counter     = NULL; /* Goes up by one in each round */
    int seen             = 0;    /* If the flags are those of a test */
-   const int32_t left   = (int32_t)(cpu->fine_event_ts - ts);
    const uintptr_t page = cpu->FastPageR[PC >> 13];
    const uint8_t *from  = (const uint8_t*)(page + PC);
    const uint8_t *op    = from;
@@ -321,7 +437,7 @@ static NO_INLINE uint32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
     * piece of memory */
    if (     left <= 0 || (cpu->IRQlow & cpu->IRQLook) || !page
          || (PC ^ (PC + SHORT_LOOP + 2)) >> 13)
-      return ts;
+      return left;
 
    reg[0] = (uint8_t)regs;
    reg[1] = (uint8_t)(regs >> 8);
@@ -367,10 +483,10 @@ static NO_INLINE uint32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
             EA      = op[1] | (op[2] << 8);
             if (     counter || !cpu->FastPageW[EA >> 13]
                   || cpu->FastPageW[EA >> 13] != cpu->FastPageR[EA >> 13])
-               return ts;
+               return left;
             counter = (uint8_t*)(cpu->FastPageW[EA >> 13] + EA);
             if ((size_t)(counter - from) < SHORT_LOOP + 2)
-               return ts;
+               return left;
             seen    = 0;
             cycles += 7;
             op     += 3;
@@ -378,7 +494,7 @@ static NO_INLINE uint32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
 
          case 0x4C: /* JMP */
             if ((uint32_t)(op[1] | (op[2] << 8)) != PC)
-               return ts;
+               return left;
             cycles += 4;
             goto back;
 
@@ -388,12 +504,12 @@ static NO_INLINE uint32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
                const uint8_t *data;
 
                if (!cpu->FastPageR[1])
-                  return ts;
+                  return left;
                data    = (const uint8_t*)(cpu->FastPageR[1]
                      + (0x2000 | op[1]));
                if (     data == counter
                      || ((*data >> ((code >> 4) & 7)) & 1) != code >> 7)
-                  return ts;
+                  return left;
                cycles += 4;
                op     += 1;
             }
@@ -406,13 +522,13 @@ static NO_INLINE uint32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
                   : (flag == 2) ? (P & C_FLAG) != 0 : !(zn & 0xFF);
 
                if (set != ((code >> 5) & 1))
-                  return ts;
+                  return left;
             }
             else if (code != 0x80) /* BRA */
-               return ts;
+               return left;
 
             if (op + 2 + (int8_t)op[1] != from)
-               return ts;
+               return left;
             cycles += 4;
             goto back;
       }
@@ -441,10 +557,10 @@ static NO_INLINE uint32_t skip_rounds(HuC6280_t *cpu, uint32_t PC,
          }
 
          if (!cpu->FastPageR[EA >> 13])
-            return ts;
+            return left;
          data = (const uint8_t*)(cpu->FastPageR[EA >> 13] + EA);
          if (data == counter)
-            return ts;
+            return left;
          x    = *data;
       }
 
@@ -473,19 +589,23 @@ back:
    if (     (counter && !seen) || zn != old_zn
          || (reg[0] | (reg[1] << 8) | (reg[2] << 16) | ((uint32_t)P << 24))
             != regs)
-      return ts;
+      return left;
 
-   cycles         *= cpu->cycle_cost;
    rounds          = (uint32_t)(left - 1) / cycles;
    if (counter)
       *counter    += (uint8_t)rounds;
-   return ts + rounds * cycles;
+   return left - (int32_t)(rounds * cycles);
 }
 
 /* From here on, everything works on the locals of HuC6280_Run().
  *
- * The time is one of them, and has to be handed over around whatever may look
- * at it or pass it.
+ * The time is one of them: see time_from_left().
+ *
+ * The program is followed by "ip", which points to where it is in memory. It
+ * is good from ip_start to ip_end, where all of an instruction is sure to be
+ * there. What to take off it for PC is "base". As the MPRs only change in here,
+ * that is until a jump, or the end of the page. An instruction that is not in
+ * one piece is put in cpu->fetched, and then ip_end is right behind its start.
  *
  * zn has the N and Z flags: Z is set if the lower 8 bits are 0, and N if bit 7
  * or 15 is set. Those of P mean nothing while it runs.
@@ -494,32 +614,24 @@ back:
  * What counts then is as it was before the last cycle of the one that went
  * before. If that is not how it is now, it was noted. */
 
-#define HAND_OVER(call) do { \
-   cpu->fine_ts = ts; \
-   call; \
-   ts = cpu->fine_ts; \
-} while (0)
-
 #define ADDCYC(n) do { \
-   ts += (n) * cpu->cycle_cost; \
-   if (MDFN_UNLIKELY((int32_t)(cpu->fine_event_ts - ts) <= 0)) \
-      HAND_OVER(events_slow(cpu)); \
+   left -= (n); \
+   if (MDFN_UNLIKELY(left <= 0)) \
+      left = due_events(cpu, left); \
 } while (0)
 
 /* RD_LAST(), WR_LAST() and NOTE_P() are for what comes after these two. */
 #define LASTCYC() do { \
-   ts += cpu->cycle_cost; \
-   if (MDFN_UNLIKELY((int32_t)(cpu->fine_event_ts - ts) <= 0)) \
-      HAND_OVER(last_events(cpu)); \
+   left -= 1; \
+   if (MDFN_UNLIKELY(left <= 0)) \
+      left = due_last(cpu, left); \
 } while (0)
 
 /* ADDCYC(n) and LASTCYC() */
 #define ENDCYC(n) do { \
-   const uint32_t end_ = ts + ((n) + 1) * cpu->cycle_cost; \
-   if (MDFN_LIKELY((int32_t)(cpu->fine_event_ts - end_) > 0)) \
-      ts = end_; \
-   else \
-      HAND_OVER(last_cycles(cpu, n)); \
+   left -= (n) + 1; \
+   if (MDFN_UNLIKELY(left <= 0)) \
+      left = due_cycles(cpu, left + (n) + 1, n); \
 } while (0)
 
 /* Goes before another last cycle */
@@ -537,7 +649,10 @@ back:
    if (MDFN_LIKELY(page_)) \
       target = *(const uint8_t*)(page_ + ra_); \
    else \
-      HAND_OVER(target = slow(cpu, ra_)); \
+   { \
+      left   = slow(cpu, left, ra_); \
+      target = cpu->latch; \
+   } \
 } while (0)
 #define RD(target, address)      RD_BY(target, address, read_slow)
 #define RD_LAST(target, address) RD_BY(target, address, last_read)
@@ -548,7 +663,7 @@ back:
    if (MDFN_LIKELY(page_)) \
       *(uint8_t*)(page_ + wa_) = (uint8_t)(value); \
    else \
-      HAND_OVER(slow(cpu, wa_, (uint8_t)(value))); \
+      left = slow(cpu, left, wa_, (uint8_t)(value)); \
 } while (0)
 #define WR(address, value)       WR_BY(address, value, write_slow)
 #define WR_LAST(address, value)  WR_BY(address, value, last_write)
@@ -565,7 +680,33 @@ back:
 #define POP(target) do { S++; RD(target, 0x2100 | S); } while (0)
 #define PUSH_LAST(value) do { WR_LAST(0x2100 | S, value); S--; } while (0)
 #define POP_LAST(target) do { S++; RD_LAST(target, 0x2100 | S); } while (0)
-#define FETCH(target) do { RD(target, PC); PC++; } while (0)
+#define FETCH(target) target = *ip++
+#define FETCH16(target) do { \
+   target = ip[0] | (ip[1] << 8); \
+   ip    += 2; \
+} while (0)
+
+#define PC_NOW() ((uint32_t)((uintptr_t)ip - base) & 0xFFFF)
+
+/* For how it is after a jump, if that is to a page of memory. Otherwise, it is
+ * found out at the start of the next instruction. */
+#define FOLLOW_PC() do { \
+   const uintptr_t page_ = cpu->FastPageR[PC >> 13]; \
+   if (MDFN_LIKELY(page_ && (PC & 0x1FFF) <= 0x2000 - 7)) \
+   { \
+      base     = page_; \
+      ip       = (const uint8_t*)(page_ + PC); \
+      ip_start = (const uint8_t*)(page_ + (PC & 0xE000)); \
+      ip_end   = ip_start + 0x2000 - 6; \
+   } \
+   else \
+   { \
+      base     = (uintptr_t)cpu->fetched - PC; \
+      ip       = cpu->fetched; \
+      ip_start = ip; \
+      ip_end   = ip; \
+   } \
+} while (0)
 
 #define ZN(value) zn = (uint8_t)(value)
 #define GET_N() (zn & 0x8080)
@@ -582,14 +723,16 @@ back:
       int8_t disp; \
       FETCH(disp); \
       ENDCYC(3); \
-      PC += disp; \
+      ip += disp; \
       if ((uint8_t)disp >= 0x100 - SHORT_LOOP) \
          goto went_back; \
+      if (MDFN_UNLIKELY(ip < ip_start)) \
+         goto left_page; \
    } \
    else \
    { \
       ENDCYC(1); \
-      PC++; \
+      ip++; \
    } \
 }
 
@@ -710,7 +853,7 @@ set_##name: \
 
 /* Addressing modes. None of these have the lower half of EA wrap around but
  * those for the zero page. */
-#define EA_AB(reg) { RD16(EA, PC, PC + 1); PC += 2; EA += reg; }
+#define EA_AB(reg) { FETCH16(EA); EA += reg; }
 #define EA_ZP(reg) { uint8_t zp; FETCH(zp); zp += reg; EA = 0x2000 | zp; }
 #define EA_IX(before, after) { \
    uint8_t zp, zp2; \
@@ -783,7 +926,7 @@ set_##name: \
    uint8_t x; \
    FETCH(x); \
    ENDCYC(3); \
-   HAND_OVER(write_vdc(cpu, port, x)); \
+   left = write_vdc(cpu, left, port, x); \
    break; \
 }
 
@@ -792,10 +935,9 @@ set_##name: \
    PUSH(Y); \
    PUSH(A); \
    PUSH(X); \
-   RD16(bmt_src, PC, PC + 1); \
-   RD16(bmt_dest, PC + 2, PC + 3); \
-   RD16(bmt_length, PC + 4, PC + 5); \
-   PC += 6; \
+   FETCH16(bmt_src); \
+   FETCH16(bmt_dest); \
+   FETCH16(bmt_length); \
    ADDCYC(14); \
    cpu->in_block_move = IBM_##kind; \
    bmt_alternate      = 0; \
@@ -827,8 +969,10 @@ set_##name: \
 void HuC6280_Run(void)
 {
    HuC6280_t *const cpu   = &HuCPU;
-   uint32_t ts;
-   uint32_t PC            = cpu->PC;
+   int32_t left;
+   const uint8_t *ip, *ip_start, *ip_end;
+   uintptr_t base;
+   uint32_t PC            = cpu->PC & 0xFFFF;
    uint32_t zn;
    uint32_t bmt_alternate = cpu->bmt_alternate;
    uint16_t bmt_src       = cpu->bmt_src;
@@ -841,10 +985,13 @@ void HuC6280_Run(void)
    uint8_t P              = cpu->P;
 
    time_to_cpu(cpu);
-   ts                     = cpu->fine_ts;
+   left                   = count_left(cpu);
    UNPACK_P();
    cpu->IRQlow            = (cpu->IRQlow & ~HUC6280_EXIT) | LOOK_AGAIN;
    cpu->IRQLook           = LOOK_AGAIN;
+   if (P & T_FLAG)
+      cpu->IRQlow        |= cpu->in_block_move ? T_DONE : T_NEXT;
+   FOLLOW_PC();
 
    switch (cpu->in_block_move)
    {
@@ -870,7 +1017,10 @@ void HuC6280_Run(void)
          const uint32_t p_sample = (cpu->IRQlow & NOTED_FLAG)
             ? cpu->IFlagSample : P;
 
-         cpu->IRQlow &= ~IRQ_NOTES;
+         if ((cpu->IRQlow & (T_NEXT | T_DONE)) == T_DONE)
+            P        &= ~T_FLAG;
+         cpu->IRQlow  = (cpu->IRQlow & ~IRQ_NOTES)
+            | ((cpu->IRQlow & T_NEXT) ? T_DONE : 0);
 
          /* One that is held back can be there for long. */
          cpu->IRQLook = HUC6280_EXIT | IRQ_NOTES
@@ -886,18 +1036,17 @@ void HuC6280_Run(void)
 
          if (irqs & HUC6280_RESET)
          {
-            cpu->speed       = 0;
-            cpu->cycle_cost  = 12;
+            left             = set_speed(cpu, left, 0);
             cpu->IRQMask     = 7;
             cpu->IRQSample   = irqs & ~HUC6280_RESET;
             cpu->IFlagSample = p_sample;
             cpu->IRQlow      = (cpu->IRQlow & ~HUC6280_RESET)
-               | IRQ_NOTES;
+               | NOTED_IRQS | NOTED_FLAG | LOOK_AGAIN;
             set_mpr(cpu, 7, 0);
             RD16(PC, 0xFFFE, 0xFFFF);
             P                = I_FLAG;
             UNPACK_P();
-            continue;
+            goto jumped;
          }
 
          if (!(p_sample & I_FLAG))
@@ -915,8 +1064,7 @@ void HuC6280_Run(void)
          {
             uint8_t lo, hi;
 
-            /* It is behind 0 after some branches. */
-            PC &= 0xFFFF;
+            PC = PC_NOW();
 
             ADDCYC(1);
             RD(lo, PC);
@@ -936,17 +1084,27 @@ void HuC6280_Run(void)
             RD(hi, vector + 1);
             PC = lo | (hi << 8);
             LASTCYC();
-            continue;
+            goto jumped;
          }
       }
 
-      PC &= 0xFFFF;
+      if (MDFN_UNLIKELY(ip >= ip_end))
+      {
+         PC = PC_NOW();
+         FOLLOW_PC();
+         if (ip == ip_end)
+         {
+            left   = fetch_slow(cpu, left, PC);
+            ip_end = ++ip_start;
+         }
+      }
+
       FETCH(opcode);
 
       switch (opcode)
       {
          case 0x00: /* BRK */
-            PC++;
+            PC = PC_NOW() + 1;
             P &= ~T_FLAG;
             PUSH(PC >> 8);
             PUSH(PC);
@@ -955,30 +1113,31 @@ void HuC6280_Run(void)
             cpu->IRQlow |= LOOK_AGAIN;
             RD16(PC, 0xFFF6, 0xFFF7);
             ENDCYC(7);
-            break;
+            goto jumped;
 
          case 0x40: /* RTI */
             {
                uint8_t lo, hi;
                POP(P);
                UNPACK_P();
-               cpu->IRQlow |= LOOK_AGAIN;
+               cpu->IRQlow |= (P & T_FLAG) ? (LOOK_AGAIN | T_NEXT)
+                  : LOOK_AGAIN;
                POP(lo);
                POP(hi);
                PC = lo | (hi << 8);
                ENDCYC(6);
             }
-            continue; /* Keeps the T flag */
+            goto jumped;
 
          case 0x60: /* RTS */
             {
                uint8_t lo, hi;
                POP(lo);
                POP(hi);
-               PC = (lo | (hi << 8)) + 1;
+               PC = ((lo | (hi << 8)) + 1) & 0xFFFF;
                ENDCYC(6);
             }
-            break;
+            goto jumped;
 
          case 0x48: IMP(2, PUSH_LAST(A));
          case 0xDA: IMP(2, PUSH_LAST(X));
@@ -993,17 +1152,20 @@ void HuC6280_Run(void)
             NOTE_P();
             POP_LAST(P);
             UNPACK_P();
-            continue; /* Keeps the T flag */
+            if (P & T_FLAG)
+               cpu->IRQlow |= T_NEXT;
+            break;
 
          case 0x4C: /* JMP */
             {
-               const uint32_t at = PC;
-               RD16(PC, at, (at + 1) & 0xFFFF);
+               const uint32_t at = PC_NOW();
+               FETCH16(PC);
                ENDCYC(3);
-               if (at - PC <= SHORT_LOOP)
-                  goto went_back;
+               if (at - PC > SHORT_LOOP)
+                  goto jumped;
+               FOLLOW_PC();
             }
-            break;
+            goto went_back;
 
          case 0x6C: /* JMP (abs) */
             {
@@ -1012,7 +1174,7 @@ void HuC6280_Run(void)
                RD16(PC, EA, EA + 1);
                ENDCYC(6);
             }
-            break;
+            goto jumped;
 
          case 0x7C: /* JMP (abs,X) */
             {
@@ -1021,19 +1183,20 @@ void HuC6280_Run(void)
                RD16(PC, EA, EA + 1);
                ENDCYC(6);
             }
-            break;
+            goto jumped;
 
          case 0x20: /* JSR */
             {
                uint8_t lo, hi;
                FETCH(lo);
+               PC = PC_NOW();
                PUSH(PC >> 8);
                PUSH(PC);
-               RD(hi, PC);
+               FETCH(hi);
                PC = lo | (hi << 8);
                ENDCYC(6);
             }
-            break;
+            goto jumped;
 
          case 0xAA: IMP(1, X = A; ZN(A));
          case 0x8A: IMP(1, A = X; ZN(A));
@@ -1065,20 +1228,18 @@ void HuC6280_Run(void)
          case 0xF4: /* SET */
             ENDCYC(1);
             P |= T_FLAG;
-            continue;
+            cpu->IRQlow |= T_NEXT;
+            break;
 
-         /* The new speed already counts for the last cycle. */
          case 0x54: /* CSL */
             ADDCYC(2);
-            cpu->speed      = 0;
-            cpu->cycle_cost = 12;
+            left = set_speed(cpu, left, 0);
             LASTCYC();
             break;
 
          case 0xD4: /* CSH */
             ADDCYC(2);
-            cpu->speed      = 1;
-            cpu->cycle_cost = 3;
+            left = set_speed(cpu, left, 1);
             LASTCYC();
             break;
 
@@ -1262,6 +1423,7 @@ void HuC6280_Run(void)
          case 0x30: JR(GET_N());        break; /* BMI */
 
          case 0x44: /* BSR */
+            PC = PC_NOW();
             PUSH(PC >> 8);
             PUSH(PC);
             ADDCYC(4);
@@ -1320,8 +1482,8 @@ void HuC6280_Run(void)
                unsigned i;
                uint8_t x;
                FETCH(x);
-               for (i = 0; i < 8; i++)
-                  if (x & (1 << i))
+               for (i = 0; x; i++, x >>= 1)
+                  if (x & 1)
                      A = cpu->MPR[i];
                ENDCYC(3);
             }
@@ -1332,13 +1494,15 @@ void HuC6280_Run(void)
                unsigned i;
                uint8_t x;
                FETCH(x);
-               for (i = 0; i < 8; i++)
-                  if (x & (1 << i))
+               if (x & 1)
+                  set_mpr(cpu, 8, A);
+               for (i = 0; x; i++, x >>= 1)
+                  if (x & 1)
                      set_mpr(cpu, i, A);
-               set_mpr(cpu, 8, cpu->MPR[0]);
                ENDCYC(4);
             }
-            break;
+            PC = PC_NOW();
+            goto jumped;
 
          case 0xEA:
          default:
@@ -1346,14 +1510,19 @@ void HuC6280_Run(void)
             break;
       }
 
-      P &= ~T_FLAG;
       continue;
 
 went_back:
-      P  &= ~T_FLAG;
-      PC &= 0xFFFF;
-      ts  = skip_rounds(cpu, PC, A | (X << 8) | (Y << 16)
-            | ((uint32_t)P << 24), zn, ts);
+      left = skip_rounds(cpu, PC_NOW(), A | (X << 8) | (Y << 16)
+            | ((uint32_t)P << 24), zn, left);
+      if (MDFN_LIKELY(ip >= ip_start))
+         continue;
+
+left_page:
+      PC = PC_NOW();
+
+jumped:
+      FOLLOW_PC();
       continue;
 
       T_MODE(and, AND_A)
@@ -1363,12 +1532,12 @@ went_back:
    }
 
 leave:
-   cpu->fine_ts        = ts;
+   time_from_left(cpu, left);
    time_from_cpu(cpu);
    if (cpu->in_block_move)
       timer_sync(cpu);
 
-   cpu->PC             = PC;
+   cpu->PC             = PC_NOW();
    cpu->IRQlow        &= ~(HUC6280_EXIT | IRQ_NOTES);
    cpu->bmt_alternate  = bmt_alternate;
    cpu->bmt_src        = bmt_src;
