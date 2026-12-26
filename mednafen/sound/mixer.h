@@ -166,8 +166,9 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
  * Returns how many, at most max. */
 size_t mixer_run(mixer_t *mixer, unsigned count, int16_t *out, size_t max);
 
-/* Ends a frame that nobody will hear. The next one goes on from what was last
- * put out, as if this had not been there, but at the level it leaves. */
-void mixer_skip(mixer_t *mixer);
+/* Ends a frame of count samples that nobody will hear. The next one goes on
+ * from what was last put out, as if this had not been there, but at the level
+ * it leaves. */
+void mixer_skip(mixer_t *mixer, unsigned count);
 
 #endif

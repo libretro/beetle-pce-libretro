@@ -278,28 +278,47 @@ static int32_t run_channel_begin(unsigned chnum, int32_t timestamp)
 
 static void run_channel(unsigned chnum, int32_t timestamp)
 {
-   channel_t *ch = &psg.channel[chnum];
+   const int32_t *left, *right;
+   unsigned index;
+   int32_t counter;
+   channel_t *ch  = &psg.channel[chnum];
    int32_t clocks = run_channel_begin(chnum, timestamp);
 
    if (!clocks)
       return;
 
    ch->counter -= clocks;
+   if (ch->counter > 0)
+      return;
 
-   if (ch->counter <= 0 && ch->freq_cache <= FREQ_ACCUM)
+   /* Where nothing of the waveform is heard, it only goes forward. */
+   if (     ch->output != OUT_NORM || ch->freq_cache <= FREQ_ACCUM
+         || (ch->vl[0] & ch->vl[1]) == 0x1F)
    {
       const int32_t steps = -ch->counter / (int32_t)ch->freq_cache + 1;
 
       ch->counter += steps * (int32_t)ch->freq_cache;
       set_wave_index(ch, ch->waveform_index + steps);
+      return;
    }
 
-   while (ch->counter <= 0)
+   left    = psg.dbtable[ch->vl[0]];
+   right   = psg.dbtable[ch->vl[1]];
+   index   = ch->waveform_index;
+   counter = ch->counter;
+
+   do
    {
-      set_wave_index(ch, ch->waveform_index + 1);
-      put_output(timestamp + ch->counter, ch);
-      ch->counter += ch->freq_cache;
-   }
+      unsigned sample;
+
+      index    = (index + 1) & 0x1F;
+      sample   = ch->waveform[index];
+      put(timestamp + counter, ch, left[sample], right[sample]);
+      counter += ch->freq_cache;
+   } while (counter <= 0);
+
+   ch->counter = counter;
+   set_wave_index(ch, index);
 }
 
 /* Channel 0, with its frequency modulated by the waveform of channel 1 */
@@ -327,6 +346,12 @@ static void run_modulated(int32_t timestamp)
    }
 }
 
+/* The LFO makes the first two one. */
+static INLINE bool lfo_couples(void)
+{
+   return (psg.lfoctrl & 0x03) != 0;
+}
+
 static void update_volume(void)
 {
    const int phase      = psg.vol_update_which & 1;
@@ -338,7 +363,11 @@ static void update_volume(void)
       if (!phase)
          psg.vol_update_vllatch       = volume_reduction(&psg.channel[chnum], right);
       else
+      {
+         if (chnum >= 2 || !lfo_couples())
+            run_channel(chnum, psg.lastts);
          psg.channel[chnum].vl[right] = psg.vol_update_vllatch;
+      }
    }
 
    psg.vol_update_which = (psg.vol_update_which + 1) & 0x1F;
@@ -352,9 +381,12 @@ static void update_volume(void)
    }
 }
 
-void PSG_Update(int32_t timestamp)
+/* Nothing but the sum of the channels is ever heard, so each of them can be
+ * behind until something changes for it: a register or, in here, its volume.
+ * Only the two that the LFO has to do with go on together. */
+static void run_volume(int32_t timestamp)
 {
-   bool lfo_on = (psg.lfoctrl & 0x03) != 0;
+   bool lfo_on = lfo_couples();
 
    if (psg.vol_pending && !psg.vol_update_counter && !psg.vol_update_which)
    {
@@ -371,7 +403,6 @@ void PSG_Update(int32_t timestamp)
 
    while (psg.lastts < timestamp)
    {
-      unsigned i     = 0;
       int32_t clocks = timestamp - psg.lastts;
 
       if (psg.vol_update_counter > 0 && clocks > psg.vol_update_counter)
@@ -379,13 +410,14 @@ void PSG_Update(int32_t timestamp)
 
       psg.lastts += clocks;
 
-      if (lfo_on)
+      if (lfo_couples())
       {
-         run_modulated(psg.lastts);
-         i = 1;
+         if (lfo_on)
+            run_modulated(psg.lastts);
+         else
+            run_channel(0, psg.lastts);
+         run_channel(1, psg.lastts);
       }
-      for (; i < CHANNELS; i++)
-         run_channel(i, psg.lastts);
 
       if (psg.vol_update_counter > 0)
       {
@@ -394,6 +426,15 @@ void PSG_Update(int32_t timestamp)
             update_volume();
       }
    }
+}
+
+void PSG_Update(int32_t timestamp)
+{
+   unsigned i;
+
+   run_volume(timestamp);
+   for (i = 0; i < CHANNELS; i++)
+      run_channel(i, timestamp);
 }
 
 void PSG_Write(int32_t timestamp, uint8_t A, uint8_t V)
@@ -408,7 +449,7 @@ void PSG_Write(int32_t timestamp, uint8_t A, uint8_t V)
       return;
    }
 
-   PSG_Update(timestamp);
+   run_volume(timestamp);
 
    /* Those of all channels */
    switch (A)
@@ -423,6 +464,8 @@ void PSG_Write(int32_t timestamp, uint8_t A, uint8_t V)
          return;
 
       case 0x09:
+         run_channel(0, timestamp);
+         run_channel(1, timestamp);
          if (V & 0x80)
          {
             set_wave_index(&psg.channel[1], 0);
@@ -440,6 +483,7 @@ void PSG_Write(int32_t timestamp, uint8_t A, uint8_t V)
       return;
 
    ch = &psg.channel[psg.select];
+   run_channel(psg.select, timestamp);
 
    switch (A)
    {

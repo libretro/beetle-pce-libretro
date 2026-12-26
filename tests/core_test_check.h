@@ -771,6 +771,73 @@ static int check_loops(void)
    return ok;
 }
 
+/* What a tone sounds like while a program changes its volume or its frequency
+ * all the time, and writes something else to the PSG as well */
+static uint64_t changing_tone(int volume, unsigned address)
+{
+   static const uint8_t regs[][2] = {
+      { 0, 0 }, { 1, 0xff }, { 2, 0x80 }, { 3, 0 }, { 5, 0xff }, { 8, 0xff }
+   };
+   uint64_t ret;
+   size_t loop;
+   unsigned j;
+
+   tiny_begin();
+   tiny_op(0xa9, 0xff);
+   tiny_op(0x53, 0x01);             /* tam #$01 */
+   for (j = 0; j < 6; j++)
+   {
+      tiny_op(0xa9, regs[j][1]);
+      tiny_op(0x8d, 0x0800 + regs[j][0]);
+   }
+   for (j = 0; j < 32; j++)
+   {
+      tiny_op(0xa9, j < 16 ? 0x1f : 0);
+      tiny_op(0x8d, 0x0806);
+   }
+   tiny_op(0xa9, 0x9f);
+   tiny_op(0x8d, 0x0804);
+   loop = tiny_pos;
+   tiny_op(0xe6, 0x20);             /* inc $20 */
+   tiny_op(0xa5, 0x20);
+   tiny_op(0x29, 0x40);
+   if (volume)
+   {
+      for (j = 0; j < 3; j++)
+         tiny[tiny_pos++] = 0x4a;   /* lsr */
+      tiny_op(0x09, 0x90);
+   }
+   else
+      tiny_op(0x09, 0x80);
+   tiny_op(0x8d, volume ? 0x0804 : 0x0802);
+   tiny_op(0xa9, 0xff);
+   tiny_op(0x8d, address);
+   tiny_loop(loop);
+
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+   hashes.audio = 0;
+   for (j = 0; j < 60; j++)
+      core.run();
+   ret          = hashes.audio;
+   stop();
+   return ret;
+}
+
+/* A write that changes nothing cannot be heard, even if the PSG has to get as
+ * far as that for it: one of the LFO's frequency, without an LFO, or else of
+ * the noise of a channel that has none or of the same volume. */
+static int check_tone_writes(void)
+{
+   const uint64_t volume    = changing_tone(1, 0x0808);
+   const uint64_t frequency = changing_tone(0, 0x0808);
+
+   return volume && frequency && volume != frequency
+      && changing_tone(1, 0x0807) == volume
+      && changing_tone(0, 0x0807) == frequency
+      && changing_tone(0, 0x0801) == frequency;
+}
+
 /* Runs the program of check_bank_switch() once, and returns what it left */
 static int next_bank(uint8_t *ram)
 {
@@ -1767,6 +1834,7 @@ static int run_checks(void)
    failed += report("interrupts while the program waits", check_waiting());
    failed += report("instruction across two pages", check_across_pages());
    failed += report("tone of the PSG", check_tone());
+   failed += report("writes to the PSG", check_tone_writes());
    failed += report("cheats", check_cheats());
    failed += report("scroll writes", check_scroll_writes());
    failed += report("dot clock settings 2 and 3 are the same",

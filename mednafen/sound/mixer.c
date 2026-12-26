@@ -677,13 +677,10 @@ static void mac_group(const float *l, const float *r, const uint32_t *pos,
 #endif
 }
 
-static INLINE int16_t finish_sample(channel_t *ch, int32_t sample,
-      int64_t bias_mult)
+/* With the bias already taken off */
+static INLINE int16_t finish_sample(int32_t v)
 {
-   int32_t v;
-   ch->bias += (((int64_t)sample * 65536 - ch->bias) * bias_mult) >> 16;
-   v         = (int32_t)(sample - (ch->bias >> 16));
-   v         = (v + ((v >> 31) & 255)) >> 8;
+   v = (v + ((v >> 31) & 255)) >> 8;
    if (v < -32768)
       v = -32768;
    else if (v > 32767)
@@ -699,6 +696,9 @@ static size_t resample(state_t *s, int last, int16_t *out, size_t max)
    const float *taps[4];
    uint32_t at[4];
    size_t done = 0;
+   int64_t bias_left       = s->ch[0].bias;
+   int64_t bias_right      = s->ch[1].bias;
+   const int64_t bias_mult = s->bias_mult;
 
    for (;;)
    {
@@ -718,7 +718,11 @@ static size_t resample(state_t *s, int last, int16_t *out, size_t max)
       }
 
       if (!n || (n < 4 && !last))
+      {
+         s->ch[0].bias = bias_left;
+         s->ch[1].bias = bias_right;
          return done;
+      }
 
       /* Any place will do for the ones that are not used */
       for (i = n; i < 4; i++)
@@ -731,8 +735,14 @@ static size_t resample(state_t *s, int last, int16_t *out, size_t max)
 
       for (i = 0; i < n; i++, done++)
       {
-         out[done * 2]     = finish_sample(&s->ch[0], left[i], s->bias_mult);
-         out[done * 2 + 1] = finish_sample(&s->ch[1], right[i], s->bias_mult);
+         bias_left        += (((int64_t)left[i] * 65536 - bias_left)
+               * bias_mult) >> 16;
+         bias_right       += (((int64_t)right[i] * 65536 - bias_right)
+               * bias_mult) >> 16;
+         out[done * 2]     = finish_sample((int32_t)(left[i]
+                  - (bias_left >> 16)));
+         out[done * 2 + 1] = finish_sample((int32_t)(right[i]
+                  - (bias_right >> 16)));
       }
       s->phase = phase;
       s->pos   = pos;
@@ -810,6 +820,17 @@ static void filter_block(state_t *s, unsigned from, unsigned count)
    float rest        = 0;
    int any_adpcm     = 0;
    const float *cdda = s->pub.cdda_live ? s->pub.cdda + from * 2 : NULL;
+   const int32_t *psg = s->pub.psg + from * 2;
+   float *out[2];
+   int32_t level[2];
+   int64_t below[2];
+
+   for (ch = 0; ch < 2; ch++)
+   {
+      out[ch]        = s->ch[ch].history + s->fill;
+      level[ch]      = s->ch[ch].level;
+      below[ch]      = s->ch[ch].highpass;
+   }
 
    if (s->pub.adpcm_live)
       s->adpcm_rests = 0;
@@ -822,32 +843,32 @@ static void filter_block(state_t *s, unsigned from, unsigned count)
    else
       rest           = (float)(s->adpcm_level * (1.0 / (1 << 6)));
 
+   for (i = 0; i < count; i++)
+   {
+      int64_t d;
+
+      level[0]  += psg[i * 2];
+      d          = (int64_t)level[0] * 1024 - below[0];
+      below[0]  += d >> 10;
+      out[0][i]  = (float)(int32_t)(d >> 16) + rest;
+
+      level[1]  += psg[i * 2 + 1];
+      d          = (int64_t)level[1] * 1024 - below[1];
+      below[1]  += d >> 10;
+      out[1][i]  = (float)(int32_t)(d >> 16) + rest;
+   }
+
    for (ch = 0; ch < 2; ch++)
    {
-      const int32_t *psg = s->pub.psg + from * 2 + ch;
-      float *out         = s->ch[ch].history + s->fill;
-      int32_t level      = s->ch[ch].level;
-      int64_t hp         = s->ch[ch].highpass;
-
-      for (i = 0; i < count; i++)
-      {
-         int64_t d;
-
-         level += psg[i * 2];
-         d      = (int64_t)level * 1024 - hp;
-         hp    += d >> 10;
-         out[i] = (float)(int32_t)(d >> 16) + rest;
-      }
-
-      s->ch[ch].level    = level;
-      s->ch[ch].highpass = hp;
+      s->ch[ch].level    = level[ch];
+      s->ch[ch].highpass = below[ch];
 
       if (any_adpcm)
          for (i = 0; i < count; i++)
-            out[i] += adpcm[i];
+            out[ch][i] += adpcm[i];
       if (cdda)
          for (i = 0; i < count; i++)
-            out[i] += cdda[i * 2 + ch];
+            out[ch][i] += cdda[i * 2 + ch];
    }
 
    s->fill += count;
@@ -881,7 +902,7 @@ size_t mixer_run(mixer_t *mixer, unsigned count, int16_t *out, size_t max)
 
    if (!s->taps)
    {
-      mixer_skip(mixer);
+      mixer_skip(mixer, count);
       return 0;
    }
 
@@ -917,19 +938,24 @@ size_t mixer_run(mixer_t *mixer, unsigned count, int16_t *out, size_t max)
    return done;
 }
 
-void mixer_skip(mixer_t *mixer)
+void mixer_skip(mixer_t *mixer, unsigned count)
 {
    unsigned i, k;
+   /* Up to where there can be anything */
+   const unsigned end = (mixer->from + count) / MIXER_DECIMATE + LOW_TAIL;
    int32_t change[2] = { 0, 0 };
    state_t *s        = (state_t*)mixer;
 
    /* All that changed comes with the start of the next frame, on top of what is
     * still to come from the last one that was heard */
-   for (i = 0; i < LOW_SAMPLES * 2; i++)
-      change[i & 1] += mixer->psg[i];
+   for (i = 0; i < end; i++)
+   {
+      change[0] += mixer->psg[i * 2];
+      change[1] += mixer->psg[i * 2 + 1];
+   }
    for (i = 0; i < LOW_TAIL * 2; i++)
       change[i & 1] -= s->psg_tail[i];
-   memset(mixer->psg, 0, LOW_SAMPLES * 2 * sizeof(int32_t));
+   memset(mixer->psg, 0, end * 2 * sizeof(int32_t));
    memcpy(mixer->psg, s->psg_tail, sizeof(s->psg_tail));
 
    for (i = 0; i < MIXER_CHANGE_ROW * 2; i++)
@@ -941,11 +967,11 @@ void mixer_skip(mixer_t *mixer)
    {
       int32_t sum = 0;
 
-      for (i = 0; i < LOW_SAMPLES; i++)
+      for (i = 0; i < end; i++)
          sum += mixer->adpcm[i];
       for (i = 0; i < LOW_TAIL; i++)
          sum -= s->adpcm_tail[i];
-      memset(mixer->adpcm, 0, LOW_SAMPLES * sizeof(int32_t));
+      memset(mixer->adpcm, 0, end * sizeof(int32_t));
       memcpy(mixer->adpcm, s->adpcm_tail, sizeof(s->adpcm_tail));
 
       k = mixer->from % MIXER_DECIMATE * 64;
@@ -957,7 +983,7 @@ void mixer_skip(mixer_t *mixer)
 
    if (mixer->cdda_live)
    {
-      memset(mixer->cdda, 0, LOW_SAMPLES * 2 * sizeof(float));
+      memset(mixer->cdda, 0, end * 2 * sizeof(float));
       memcpy(mixer->cdda, s->cdda_tail, sizeof(s->cdda_tail));
    }
 }

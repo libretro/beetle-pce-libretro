@@ -551,7 +551,7 @@ void Emulate(EmulateSpecStruct *espec)
                espec->SoundBuf + espec->SoundBufSize * 2,
                espec->SoundBufMaxSize - espec->SoundBufSize);
       else
-         mixer_skip(mixer);
+         mixer_skip(mixer, samples);
 
       SetClockBase(rest);
    } while (!done);
