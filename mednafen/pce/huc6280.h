@@ -68,6 +68,11 @@ typedef struct
    uint8_t *FastMapW[0x100];    /* And written, without any other effect */
    huc6280_read_t ReadMap[0x100];
    huc6280_write_t WriteMap[0x100];
+
+   /* What $FC does in bank $00, which is no instruction, or NULL. It gets all
+    * registers in here, with PC at the byte behind it, and may change them. It
+    * returns how many cycles that took, of 1 or more. */
+   int (*Trap)(void);
 } HuC6280_t;
 
 /* While it runs, timestamp is up to date in all handlers */

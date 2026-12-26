@@ -659,7 +659,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "pce_cdbios",
       "CD Bios (Restart Required)",
       NULL,
-      "Most games can run on 'System Card 3'. 'Games Express' is needed for several unlicensed games.",
+      "Most games can run on 'System Card 3'. 'Games Express' is needed for several unlicensed games. The built-in one needs no file, and is also used if there is none, but has no kanji and no sound driver yet.",
       NULL,
       "cd",
       {
@@ -669,6 +669,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
          { "System Card 3", NULL },
          { "System Card 2 US", NULL },
          { "System Card 3 US", NULL },
+         { "HLE", "Built-In (HLE)" },
          { NULL, NULL},
       },
       "System Card 3"

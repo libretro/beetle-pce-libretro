@@ -346,6 +346,18 @@ static NO_INLINE int32_t set_speed(HuC6280_t *cpu, int32_t left, int high)
    return count_left(cpu);
 }
 
+/* The registers are where the CPU keeps them otherwise. */
+static NO_INLINE int32_t call_trap(HuC6280_t *cpu, int32_t left)
+{
+   int cycles;
+
+   time_from_left(cpu, left);
+   time_from_cpu(cpu);
+   cycles = cpu->Trap();
+   time_to_cpu(cpu);
+   return count_left(cpu) - (cycles - 1);
+}
+
 /* The first instruction from PC on, for when it is not all in one page of
  * memory */
 static NO_INLINE int32_t fetch_slow(HuC6280_t *cpu, int32_t left, uint32_t PC)
@@ -2005,10 +2017,37 @@ void HuC6280_Run(void)
          OPCODE(63) OPCODE(6B) OPCODE(7B) OPCODE(8B)
          OPCODE(9B) OPCODE(AB) OPCODE(BB) OPCODE(CB)
          OPCODE(DB) OPCODE(DC) OPCODE(E2) OPCODE(EB)
-         OPCODE(FB) OPCODE(FC)
+         OPCODE(FB)
          OPCODE(EA)
             ENDCYC(1);
             NEXT;
+
+         OPCODE(FC)
+            PC = PC_NOW();
+            if (!cpu->Trap || cpu->MPR[PC >> 13])
+            {
+               ENDCYC(1);
+               NEXT;
+            }
+            cpu->PC      = PC;
+            cpu->A       = A;
+            cpu->X       = X;
+            cpu->Y       = Y;
+            cpu->S       = S;
+            cpu->P       = PACK_P();
+            left         = call_trap(cpu, left);
+            PC           = cpu->PC;
+            A            = cpu->A;
+            X            = cpu->X;
+            Y            = cpu->Y;
+            S            = cpu->S;
+            P            = cpu->P;
+            UNPACK_P();
+            cpu->IRQlow |= LOOK_AGAIN;
+            if (left <= 0)
+               left      = due_events(cpu, left);
+            LASTCYC();
+            goto jumped;
       }
 
 #ifdef DIRECT_OPCODES

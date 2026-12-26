@@ -28,6 +28,7 @@
 #include "huc.h"
 #include "input.h"
 #include "pcecd.h"
+#include "syscard.h"
 #include "vce.h"
 #include "../file.h"
 #include "../cdrom/scsicd.h"
@@ -376,30 +377,46 @@ static bool DetectSGXCD(cd_image_t *cd)
 int PCE_LoadCD(cd_image_t *cd)
 {
    static char path[PATH_MAX_LENGTH];
-   struct MDFNFILE *fp;
+   const uint8_t *data;
+   size_t size;
+   struct MDFNFILE *fp    = NULL;
+   const bool gecd        = DetectGECD(cd);
+   const char *name       = gecd ? setting_pce_gecdbios : setting_pce_cdbios;
 
    if (!LoadCommonPre(true))
       return 0;
 
-   strlcpy(path, retro_base_directory, sizeof(path));
-   strlcat(path, "/", sizeof(path));
-   strlcat(path, DetectGECD(cd) ? setting_pce_gecdbios : setting_pce_cdbios,
-         sizeof(path));
-
-   if (!(fp = file_open(path)))
+   if (*name)
    {
-      MDFN_DispMessage("Firmware not found: '%s'", path);
-      return 0;
+      strlcpy(path, retro_base_directory, sizeof(path));
+      strlcat(path, "/", sizeof(path));
+      strlcat(path, name, sizeof(path));
+
+      if (!(fp = file_open(path)))
+         MDFN_DispMessage("Firmware not found: '%s'", path);
+      else if (!(fp->size & ~(int64_t)512))
+      {
+         MDFN_DispMessage("Firmware is empty: '%s'", path);
+         file_close(fp);
+         fp = NULL;
+      }
    }
 
-   if (!(fp->size & ~(int64_t)512))
+   if (fp)
    {
-      MDFN_DispMessage("Firmware is empty: '%s'", path);
-      file_close(fp);
+      data = fp->data;
+      size = (size_t)fp->size;
+   }
+   /* Those discs only run with a card of their own. */
+   else if (gecd)
       return 0;
+   else
+   {
+      log_cb(RETRO_LOG_INFO, "Using the built-in system card.\n");
+      data = SysCard_Init(&size);
    }
 
-   if (!HuC_Load(fp->data, (size_t)fp->size, fp, false,
+   if (!HuC_Load(data, size, fp, !fp,
             PCE_ACEnabled ? SYSCARD_ARCADE : SYSCARD_3, NULL))
       return 0;
 
@@ -584,6 +601,8 @@ int StateAction(StateMem *sm, int load, int data_only)
    ret &= PSG_StateAction(sm, load, data_only);
    ret &= INPUT_StateAction(sm, HuCPU.timestamp, load, data_only);
    ret &= HuC_StateAction(sm, load, data_only);
+   if (HuCPU.Trap)
+      ret &= SysCard_StateAction(sm, load, data_only);
 
    if (load)
       SetClockBase(clock_base % 12);
@@ -597,6 +616,8 @@ void PCE_Power(void)
    PCE_TimestampBase = 0;
 
    HuC6280_Power();
+   if (HuCPU.Trap)
+      SysCard_Power();
    VCE_Reset();
    PSG_Power(HuCPU.timestamp / 3);
    HuC_Power();

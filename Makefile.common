@@ -74,6 +74,7 @@ ifneq ($(HAVE_GRIFFIN), 1)
 		$(CORE_EMU_DIR)/mcgenjin.c \
 		$(CORE_EMU_DIR)/pce.c \
 		$(CORE_EMU_DIR)/pcecd.c \
+		$(CORE_EMU_DIR)/syscard.c \
 		$(CORE_EMU_DIR)/vce.c \
 		$(MEDNAFEN_DIR)/hw_misc/arcade_card/arcade_card.c \
 		$(MEDNAFEN_DIR)/hw_sound/pce_psg/pce_psg.c \

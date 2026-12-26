@@ -1772,6 +1772,78 @@ static int check_missing(const char *path, const char *ext)
    return 0;
 }
 
+/* What the program in write_boot_disc() leaves behind */
+static int boot_results(const uint8_t *bin)
+{
+   unsigned i;
+   const uint8_t *ram  = (const uint8_t*)core.get_memory_data(
+         RETRO_MEMORY_SYSTEM_RAM);
+   const uint8_t *save = (const uint8_t*)core.get_memory_data(
+         RETRO_MEMORY_SAVE_RAM);
+   const struct retro_memory_descriptor *map = find_map(0x100000);
+   const uint8_t *data = bin + BOOT_LBA * 2352;
+   const uint8_t *cd   = map ? (const uint8_t*)map->ptr : NULL;
+   unsigned sum        = 0;
+
+   if (!cd || ram[0x4f] != 0x5a)
+      return 0;
+   for (i = 0x14; i < 0x25; i++)
+      sum += save[i];
+   sum += save[0x12] | (save[0x13] << 8);
+
+   return ram[0x40] == 3                         /* The version */
+      && !ram[0x41] && !memcmp(ram + 0x1000, data + 3 * 2048, 4096)
+      && !ram[0x42] && !memcmp(cd + 0x4000, data + 5 * 2048, 5 * 2048)
+      && !ram[0x43] && !ram[0x44]
+      && !memcmp(cd + 0x8000, data + 10 * 2048, 2048)
+      && ram[0x45] == 0x99                       /* 99 as BCD */
+      && ram[0x46] == 0x06 && ram[0x47] == 0x26  /* 0x1234 * 0x5678 */
+      && ram[0x48] == 0x00 && ram[0x49] == 0x60
+      && !ram[0x4a] && !ram[0x4b] && !memcmp(ram + 0x900, "SAVED", 5)
+      && !memcmp(save, "HUBM", 4) && save[0x10] == 21 && !(sum & 0xffff)
+      && ram[0x4c]                               /* No such record */
+      && ram[0x4d] == 0x01 && ram[0x4e] == 0x03; /* The tracks */
+}
+
+/* The built-in system card has a disc start, and its functions do what they
+ * are for. A state may come at any time in between. */
+static int check_built_in_card(void)
+{
+   hashes_t first;
+   unsigned i, pass;
+   int ok       = 1;
+   uint8_t *bin = write_boot_disc();
+
+   for (pass = 0; pass < 2; pass++)
+   {
+      size_t size;
+      uint8_t *buf;
+
+      ok   = ok && start(disc_two_cue, NULL, 0, "cue");
+      if (!ok)
+         break;
+      size = core.serialize_size();
+      buf  = (uint8_t*)malloc(size);
+      for (i = 0; i < 420; i++)
+      {
+         core.run();
+         if (pass)
+            ok = ok && core.serialize(buf, size) && core.unserialize(buf, size);
+      }
+      free(buf);
+      ok   = ok && boot_results(bin);
+      if (!pass)
+         first = hashes;
+      else
+         ok    = ok && first.video == hashes.video
+            && first.audio == hashes.audio;
+      stop();
+   }
+
+   free(bin);
+   return ok;
+}
+
 static int run_checks(void)
 {
    hashes_t a, b;
@@ -1861,8 +1933,10 @@ static int run_checks(void)
 
    build_bios(1);
    write_disc(1);
-   failed += report("missing system card is refused",
-         check_missing(disc_cue, "cue"));
+   failed += report("disc without a file for the system card",
+         !check_missing(disc_cue, "cue"));
+   failed += report("built-in system card", check_built_in_card());
+   build_bios(1);
    write_bios();
    failed += report("CD state replay", check_replay(disc_cue, "cue"));
    failed += report("hidden CD frames", check_hidden_frames(disc_cue, "cue"));

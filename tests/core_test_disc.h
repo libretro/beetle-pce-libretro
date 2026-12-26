@@ -649,3 +649,117 @@ static void write_set(void)
    write_file(disc_set, set, sizeof(set) - 1);
    write_disc(1);
 }
+
+/* A disc that starts by itself: track 2 begins with what the system card looks
+ * for, and then has a program that calls functions of it. */
+
+#define BOOT_LBA   150
+#define BOOT_DATA  40
+#define BOOT_AUDIO 300
+#define BOOT_CODE  0x4000
+
+static void boot_set(unsigned addr, unsigned val)
+{
+   op2(0xa9, val);
+   op2(0x85, addr);
+}
+
+/* The last of the bytes from $20F8 on are for the record and the mode. */
+static void boot_call(unsigned function, unsigned long ax_bx,
+      unsigned long cx_dx, unsigned result)
+{
+   unsigned i;
+   for (i = 0; i < 4; i++)
+   {
+      boot_set(0xf8 + i, (unsigned)(ax_bx >> (i * 8)) & 0xff);
+      boot_set(0xfc + i, (unsigned)(cx_dx >> (i * 8)) & 0xff);
+   }
+   op3(0x20, function);
+   op2(0x85, result);
+}
+
+/* The caller frees what it returns, which is all of the disc. */
+static uint8_t *write_boot_disc(void)
+{
+   static const char cue[] =
+      "FILE \"two.bin\" BINARY\n"
+      "  TRACK 01 AUDIO\n"
+      "    INDEX 01 00:00:00\n"
+      "  TRACK 02 MODE1/2048\n"
+      "    INDEX 01 00:02:00\n"
+      "  TRACK 03 AUDIO\n"
+      "    INDEX 01 00:02:40\n";
+   static const char name[12]     = "\0\1TEST FILE";
+   const size_t size              = (size_t)(BOOT_LBA + BOOT_AUDIO) * 2352
+      + BOOT_DATA * 2048;
+   size_t i;
+   unsigned loop;
+   uint8_t *data;
+   uint8_t *bin                   = (uint8_t*)malloc(size);
+
+   rng_state = 77;
+   for (i = 0; i < size; i++)
+      bin[i] = (uint8_t)(rnd() >> 4);
+   data      = bin + BOOT_LBA * 2352;
+
+   memset(rom, 0, 2048);
+   pc = 0;
+   op3(0x20, 0xe05a);                              /* EX_GETVER */
+   op2(0x86, 0x40);
+   boot_call(0xe009, 0x30000002UL, 0x01030000UL, 0x41);   /* CD_READ */
+   boot_call(0xe009, 0x00820005UL, 0x02050000UL, 0x42);
+   boot_call(0xe033, 0x00000001UL, 0x000a0000UL, 0x43);   /* AD_TRANS */
+   boot_call(0xe036, 0x00840800UL, 0x02000000UL, 0x44);   /* AD_READ */
+   op2(0xa9, 99);
+   op3(0x20, 0xe0b4);                              /* EX_BINBCD */
+   op2(0x85, 0x45);
+   boot_call(0xe0c3, 0x56781234UL, 0, 0x4f);       /* MA_MUL16U */
+   for (i = 0; i < 4; i++)
+   {
+      op2(0xa5, 0xfc + (unsigned)i);
+      op2(0x85, 0x49 - (unsigned)i);
+   }
+   for (i = 0; i < 12; i++)
+   {
+      op2(0xa9, (uint8_t)name[i]);
+      op3(0x8d, 0x2800 + (unsigned)i);
+   }
+   for (i = 0; i < 5; i++)
+   {
+      op2(0xa9, (uint8_t)"SAVED"[i]);
+      op3(0x8d, 0x2820 + (unsigned)i);
+   }
+   boot_call(0xe051, 0x28202800UL, 0x00000005UL, 0x4a);   /* BM_WRITE */
+   boot_call(0xe04e, 0x29002800UL, 0x00000005UL, 0x4b);   /* BM_READ */
+   boot_call(0xe009, 0x3f000001UL, 0x0100ff00UL, 0x4c);
+   boot_call(0xe024, 0, 0, 0x4d);                  /* CD_CONTNTS */
+   op2(0xa5, 0xf8);
+   op2(0x85, 0x4d);
+   op2(0xa5, 0xf9);
+   op2(0x85, 0x4e);
+   boot_set(0x4f, 0x5a);
+   loop = pc;
+   op3(0x20, 0xe07b);                              /* EX_VSYNC */
+   op2(0xe6, 0x50);
+   op3(0xad, 0x2241);
+   op3(0x8d, 0x0400);
+   branch_back(0x80, loop);
+
+   if (pc > 2048)
+      exit(2);
+   memcpy(data + 2 * 2048, rom, 2048);
+
+   data     += 2048;
+   memset(data, 0, 2048);
+   data[2]   = 2;                                  /* Record, and how many */
+   data[3]   = 1;
+   data[5]   = BOOT_CODE >> 8;                     /* Where to, and start */
+   data[7]   = BOOT_CODE >> 8;
+   for (i = 0; i < 5; i++)
+      data[8 + i] = (uint8_t)i;
+   strcpy((char*)data + 0x20, "PC Engine CD-ROM SYSTEM");
+
+   write_file(disc_two_bin, bin, size);
+   write_file(disc_two_cue, cue, sizeof(cue) - 1);
+   return bin;
+}

@@ -647,12 +647,12 @@ static void check_load_variables(void)
    static const char *const cards[]     =
    {
       "System Card 3", "System Card 2", "System Card 1", "Games Express",
-      "System Card 3 US", "System Card 2 US", NULL
+      "System Card 3 US", "System Card 2 US", "HLE", NULL
    };
    static const char *const files[]     =
    {
       "syscard3.pce", "syscard2.pce", "syscard1.pce", "gexpress.pce",
-      "syscard3u.pce", "syscard2u.pce"
+      "syscard3u.pce", "syscard2u.pce", ""
    };
 
    unsigned i;
