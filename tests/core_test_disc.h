@@ -737,6 +737,9 @@ static uint8_t *write_boot_disc(void)
    op2(0x85, 0x4d);
    op2(0xa5, 0xf9);
    op2(0x85, 0x4e);
+   boot_call(0xe060, 0x2a0088eaUL, 0, 0x51);       /* EX_GETFNT */
+   boot_call(0xe060, 0x2a2088eaUL, 0x01000000UL, 0x52);
+   boot_call(0xe060, 0x2a40849fUL, 0, 0x53);
    boot_set(0x4f, 0x5a);
    loop = pc;
    op3(0x20, 0xe07b);                              /* EX_VSYNC */

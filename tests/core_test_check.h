@@ -1772,6 +1772,25 @@ static int check_missing(const char *path, const char *ext)
    return 0;
 }
 
+/* A character that is one stroke from left to right. Returns how wide it is, or
+ * 0 if it is something else. */
+static unsigned one_stroke(const uint8_t *lines)
+{
+   unsigned i;
+   unsigned width = 0;
+   unsigned high  = 0;
+   for (i = 0; i < 16; i++)
+   {
+      unsigned n;
+      const unsigned line = (lines[i * 2] << 8) | lines[i * 2 + 1];
+      for (n = 0; line << n & 0xffff; n++) ;
+      if (n > width)
+         width = n;
+      high += (n > 0);
+   }
+   return (high < 3) ? width : 0;
+}
+
 /* What the program in write_boot_disc() leaves behind */
 static int boot_results(const uint8_t *bin)
 {
@@ -1802,7 +1821,11 @@ static int boot_results(const uint8_t *bin)
       && !ram[0x4a] && !ram[0x4b] && !memcmp(ram + 0x900, "SAVED", 5)
       && !memcmp(save, "HUBM", 4) && save[0x10] == 21 && !(sum & 0xffff)
       && ram[0x4c]                               /* No such record */
-      && ram[0x4d] == 0x01 && ram[0x4e] == 0x03; /* The tracks */
+      && ram[0x4d] == 0x01 && ram[0x4e] == 0x03  /* The tracks */
+      && !ram[0x51] && one_stroke(ram + 0xa00) > 12
+      && !ram[0x52] && one_stroke(ram + 0xa20) > 8
+      && one_stroke(ram + 0xa20) <= 12
+      && ram[0x53] == 1;                         /* No such character */
 }
 
 /* The built-in system card has a disc start, and its functions do what they

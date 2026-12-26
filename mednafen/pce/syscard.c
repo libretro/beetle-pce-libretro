@@ -33,6 +33,7 @@
 #include "huc6280.h"
 #include "../cdrom/CDUtility.h"
 #include "syscard.h"
+#include "syscard_font.h"
 
 #define N_FLAG 0x80
 #define I_FLAG 0x04
@@ -2350,6 +2351,57 @@ static int start_boot(void)
    return 200;
 }
 
+/* EX_GETFNT: a character by its code in Shift JIS, as lines of 16 pixels. There
+ * are always 32 bytes. */
+static int get_character(void)
+{
+   unsigned i, row, index;
+   const uint32_t code = rd16(AL);
+   const uint32_t to   = rd16(BL);
+   const int small     = rd(DH) & 1;
+   const unsigned high = code >> 8;
+   unsigned low        = code & 0xFF;
+
+   if (     low < 0x40 || low == 0x7F || low > 0xFC
+         || !(    (code >= 0x8140 && code <= 0x849E)
+               || (code >= 0x889F && code <= 0x989E)))
+   {
+      ret_error(1);
+      return 38;
+   }
+
+   /* Each value of the high byte has two rows. 8 to 15 are not there. */
+   row    = (high - 0x81) * 2 - ((high >= 0x88) ? 8 : 0);
+   low   -= (low > 0x7F) ? 0x41 : 0x40;
+   index  = row * 94 + low;
+
+   for (i = 0; i < 16; i++)
+   {
+      unsigned line = 0;
+
+      if (!small)
+         line = font_16[index * 16 + i];
+      else if (i < 12)
+      {
+         const uint16_t *words = font_12 + index * 9 + i * 12 / 16;
+         const unsigned at     = i * 12 % 16;
+
+         line = words[0] << at;
+         if (at > 4)
+            line |= words[1] >> (16 - at);
+         line &= 0xFFF0;
+      }
+
+      wr((to + i * 2) & 0xFFFF, (uint8_t)(line >> 8));
+      wr((to + i * 2 + 1) & 0xFFFF, (uint8_t)line);
+   }
+
+   HuCPU.X = 0;
+   ret_a(0);
+   set_carry(1);
+   return small ? 2330 : 1228;
+}
+
 static int call(unsigned fn)
 {
    if (fn >= 24 && fn <= 29)
@@ -2470,16 +2522,8 @@ static int call(unsigned fn)
          }
          return 56;
 
-      case 32: /* EX_GETFNT: there are no characters here, only blanks */
-         {
-            unsigned i;
-            const uint32_t to = rd16(BL);
-
-            for (i = 0; i < 32; i++)
-               wr((to + i) & 0xFFFF, 0);
-            ret_error(0);
-         }
-         return 1200;
+      case 32:
+         return get_character();
 
       case 33: /* EX_JOYSNS */
          if (read_pads())
