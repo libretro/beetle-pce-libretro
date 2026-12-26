@@ -30,11 +30,15 @@
 #endif
 
 /* The filter that goes before the lower rate keeps the first 22 kHz and takes
- * about 95 dB off what is within that of 224 kHz and its multiples. It only
+ * about 95 dB off what is within that of 112 kHz and its multiples. It only
  * exists in the rows of the mixer. The long filter then works on far less than
  * what the input would be. */
-#define EARLY_TAPS  64
+#define EARLY_TAPS  160
 #define EARLY_BETA  9.6
+
+/* What other filters add to it for changes of the level, on the side of what
+ * came before */
+#define TAPS_BEFORE 80
 
 /* Samples at the lower rate that are taken at a time */
 #define LOW_BLOCK   128
@@ -44,7 +48,7 @@
 #define AHEAD       (EARLY_TAPS / MIXER_DECIMATE - 1)
 
 /* What of a frame can be past its end, and all that it can take */
-#define LOW_TAIL    (2 * EARLY_TAPS / MIXER_DECIMATE + MIXER_ROW)
+#define LOW_TAIL    (2 * EARLY_TAPS / MIXER_DECIMATE + MIXER_CHANGE_ROW)
 #define LOW_SAMPLES ((65536 + EARLY_TAPS) / MIXER_DECIMATE + LOW_TAIL)
 
 /* Blocks that go in the history before what is used up is dropped */
@@ -65,8 +69,7 @@
 
 typedef struct
 {
-   int64_t lowpass;              /* 48.16 */
-   int64_t highpass;
+   int64_t highpass;             /* 48.16; what is below that */
    int64_t bias;                 /* After the resampler */
    int32_t level;
    float  *history;              /* At the lower rate */
@@ -78,8 +81,7 @@ typedef struct
 
    channel_t ch[2];
 
-   /* Of the filter for ADPCM: what is still to come of what went in and out */
-   double   adpcm_state[4];
+   double   adpcm_last[2];       /* What came out of the filter for it */
    int32_t  adpcm_level;
    int      adpcm_rests;         /* It stays as it is */
 
@@ -116,9 +118,9 @@ mixer_t *mixer_new(int with_cd)
    {
       pub->adpcm      = (int32_t*)calloc(LOW_SAMPLES, sizeof(int32_t));
       pub->cdda       = (float*)calloc(LOW_SAMPLES * 2, sizeof(float));
-      pub->adpcm_rows = (int16_t(*)[MIXER_ROW])malloc(MIXER_ADPCM_ROWS
+      pub->adpcm_rows = (int16_t(*)[MIXER_CHANGE_ROW])malloc(MIXER_ADPCM_ROWS
             * sizeof(*pub->adpcm_rows));
-      pub->cdda_rows  = (float(*)[MIXER_ROW])malloc((MIXER_CDDA_ROWS + 1)
+      pub->cdda_rows  = (float(*)[MIXER_SAMPLE_ROW])malloc((MIXER_CDDA_ROWS + 1)
             * sizeof(*pub->cdda_rows));
    }
 
@@ -220,38 +222,99 @@ static void windowed_sinc(double *out, int size, double cutoff, double beta,
       out[i] *= scale;
 }
 
-/* What comes out at the lower rate for a single sample, or for a change of the
- * level from there on. between is where that is in between the samples of the
- * input, after the first of which it comes. */
-static void make_row(double *row, const double *taps, unsigned sample,
-      const double *between, int is_change)
+/* ADPCM goes through a filter that resonates at 6.4 kHz and takes off what is
+ * above, with these two poles for each sample of the input */
+#define ADPCM_RADIUS 0.9778975249666689
+#define ADPCM_ANGLE  0.02234042574909771
+
+/* A filter takes from the samples before as well, so these go backwards. */
+
+/* Takes off the highest frequencies: a quarter of the difference for each
+ * sample */
+static void add_lowpass(double *taps, int count)
+{
+   int i;
+   double v = 0;
+
+   for (i = count - 1; i >= 0; i--)
+   {
+      v      += (taps[i] - v) / 4;
+      taps[i] = v;
+   }
+}
+
+/* With poles at the 16th power, the filter for ADPCM does the same at the lower
+ * rate as at that of the input, but for one with this many taps before it. */
+static void add_adpcm_rest(double *taps, int count)
+{
+   double rest[MIXER_DECIMATE * 2 - 1];
+   int i, k, n;
+
+   for (n = 0; n < MIXER_DECIMATE * 2 - 1; n++)
+   {
+      rest[n] = 0;
+      for (k = 0; k < MIXER_DECIMATE; k++)
+         if (n - k >= 0 && n - k < MIXER_DECIMATE)
+            rest[n] += pow(ADPCM_RADIUS, n) * cos((2 * k - n) * ADPCM_ANGLE);
+   }
+
+   for (i = 0; i < count; i++)
+   {
+      double sum = 0;
+      for (n = 0; n < MIXER_DECIMATE * 2 - 1 && i + n < count; n++)
+         sum    += rest[n] * taps[i + n];
+      taps[i]    = sum;
+   }
+}
+
+/* What comes out at the lower rate for a change of the level. between has what
+ * of it goes to each of 7 samples, from this one on. The rows are rounded so
+ * that no error is left once all has come. */
+static void make_change_row(double *row, const double *taps, unsigned sample,
+      const double *between)
 {
    int i, k, n;
+   double total  = 0;
    double before = 0;
 
-   for (i = 0; i < MIXER_ROW; i++)
+   for (n = 0; n < TAPS_BEFORE + EARLY_TAPS; n++)
+      total     += taps[n];
+
+   for (i = 0; i < MIXER_CHANGE_ROW; i++)
    {
       double sum = 0;
 
       for (k = 0; k < 7; k++)
       {
-         n = (int)sample + k - (i - AHEAD) * MIXER_DECIMATE;
-         if (!is_change)
-            sum += (n >= 0 && n < EARLY_TAPS) ? taps[n] * between[k] : 0;
-         else
-            for (n = (n < 0) ? 0 : n; n < EARLY_TAPS; n++)
-               sum += taps[n] * between[k];
+         n = TAPS_BEFORE + (int)sample + k - (i - AHEAD) * MIXER_DECIMATE;
+         for (n = (n < 0) ? 0 : n; n < TAPS_BEFORE + EARLY_TAPS; n++)
+            sum += taps[n] * between[k];
       }
 
-      /* Rounds the level, so that no error is left once all has come */
-      if (is_change)
+      sum    = (i == MIXER_CHANGE_ROW - 1) ? (1 << 14)
+         : floor(sum / total * (1 << 14) + 0.5);
+      row[i] = sum - before;
+      before = sum;
+   }
+}
+
+/* As above, for a single sample */
+static void make_sample_row(float *row, const double *taps, unsigned sample,
+      const double *between)
+{
+   int i, k;
+
+   for (i = 0; i < MIXER_SAMPLE_ROW; i++)
+   {
+      double sum = 0;
+
+      for (k = 0; k < 7; k++)
       {
-         sum    = floor(sum * (1 << 14) + 0.5);
-         row[i] = sum - before;
-         before = sum;
+         const int n = (int)sample + k - (i - AHEAD) * MIXER_DECIMATE;
+         if (n >= 0 && n < EARLY_TAPS)
+            sum     += taps[n] * between[k];
       }
-      else
-         row[i] = sum;
+      row[i] = (float)sum;
    }
 }
 
@@ -273,17 +336,34 @@ static void make_rows(mixer_t *mixer)
    {
 #include "mixer_cdda.inc"
    };
-   double taps[EARLY_TAPS], between[7], row[MIXER_ROW];
+   double taps[TAPS_BEFORE + EARLY_TAPS];
+   double between[7], row[MIXER_CHANGE_ROW];
    unsigned i, k;
 
-   windowed_sinc(taps, EARLY_TAPS, 1.0 / MIXER_DECIMATE, EARLY_BETA, 0.5);
+   memset(taps, 0, sizeof(taps));
+   windowed_sinc(taps + TAPS_BEFORE, EARLY_TAPS, 1.0 / MIXER_DECIMATE,
+         EARLY_BETA, 0.5);
+
+   for (i = 0; mixer->adpcm && i <= MIXER_CDDA_ROWS; i++)
+   {
+      /* An eighth of a part less centers the filter */
+      const unsigned at   = i << MIXER_CDDA_SHIFT;
+      const unsigned part = (at & 0xFFFF) >> 10;
+
+      for (k = 0; k < 7; k++)
+         between[k] = (cdda[part + 1][k] * 7.0 + cdda[part][k]) / 8 / (1 << 18);
+      make_sample_row(mixer->cdda_rows[i], taps + TAPS_BEFORE, at >> 16,
+            between);
+   }
+
+   add_lowpass(taps, TAPS_BEFORE + EARLY_TAPS);
 
    for (i = 0; i < MIXER_PSG_ROWS; i++)
    {
       for (k = 0; k < 7; k++)
          between[k] = psg[i & 1][k] / 2048.0;
-      make_row(row, taps, i / 2, between, 1);
-      for (k = 0; k < MIXER_ROW; k++)
+      make_change_row(row, taps, i / 2, between);
+      for (k = 0; k < MIXER_CHANGE_ROW; k++)
       {
          mixer->psg_rows[i][k * 2]     = (int32_t)row[k];
          mixer->psg_rows[i][k * 2 + 1] = (int32_t)row[k];
@@ -293,26 +373,15 @@ static void make_rows(mixer_t *mixer)
    if (!mixer->adpcm)
       return;
 
+   add_adpcm_rest(taps, TAPS_BEFORE + EARLY_TAPS);
+
    for (i = 0; i < MIXER_ADPCM_ROWS; i++)
    {
       for (k = 0; k < 7; k++)
          between[k] = adpcm[i & 63][k] / 256.0;
-      make_row(row, taps, i / 64, between, 1);
-      for (k = 0; k < MIXER_ROW; k++)
+      make_change_row(row, taps, i / 64, between);
+      for (k = 0; k < MIXER_CHANGE_ROW; k++)
          mixer->adpcm_rows[i][k] = (int16_t)row[k];
-   }
-
-   for (i = 0; i <= MIXER_CDDA_ROWS; i++)
-   {
-      /* An eighth of a part less centers the filter */
-      const unsigned at   = i << MIXER_CDDA_SHIFT;
-      const unsigned part = (at & 0xFFFF) >> 10;
-
-      for (k = 0; k < 7; k++)
-         between[k] = (cdda[part + 1][k] * 7.0 + cdda[part][k]) / 8 / (1 << 18);
-      make_row(row, taps, at >> 16, between, 0);
-      for (k = 0; k < MIXER_ROW; k++)
-         mixer->cdda_rows[i][k] = (float)row[k];
    }
 }
 
@@ -693,29 +762,18 @@ static void drop_used(state_t *s)
 
 /* Filters */
 
-/* Both resonate at 6.4 kHz and take off what is above. These do so as the
- * filters of an eighth of a sample did, to within 99 dB as far as 23 kHz: the
- * poles are the 8th power of theirs, and the rest is fitted. It adds up to
- * what keeps the level as it is. */
+/* What add_adpcm_rest() leaves */
 static void filter_adpcm(state_t *s, float *out, unsigned count,
       const int32_t *changes)
 {
-   static const double b[5] =
-   {
-      0.003237453570287526,   0.03635075351676324, 0.008438063394010377,
-      0.00015594582169187882, -8.458240604732742e-05
-   };
-   static const double a[3] =
-   {
-      -1.7460127382455792, 0.8641241735239539, -0.07001380138166895
-   };
+   /* The radius and angle, times or to the power of 16 */
+   static const double a = 1.3102895393102993;
+   static const double b = -0.4890881067597333;
    unsigned i;
    double furthest = 0;
    int32_t level   = s->adpcm_level;
-   double s0       = s->adpcm_state[0];
-   double s1       = s->adpcm_state[1];
-   double s2       = s->adpcm_state[2];
-   double s3       = s->adpcm_state[3];
+   double last     = s->adpcm_last[0];
+   double before   = s->adpcm_last[1];
 
    for (i = 0; i < count; i++)
    {
@@ -725,30 +783,26 @@ static void filter_adpcm(state_t *s, float *out, unsigned count,
          level += changes[i];
 
       x      = level * (1.0 / (1 << 6));
-      y      = b[0] * x + s0;
-      s0     = b[1] * x - a[0] * y + s1;
-      s1     = b[2] * x - a[1] * y + s2;
-      s2     = b[3] * x - a[2] * y + s3;
-      s3     = b[4] * x;
+      y      = (1.0 - a - b) * x + a * last + b * before;
+      before = last;
+      last   = y;
       out[i] = (float)y;
 
       if (fabs(y - x) > furthest)
          furthest = fabs(y - x);
    }
 
-   s->adpcm_level    = level;
-   s->adpcm_state[0] = s0;
-   s->adpcm_state[1] = s1;
-   s->adpcm_state[2] = s2;
-   s->adpcm_state[3] = s3;
+   s->adpcm_level   = level;
+   s->adpcm_last[0] = last;
+   s->adpcm_last[1] = before;
 
    /* With nothing going in, it soon comes to rest */
    if (!changes && count == LOW_BLOCK && furthest < 1.0 / 1024)
       s->adpcm_rests = 1;
 }
 
-/* Takes the highest and lowest frequencies off the PSG, adds the others, and
- * puts that in the history. from is where the sources are. */
+/* Takes the lowest frequencies off the PSG, adds the others, and puts that in
+ * the history. from is where the sources are. */
 static void filter_block(state_t *s, unsigned from, unsigned count)
 {
    float adpcm[LOW_BLOCK];
@@ -773,7 +827,6 @@ static void filter_block(state_t *s, unsigned from, unsigned count)
       const int32_t *psg = s->pub.psg + from * 2 + ch;
       float *out         = s->ch[ch].history + s->fill;
       int32_t level      = s->ch[ch].level;
-      int64_t lp         = s->ch[ch].lowpass;
       int64_t hp         = s->ch[ch].highpass;
 
       for (i = 0; i < count; i++)
@@ -781,17 +834,12 @@ static void filter_block(state_t *s, unsigned from, unsigned count)
          int64_t d;
 
          level += psg[i * 2];
-
-         /* In the audible range, this is a quarter of the difference for each
-          * sample of the input. */
-         d      = (int64_t)level * 1024 - lp;
-         lp    += d - (d >> 3) - (d >> 6);
-         hp    += (lp - hp) >> 11;
-         out[i] = (float)(int32_t)((lp - hp) >> 16) + rest;
+         d      = (int64_t)level * 1024 - hp;
+         hp    += d >> 10;
+         out[i] = (float)(int32_t)(d >> 16) + rest;
       }
 
       s->ch[ch].level    = level;
-      s->ch[ch].lowpass  = lp;
       s->ch[ch].highpass = hp;
 
       if (any_adpcm)
@@ -884,7 +932,7 @@ void mixer_skip(mixer_t *mixer)
    memset(mixer->psg, 0, LOW_SAMPLES * 2 * sizeof(int32_t));
    memcpy(mixer->psg, s->psg_tail, sizeof(s->psg_tail));
 
-   for (i = 0; i < MIXER_ROW * 2; i++)
+   for (i = 0; i < MIXER_CHANGE_ROW * 2; i++)
       mixer->psg[mixer->from / MIXER_DECIMATE * 2 + i] += change[i & 1]
          / (1 << 14) * mixer->psg_rows[mixer->from % MIXER_DECIMATE * 2][i];
    memcpy(s->psg_tail, mixer->psg, sizeof(s->psg_tail));
@@ -901,7 +949,7 @@ void mixer_skip(mixer_t *mixer)
       memcpy(mixer->adpcm, s->adpcm_tail, sizeof(s->adpcm_tail));
 
       k = mixer->from % MIXER_DECIMATE * 64;
-      for (i = 0; i < MIXER_ROW; i++)
+      for (i = 0; i < MIXER_CHANGE_ROW; i++)
          mixer->adpcm[mixer->from / MIXER_DECIMATE + i] += sum / (1 << 14)
             * mixer->adpcm_rows[k][i];
       memcpy(s->adpcm_tail, mixer->adpcm, sizeof(s->adpcm_tail));

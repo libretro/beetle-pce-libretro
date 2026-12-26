@@ -30,6 +30,10 @@
 #include "../mednafen.h"
 #include "../hw_video/huc6270/vdc.h"
 #include "../hw_video/huc6270/pixels.h"
+
+#if defined(PIXELS_SSE2) && !defined(WANT_32BPP)
+#define EMIT_EIGHT
+#endif
 #include "huc.h"
 #include "huc6280.h"
 #include "pcecd.h"
@@ -325,7 +329,24 @@ static void emit_pixels(bpp_t *out, const uint16_t *pixels, int32_t count,
 
    if (repeat == 1)
    {
-      for (i = 0; i < count - 3; i += 4)
+      i = 0;
+#ifdef EMIT_EIGHT
+#define EMIT_ONE(n) v = _mm_insert_epi16(v, clut[pixels[i + n]], n)
+      for (; i < count - 7; i += 8)
+      {
+         __m128i v = _mm_cvtsi32_si128(clut[pixels[i]]);
+         EMIT_ONE(1);
+         EMIT_ONE(2);
+         EMIT_ONE(3);
+         EMIT_ONE(4);
+         EMIT_ONE(5);
+         EMIT_ONE(6);
+         EMIT_ONE(7);
+         _mm_storeu_si128((__m128i*)(out + i), v);
+      }
+#undef EMIT_ONE
+#endif
+      for (; i < count - 3; i += 4)
       {
          const bpp_t a = clut[pixels[i]];
          const bpp_t b = clut[pixels[i + 1]];
@@ -356,9 +377,15 @@ static void emit_pixels(bpp_t *out, const uint16_t *pixels, int32_t count,
 static void emit_border(bpp_t *out, int32_t count)
 {
    const bpp_t pix = vce.color_table_cache[VDC_BORDER];
-   int32_t i;
+   int32_t i       = 0;
 
-   for (i = 0; i < count; i++)
+#ifdef EMIT_EIGHT
+   const __m128i v = _mm_set1_epi16((short)pix);
+
+   for (; i < count - 7; i += 8)
+      _mm_storeu_si128((__m128i*)(out + i), v);
+#endif
+   for (; i < count; i++)
       out[i] = pix;
 }
 

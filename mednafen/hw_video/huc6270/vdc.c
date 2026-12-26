@@ -974,6 +974,31 @@ static int32_t run_accesses(vdc_t *vdc, int32_t clocks)
    return chunk;
 }
 
+/* The same, for when no access waits and there is no transfer: then all that is
+ * left only counts */
+static void pass_accesses(vdc_t *vdc, int32_t clocks)
+{
+   int32_t left = clocks;
+
+   while (vdc->mystery_counter > 0 && left > 0)
+   {
+      const int32_t chunk   = (left < vdc->mystery_counter)
+         ? left : vdc->mystery_counter;
+
+      left                 -= chunk;
+      vdc->mystery_counter -= chunk;
+      if (!vdc->mystery_counter)
+      {
+         vdc->mystery_phase = !vdc->mystery_phase;
+         if (vdc->mystery_phase)
+            vdc->mystery_counter = 16;
+      }
+   }
+
+   vdc->sprite_cg_fetch_counter = (vdc->sprite_cg_fetch_counter > clocks)
+      ? vdc->sprite_cg_fetch_counter - clocks : 0;
+}
+
 unsigned VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch,
       VDC_Span *spans)
 {
@@ -986,11 +1011,17 @@ unsigned VDC_Run(vdc_t *vdc, int32_t clocks, uint16_t *scratch,
          ? clocks : vdc->HPhaseCounter;
 
       /* Between these there are only the phases of the line. */
-      if (vdc->mystery_counter > 0 || vdc->sprite_cg_fetch_counter > 0
-            || vdc->sat_dma_counter > 0 || vdc->DMARunning
+      if (vdc->sat_dma_counter > 0 || vdc->DMARunning
             || (vdc->DMAPending && vdc->burst_mode)
             || (vdc->NeedSATDMATest && vdc->VPhase != VPHASE_VDW))
          chunk = run_accesses(vdc, chunk);
+      else if (vdc->mystery_counter > 0 || vdc->sprite_cg_fetch_counter > 0)
+      {
+         if (vdc->pending_read || vdc->pending_write)
+            chunk = run_accesses(vdc, chunk);
+         else
+            pass_accesses(vdc, chunk);
+      }
 
       if (vdc->pixel_copy_count > 0)
       {

@@ -21,18 +21,19 @@
  * brings the sum down to the output rate.
  *
  * Nothing is ever at that rate, though. What comes in is put where it goes at
- * an eighth of it, as a filter would that takes off all that is above the
+ * a 16th of it, as a filter would that takes off all that is above the
  * audible range. For each part of a sample that something can come in at, there
  * is a row with what the filter makes of it. */
-#define MIXER_DECIMATE  8
-#define MIXER_ROW       10
+#define MIXER_DECIMATE  16
 
 /* For a change of the level, these add up to 1 << 14 */
+#define MIXER_CHANGE_ROW 16
 #define MIXER_PSG_ROWS   (MIXER_DECIMATE * 2)
 #define MIXER_ADPCM_ROWS (MIXER_DECIMATE * 64)
 
 /* For a single sample. There is one more, as it goes in between two. */
-#define MIXER_CDDA_SHIFT 11
+#define MIXER_SAMPLE_ROW 12
+#define MIXER_CDDA_SHIFT 12
 #define MIXER_CDDA_ROWS  ((MIXER_DECIMATE << 16) >> MIXER_CDDA_SHIFT)
 
 /* Only for the functions below */
@@ -47,9 +48,9 @@ typedef struct
    int adpcm_live;
    int cdda_live;
 
-   int32_t psg_rows[MIXER_PSG_ROWS][MIXER_ROW * 2];      /* All twice */
-   int16_t (*adpcm_rows)[MIXER_ROW];
-   float (*cdda_rows)[MIXER_ROW];
+   int32_t psg_rows[MIXER_PSG_ROWS][MIXER_CHANGE_ROW * 2]; /* All twice */
+   int16_t (*adpcm_rows)[MIXER_CHANGE_ROW];
+   float (*cdda_rows)[MIXER_SAMPLE_ROW];
 } mixer_t;
 
 /* Changes the level of the PSG, at a time in half samples. The changes have to
@@ -65,7 +66,7 @@ static INLINE void mixer_change_psg(mixer_t *mixer, uint32_t time,
    const __m128i change = _mm_and_si128(_mm_set_epi32(right, left, right,
             left), _mm_set1_epi32(0xFFFF));
 
-   for (i = 0; i < MIXER_ROW * 2; i += 4)
+   for (i = 0; i < MIXER_CHANGE_ROW * 2; i += 4)
       _mm_storeu_si128((__m128i*)(out + i), _mm_add_epi32(
                _mm_loadu_si128((const __m128i*)(out + i)), _mm_madd_epi16(
                   _mm_loadu_si128((const __m128i*)(row + i)), change)));
@@ -73,11 +74,11 @@ static INLINE void mixer_change_psg(mixer_t *mixer, uint32_t time,
    const int32x4_t change = vsetq_lane_s32(right, vsetq_lane_s32(right,
             vdupq_n_s32(left), 1), 3);
 
-   for (i = 0; i < MIXER_ROW * 2; i += 4)
+   for (i = 0; i < MIXER_CHANGE_ROW * 2; i += 4)
       vst1q_s32(out + i, vmlaq_s32(vld1q_s32(out + i), vld1q_s32(row + i),
                change));
 #else
-   for (i = 0; i < MIXER_ROW * 2; i += 2)
+   for (i = 0; i < MIXER_CHANGE_ROW * 2; i += 2)
    {
       out[i]     += row[i] * left;
       out[i + 1] += row[i] * right;
@@ -95,7 +96,7 @@ static INLINE void mixer_change_adpcm(mixer_t *mixer, uint32_t time,
    int32_t *out       = mixer->adpcm + at / MIXER_ADPCM_ROWS;
    unsigned i;
 
-   for (i = 0; i < MIXER_ROW; i++)
+   for (i = 0; i < MIXER_CHANGE_ROW; i++)
       out[i]         += row[i] * change;
    mixer->adpcm_live  = 1;
 }
@@ -116,10 +117,10 @@ static INLINE void mixer_add_cdda(mixer_t *mixer, uint32_t time, int32_t left,
    const __m128 sample = _mm_cvtepi32_ps(_mm_set_epi32(right, left, right,
             left));
 
-   for (i = 0; i < 8; i += 4)
+   for (i = 0; i < MIXER_SAMPLE_ROW; i += 4)
    {
       const __m128 a   = _mm_loadu_ps(row + i);
-      const __m128 b   = _mm_loadu_ps(row + MIXER_ROW + i);
+      const __m128 b   = _mm_loadu_ps(row + MIXER_SAMPLE_ROW + i);
       const __m128 c   = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), n));
 
       _mm_storeu_ps(out + i * 2, _mm_add_ps(_mm_loadu_ps(out + i * 2),
@@ -131,10 +132,10 @@ static INLINE void mixer_add_cdda(mixer_t *mixer, uint32_t time, int32_t left,
    const float32x2_t sample = vcvt_f32_s32(vset_lane_s32(right,
             vdup_n_s32(left), 1));
 
-   for (i = 0; i < 8; i += 4)
+   for (i = 0; i < MIXER_SAMPLE_ROW; i += 4)
    {
       const float32x4_t a = vld1q_f32(row + i);
-      const float32x4_t b = vld1q_f32(row + MIXER_ROW + i);
+      const float32x4_t b = vld1q_f32(row + MIXER_SAMPLE_ROW + i);
       const float32x4_t c = vmlaq_n_f32(a, vsubq_f32(b, a), next);
       float32x4x2_t o     = vld2q_f32(out + i * 2);
 
@@ -143,14 +144,13 @@ static INLINE void mixer_add_cdda(mixer_t *mixer, uint32_t time, int32_t left,
       vst2q_f32(out + i * 2, o);
    }
 #else
-   i = 0;
-#endif
-   for (; i < MIXER_ROW; i++)
+   for (i = 0; i < MIXER_SAMPLE_ROW; i++)
    {
-      const float c   = row[i] + (row[MIXER_ROW + i] - row[i]) * next;
+      const float c   = row[i] + (row[MIXER_SAMPLE_ROW + i] - row[i]) * next;
       out[i * 2]     += c * (float)left;
       out[i * 2 + 1] += c * (float)right;
    }
+#endif
    mixer->cdda_live   = 1;
 }
 
