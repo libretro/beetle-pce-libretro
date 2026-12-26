@@ -2112,6 +2112,16 @@ leave:
    cpu->P              = PACK_P();
 }
 
+/* At least one */
+int32_t HuC6280_CyclesFor(int32_t clocks)
+{
+   const int32_t time = clocks * (int32_t)HuCPU.overclock_rate
+      - (int32_t)HuCPU.timestamp_frac;
+   const int32_t cost = HuCPU.cycle_cost;
+
+   return (time > cost) ? (time + cost - 1) / cost : 1;
+}
+
 void HuC6280_StealCycles(int count)
 {
    if (MDFN_LIKELY(HuCPU.overclock_rate == 1))

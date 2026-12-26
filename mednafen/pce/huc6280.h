@@ -83,6 +83,9 @@ void HuC6280_Power(void);
 void HuC6280_Run(void);
 
 void HuC6280_StealCycles(int count);
+
+/* How many of these it takes until that many clocks have gone by */
+int32_t HuC6280_CyclesFor(int32_t clocks);
 void HuC6280_SetEvent(int32_t cycles);
 void HuC6280_SetOverclock(uint32_t rate);
 void HuC6280_SyncAndResetTimestamp(uint32_t ts_base);

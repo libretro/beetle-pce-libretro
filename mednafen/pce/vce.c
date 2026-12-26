@@ -224,27 +224,27 @@ static int32_t calc_next_irq(void)
 }
 
 /* An access can go through at any change in the VDCs, so these all count while
- * the CPU waits for one. */
+ * the CPU waits for one. It goes on with the first cycle after that. */
 int VCE_WaitState(void)
 {
-   int ret                   = 1;
-   const int32_t next_event  = calc_next_event();
-   const int32_t time_behind = HuCPU.timestamp - vce.last_ts;
-   int32_t steal             = next_event;
+   int ret            = 1;
+   const int32_t next = calc_next_event()
+      - (int32_t)(HuCPU.timestamp - vce.last_ts);
+   int32_t cycles     = HuC6280_CyclesFor(next);
 
-   if (steal > WAIT_LIMIT - vce.ws_counter)
+   if (cycles > WAIT_LIMIT - vce.ws_counter)
    {
-      steal = WAIT_LIMIT - vce.ws_counter;
-      ret   = 0;
+      cycles = WAIT_LIMIT - vce.ws_counter;
+      ret    = 0;
    }
 
-   if (steal > 0)
+   if (cycles > 0)
    {
-      HuC6280_SetEvent(next_event - time_behind);
+      HuC6280_SetEvent(next);
       vce.waiting     = true;
-      HuC6280_StealCycles(steal);
+      HuC6280_StealCycles(cycles);
       vce.waiting     = false;
-      vce.ws_counter += steal;
+      vce.ws_counter += cycles;
    }
 
    return ret;
