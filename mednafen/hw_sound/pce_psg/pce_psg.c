@@ -101,14 +101,15 @@ void PSG_SetVolume(double volume)
       if (vl == 0x1F)
          scale = 0;
 
-      psg.dbtable_volonly[vl] = (int32_t)(scale * 65536);
+      psg.dbtable_volonly[vl] = (int32_t)(scale * 65536 + 0.5);
 
       for (samp = 0; samp < 32; samp++)
       {
          const int eff_samp = samp * 2
             - ((psg.revision == PSG_HUC6280) ? 0 : 0x1F);
 
-         psg.dbtable[vl][samp] = (int32_t)(scale * eff_samp * 128);
+         psg.dbtable[vl][samp] = (int32_t)floor(scale * eff_samp * 128
+               + 0.5);
       }
    }
 }
@@ -148,8 +149,8 @@ static void put_output(int32_t timestamp, channel_t *ch)
          {
             const int32_t accum = ch->samp_accum - psg.accum_bias;
             put(timestamp, ch,
-                  (psg.dbtable_volonly[ch->vl[0]] * accum) >> (8 + 5),
-                  (psg.dbtable_volonly[ch->vl[1]] * accum) >> (8 + 5));
+                  (psg.dbtable_volonly[ch->vl[0]] * accum + (1 << 12)) >> 13,
+                  (psg.dbtable_volonly[ch->vl[1]] * accum + (1 << 12)) >> 13);
          }
          break;
 

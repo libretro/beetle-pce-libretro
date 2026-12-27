@@ -715,13 +715,13 @@ static void mac_group(const float *l, const float *r, const uint32_t *pos,
 #endif
 }
 
-/* Takes off the bias, and what the values have more than 16 bits */
+/* Takes off the bias, and rounds away what the values have more than 16 bits */
 static INLINE int16_t finish_sample(int64_t *bias, int64_t bias_mult,
       int32_t v)
 {
    *bias += (((int64_t)v * 65536 - *bias) * bias_mult) >> 16;
    v      = (int32_t)(v - (*bias >> 16));
-   v      = (v + ((v >> 31) & 255)) >> 8;
+   v      = (v + 128) >> 8;
    if (v < -32768)
       v = -32768;
    else if (v > 32767)

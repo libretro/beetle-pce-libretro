@@ -778,7 +778,7 @@ static void ADPCM_Play(uint64_t t)
    pcm               = (int32_t)((uint32_t)pcm & ADPCMMask) - 2048;
    ADPCM.PlayNibble ^= 4;
 
-   pcm               = (pcm * ADPCMTotalVolume) >> 12;
+   pcm               = (pcm * ADPCMTotalVolume + (1 << 11)) >> 12;
    delta             = pcm - ADPCM.last_pcm;
 
    if (delta)
