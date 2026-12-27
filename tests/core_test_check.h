@@ -1830,6 +1830,8 @@ static int boot_results(const uint8_t *bin)
       && !ram[0x42] && !memcmp(cd + 0x4000, data + 5 * 2048, 5 * 2048)
       && !ram[0x43] && !ram[0x44]
       && !memcmp(cd + 0x8000, data + 10 * 2048, 2048)
+      && ram[0x56] == 1 && !ram[0x57] && !ram[0x58]
+      && !memcmp(cd + 0xa000, data + 10 * 2048, 2048)
       && ram[0x45] == 0x99                       /* 99 as BCD */
       && ram[0x46] == 0x06 && ram[0x47] == 0x26  /* 0x1234 * 0x5678 */
       && ram[0x48] == 0x00 && ram[0x49] == 0x60

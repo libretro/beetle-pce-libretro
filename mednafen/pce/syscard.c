@@ -96,6 +96,12 @@
 #define CD_BUFFER   0x2256
 #define REC_BASE    0x2274
 #define SOFT_RESET  0x2284
+#define LOAD_FROM   0x224D      /* The record, high byte first */
+#define LOAD_COUNT  0x2250
+#define LOAD_BUS    0x227A
+#define LOAD_POS    0x22C1
+#define LOAD_STEP   0x22C2
+#define LOAD_TO     0x22C3
 #define PLAY_AGAIN  0x22A5
 #define PLAY_LENGTH 0x22A6
 #define PLAY_START  0x22A8
@@ -1235,6 +1241,118 @@ static int start_cplay(void)
    send_read(job);
    job->to       = TO_ADPCM;
    return 100;
+}
+
+/* Two that no manual has: data from the disc for ADPCM, while the program goes
+ * on. It calls the second one again and again, which does what can be done
+ * right away. All that this goes by is in RAM. */
+
+enum { LOAD_IDLE, LOAD_SELECT, LOAD_COMMAND, LOAD_READY, LOAD_DATA };
+
+/* AX: how many records, BX: where to, CX and DL: the first one */
+static void start_load(void)
+{
+   const uint32_t record = base_record(0)
+      + ((rd(CL) << 16) | (rd(CH) << 8) | rd(DL));
+
+   wr(CL, (uint8_t)(record >> 16));
+   wr(CH, (uint8_t)(record >> 8));
+   wr(DL, (uint8_t)record);
+   wr(LOAD_FROM, (uint8_t)(record >> 16));
+   wr(LOAD_FROM + 1, (uint8_t)(record >> 8));
+   wr(LOAD_FROM + 2, (uint8_t)record);
+   wr(LOAD_COUNT, rd(AL));
+   wr16(LOAD_TO, rd16(BL));
+   wr(LOAD_POS, 0);
+   wr(LOAD_STEP, LOAD_SELECT);
+   ret_a(LOAD_SELECT);
+   set_carry(0);
+}
+
+/* A is 0 while there is nothing to do. The carry comes with the end, and then
+ * A has what the drive said about it. */
+static void go_on_with_load(void)
+{
+   unsigned wait;
+   uint8_t bus;
+   const uint8_t pos = rd(LOAD_POS);
+
+   set_carry(0);
+   HuCPU.X = 0;
+   HuCPU.Y = 0;
+
+   switch (rd(LOAD_STEP))
+   {
+      case LOAD_SELECT:
+         /* It never gets any further if the drive is still busy. */
+         if (in(0x1800) & BUS_BSY)
+            out(0x1801, 0x81);
+         else
+         {
+            select_drive();
+            wr(LOAD_STEP, LOAD_COMMAND);
+         }
+         ret_a(rd(LOAD_STEP));
+         return;
+
+      case LOAD_COMMAND:
+         bus = in(0x1800) & (BUS_PHASE | BUS_REQ);
+         wr(LOAD_BUS, bus);
+
+         switch (bus)
+         {
+            case PHASE_CMD | BUS_REQ:
+               out(0x1801, (pos == 0) ? 0x08 : (pos < 5)
+                     ? rd(LOAD_FROM + pos - 1) : 0x00);
+               ack_byte();
+               wr(LOAD_POS, pos + 1);
+               HuCPU.X = pos;
+               ret_a(BUS_BSY);
+               return;
+
+            case PHASE_DATA | BUS_REQ:
+               wr(LOAD_STEP, LOAD_READY);
+               ret_a(LOAD_READY);
+               return;
+
+            case PHASE_STAT | BUS_REQ:
+               wr(LOAD_STEP, LOAD_DATA);
+               ret_a(LOAD_DATA);
+               return;
+         }
+         ret_a(bus);
+         return;
+
+      case LOAD_READY:
+         adpcm_set_write(rd16(LOAD_TO));
+         out(0x180B, 0x02);
+         wr(LOAD_STEP, LOAD_DATA);
+         ret_a(LOAD_DATA);
+         return;
+
+      case LOAD_DATA:
+         bus = in(0x1800) & (BUS_PHASE | BUS_REQ);
+         wr(LOAD_BUS, bus);
+         ret_a(bus);
+
+         if (bus == (PHASE_STAT | BUS_REQ))
+         {
+            const uint8_t status = in(0x1801);
+
+            out(0x180B, 0x00);
+            ack_byte();
+            for (wait = 0; wait < 64 && clear_bus(); wait++)
+               pass(20);
+            wr(LOAD_BUS, 0);
+            wr(LOAD_BUS + 1, status);
+            wr(LOAD_STEP, LOAD_IDLE);
+            ret_a(status);
+            set_carry(1);
+         }
+         return;
+   }
+
+   ret_a(0);
 }
 
 /* All of a program that the first record of the disc tells about */
@@ -2470,6 +2588,7 @@ static int call(unsigned fn)
    switch (fn)
    {
       case 0: /* CD_BOOT */
+      case 81: /* This is where a card has it. */
          HuCPU.PC = ROM_BOOT;
          return 4;
 
@@ -2629,6 +2748,14 @@ static int call(unsigned fn)
          run_colors();
          ret_a(0);
          return 11;
+
+      case 77:
+         start_load();
+         return 150;
+
+      case 78:
+         go_on_with_load();
+         return 55;
    }
 
    return 4;

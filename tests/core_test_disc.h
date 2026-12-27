@@ -831,6 +831,12 @@ static uint8_t *write_boot_disc(void)
    boot_call(0xe060, 0x2a2088eaUL, 0x01000000UL, 0x52);
    boot_call(0xe060, 0x2a40849fUL, 0, 0x53);
    boot_draw();
+   boot_call(0xe0e7, 0x20000001UL, 0x000a0000UL, 0x56);   /* Data for ADPCM */
+   loop = pc;
+   op3(0x20, 0xe0ea);                              /* Until it is there */
+   branch_back(0x90, loop);
+   op2(0x85, 0x57);
+   boot_call(0xe036, 0x00850800UL, 0x02002000UL, 0x58);   /* AD_READ */
    boot_play();
    boot_set(0x4f, 0x5a);
    loop = pc;
