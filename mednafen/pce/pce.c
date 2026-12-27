@@ -205,7 +205,8 @@ static void SetResampler(void)
 {
    resamp_quality = setting_pce_resamp_quality;
 
-   if (!mixer_set_rate(mixer, PCE_MASTER_CLOCK / 12, PCE_SOUND_RATE,
+   if (!mixer_set_rate(mixer, PCE_MASTER_CLOCK / 12,
+            setting_pce_sound_resample ? PCE_SOUND_RATE_OTHER : 0,
             resamp_quality))
       log_cb(RETRO_LOG_ERROR, "Out of memory for sound.\n");
 }
@@ -674,7 +675,8 @@ void PCE_Power(void)
 
 void SettingsChanged(void)
 {
-   if (resamp_quality != setting_pce_resamp_quality)
+   if (     setting_pce_sound_resample
+         && resamp_quality != setting_pce_resamp_quality)
       SetResampler();
 
    if (PCE_IsCD)

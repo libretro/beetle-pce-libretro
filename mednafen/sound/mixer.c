@@ -85,6 +85,8 @@ typedef struct
    int32_t  adpcm_level;
    int      adpcm_rests;         /* It stays as it is */
 
+   int       native;             /* Without one: the lower rate comes out */
+
    /* Resampler */
    float    *taps;               /* A row for each phase, aligned */
    uint32_t *step;               /* Input samples to go forward on a phase */
@@ -421,6 +423,17 @@ static void settle(state_t *s)
    s->pub.from = 0;
 }
 
+static void start_output(state_t *s, double rate)
+{
+   s->bias_mult  = (int64_t)(65536 * FLUSH_CORNER / rate);
+   s->phase      = 0;
+   s->pos        = 0;
+   s->fill       = 0;
+   s->ch[0].bias = 0;
+   s->ch[1].bias = 0;
+   settle(s);
+}
+
 /* Zero for denormals, and for what could lead to one */
 static float flush_small(float v)
 {
@@ -463,6 +476,19 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
    double *proto    = NULL;
    state_t *s       = (state_t*)mixer;
 
+   if (!output_rate)
+   {
+      free_resampler(s);
+      s->native = 1;
+      s->ch[0].history = (float*)calloc(2 * LOW_BLOCK, sizeof(float));
+      if (!s->ch[0].history)
+         return 0;
+      s->ch[1].history = s->ch[0].history + LOW_BLOCK;
+      start_output(s, input_rate / MIXER_DECIMATE);
+      return 1;
+   }
+
+   s->native   = 0;
    if (quality < 0 || quality > 5)
       quality = 3;
    obw         = table[quality].obw;
@@ -547,13 +573,7 @@ int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
    }
    free(proto);
 
-   s->bias_mult  = (int64_t)(65536 * FLUSH_CORNER / output_rate);
-   s->phase      = 0;
-   s->pos        = 0;
-   s->fill       = 0;
-   s->ch[0].bias = 0;
-   s->ch[1].bias = 0;
-   settle(s);
+   start_output(s, output_rate);
    return 1;
 }
 
@@ -695,15 +715,39 @@ static void mac_group(const float *l, const float *r, const uint32_t *pos,
 #endif
 }
 
-/* With the bias already taken off */
-static INLINE int16_t finish_sample(int32_t v)
+/* Takes off the bias, and what the values have more than 16 bits */
+static INLINE int16_t finish_sample(int64_t *bias, int64_t bias_mult,
+      int32_t v)
 {
-   v = (v + ((v >> 31) & 255)) >> 8;
+   *bias += (((int64_t)v * 65536 - *bias) * bias_mult) >> 16;
+   v      = (int32_t)(v - (*bias >> 16));
+   v      = (v + ((v >> 31) & 255)) >> 8;
    if (v < -32768)
       v = -32768;
    else if (v > 32767)
       v = 32767;
    return (int16_t)v;
+}
+
+/* Puts out all of the history as it is */
+static size_t put_native(state_t *s, int16_t *out, size_t max)
+{
+   unsigned ch, i;
+   const unsigned count = (s->fill < max) ? s->fill : (unsigned)max;
+
+   for (ch = 0; ch < 2; ch++)
+   {
+      const float *in = s->ch[ch].history;
+      int64_t bias    = s->ch[ch].bias;
+
+      for (i = 0; i < count; i++)
+         out[i * 2 + ch] = finish_sample(&bias, s->bias_mult,
+               (int32_t)in[i]);
+      s->ch[ch].bias  = bias;
+   }
+
+   s->fill = 0;
+   return count;
 }
 
 /* Puts out what the history is good for: in groups of four, and what is left
@@ -753,14 +797,8 @@ static size_t resample(state_t *s, int last, int16_t *out, size_t max)
 
       for (i = 0; i < n; i++, done++)
       {
-         bias_left        += (((int64_t)left[i] * 65536 - bias_left)
-               * bias_mult) >> 16;
-         bias_right       += (((int64_t)right[i] * 65536 - bias_right)
-               * bias_mult) >> 16;
-         out[done * 2]     = finish_sample((int32_t)(left[i]
-                  - (bias_left >> 16)));
-         out[done * 2 + 1] = finish_sample((int32_t)(right[i]
-                  - (bias_right >> 16)));
+         out[done * 2]     = finish_sample(&bias_left, bias_mult, left[i]);
+         out[done * 2 + 1] = finish_sample(&bias_right, bias_mult, right[i]);
       }
       s->phase = phase;
       s->pos   = pos;
@@ -918,7 +956,7 @@ size_t mixer_run(mixer_t *mixer, unsigned count, int16_t *out, size_t max)
    size_t done = 0;
    state_t *s  = (state_t*)mixer;
 
-   if (!s->taps)
+   if (!s->ch[0].history)
    {
       mixer_skip(mixer, count);
       return 0;
@@ -940,9 +978,17 @@ size_t mixer_run(mixer_t *mixer, unsigned count, int16_t *out, size_t max)
    for (pos = 0; pos < low; pos += i)
    {
       i      = low - pos < LOW_BLOCK ? low - pos : LOW_BLOCK;
-      drop_used(s);
-      filter_block(s, AHEAD + pos, i);
-      done  += resample(s, pos + i == low, out + done * 2, max - done);
+      if (s->native)
+      {
+         filter_block(s, AHEAD + pos, i);
+         done += put_native(s, out + done * 2, max - done);
+      }
+      else
+      {
+         drop_used(s);
+         filter_block(s, AHEAD + pos, i);
+         done += resample(s, pos + i == low, out + done * 2, max - done);
+      }
    }
 
    next_frame(mixer->psg, s->psg_tail, low, 2 * sizeof(int32_t));

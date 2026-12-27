@@ -32,20 +32,36 @@ static int session(hashes_t *out, const char *path, const char *ext,
  * rounding of the sample clock from what was emitted before. */
 static int check_pacing(void)
 {
-   unsigned i;
-   int ok        = 1;
-   size_t before = 0;
-   if (!start("rom.pce", rom, ROM_SIZE, "pce"))
-      return 0;
-   for (i = 1; i <= 300; i++)
+   unsigned i, pass;
+   int ok = 1;
+
+   /* As it is mixed, and resampled */
+   for (pass = 0; pass < 2; pass++)
    {
-      core.run();
-      ok     = ok && video_calls == i;
-      ok     = ok && (i < 3 || (audio_frames - before > 650
-               && audio_frames - before < 820));
-      before = audio_frames;
+      size_t before        = 0;
+      const double rate    = pass ? 44100 : 21477272.727273 / 384;
+
+      opt_key[opt_count]   = "pce_sound_rate";
+      opt_val[opt_count++] = pass ? "44100" : "native";
+      ok                   = ok && start("rom.pce", rom, ROM_SIZE, "pce");
+      opt_count--;
+      if (!ok)
+         return 0;
+      for (i = 1; i <= 300; i++)
+      {
+         core.run();
+         ok     = ok && video_calls == i;
+         ok     = ok && (i < 3 || (audio_frames - before > rate / 68
+                  && audio_frames - before < rate / 54));
+         before = audio_frames;
+      }
+      /* A frame has 263 lines, or else 262. */
+      ok        = ok && audio_rate > rate - 0.01
+         && audio_rate < rate + 0.01
+         && audio_frames > 299 * rate * 1365 * 262 / 21477272.727273
+         && audio_frames < 301 * rate * 1365 * 263 / 21477272.727273;
+      stop();
    }
-   stop();
    return ok;
 }
 
@@ -219,7 +235,7 @@ static int check_run_ahead(const char *path, const char *ext)
    input_mask   = 0x1ff & ~(1u << RETRO_DEVICE_ID_JOYPAD_Y);
    for (pass = 0; pass < 2; pass++)
    {
-      sound[pass] = (int16_t*)calloc(2 * FRAMES + 4, 900 * 4);
+      sound[pass] = (int16_t*)calloc(2 * FRAMES + 4, 1100 * 4);
       if (!start(path, is_rom ? rom : NULL, is_rom ? ROM_SIZE : 0, ext))
          return 0;
       record      = sound[pass];
@@ -495,7 +511,7 @@ static int check_tone(void)
 
    if (!start("tiny.pce", tiny, BANK, "pce"))
       return 0;
-   record = (int16_t*)calloc(3 * FRAMES, 900 * 4);
+   record = (int16_t*)calloc(3 * FRAMES, 1100 * 4);
    for (j = 0; j < FRAMES; j++)
       core.run();
    first  = audio_frames / 2;
@@ -517,7 +533,7 @@ static int check_tone(void)
       ok          = ok && abs(record[i * 2]) <= 1
          && abs(record[i * 2 + 1]) <= 1;
    ok = ok && peak > 1000 && abs((int)(crossings
-            - (last - first) * (3579545.0 / (254 * 32)) / 44100)) <= 2;
+            - (last - first) * (3579545.0 / (254 * 32)) / audio_rate)) <= 2;
 
    free(record);
    record = NULL;
@@ -1870,7 +1886,7 @@ static int check_built_in_card(void)
          break;
       size = core.serialize_size();
       buf  = (uint8_t*)malloc(size);
-      record = (int16_t*)calloc(FRAMES, 900 * 4);
+      record = (int16_t*)calloc(FRAMES, 1100 * 4);
       for (i = 0; i < FRAMES; i++)
       {
          if (i == FRAMES - HEARD)
@@ -1975,7 +1991,7 @@ static int check_cd_player(void)
       return 0;
    size       = core.serialize_size();
    buf        = (uint8_t*)malloc(size);
-   record     = (int16_t*)calloc(FRAMES, 900 * 4);
+   record     = (int16_t*)calloc(FRAMES, 1100 * 4);
    for (i = 0; i < FRAMES; i++)
    {
       const unsigned frame = presses[next].frame;

@@ -17,13 +17,14 @@
 #include <arm_neon.h>
 #endif
 
-/* Mixes the PSG, ADPCM and CD audio at a twelfth of the master clock, and
- * brings the sum down to the output rate.
+/* Mixes the PSG, ADPCM and CD audio at a twelfth of the master clock.
  *
  * Nothing is ever at that rate, though. What comes in is put where it goes at
  * a 32nd of it, as a filter would that takes off all that is above the
  * audible range. For each part of a sample that something can come in at, there
- * is a row with what the filter makes of it. */
+ * is a row with what the filter makes of it.
+ *
+ * That rate is what comes out, unless another one is asked for. */
 #define MIXER_DECIMATE  32
 
 /* For a change of the level, these add up to 1 << 14 */
@@ -267,7 +268,9 @@ mixer_t *mixer_new(int with_cd);
 
 void mixer_free(mixer_t *mixer);
 
-/* Quality goes from 0 to 5. Starts from silence. Returns 0 if out of memory. */
+/* With an output rate of 0, that is a 32nd of the input rate, and nothing is
+ * resampled. Else the quality of that goes from 0 to 5. Starts from silence.
+ * Returns 0 if out of memory. */
 int mixer_set_rate(mixer_t *mixer, double input_rate, double output_rate,
       int quality);
 

@@ -276,10 +276,24 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "HuC6280A"
    },
    {
+      "pce_sound_rate",
+      "Sound Output Rate (Restart Required)",
+      NULL,
+      "'Native' gives the frontend the sound as it is mixed, at 55930 Hz, and leaves it to the frontend to resample it. With '44100 Hz', the core resamples it first.",
+      NULL,
+      "audio",
+      {
+         { "native", "Native" },
+         { "44100",  "44100 Hz" },
+         { NULL, NULL},
+      },
+      "native"
+   },
+   {
       "pce_resamp_quality",
       "Owl Resampler Quality",
       NULL,
-      "Higher values give better signal-to-noise ratio and preservation of higher frequencies but increase the computation cost and may cause higher latency and clipping if the volume is set too high.",
+      "Only for a 'Sound Output Rate' of 44100 Hz. Higher values give better signal-to-noise ratio and preservation of higher frequencies but increase the computation cost and may cause higher latency and clipping if the volume is set too high.",
       NULL,
       "audio",
       {

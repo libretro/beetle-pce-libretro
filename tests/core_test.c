@@ -55,6 +55,7 @@ typedef struct
    bool (*load_game)(const struct retro_game_info*);
    void (*unload_game)(void);
    void (*run)(void);
+   void (*get_system_av_info)(struct retro_system_av_info*);
    void (*reset)(void);
    size_t (*serialize_size)(void);
    bool (*serialize)(void*, size_t);
@@ -102,6 +103,7 @@ static unsigned mixed_lines;          /* more than one color */
 static int look_down;                 /* Take a pixel of each line */
 static uint16_t column[256];
 static size_t audio_frames;
+static double audio_rate;            /* What the core says it is */
 static char sys_dir[512];
 static uint8_t rom[ROM_SIZE];
 static struct retro_memory_descriptor map_descs[8];
@@ -846,6 +848,7 @@ static void open_core(const char *path)
    SYM(load_game);
    SYM(unload_game);
    SYM(run);
+   SYM(get_system_av_info);
    SYM(reset);
    SYM(serialize_size);
    SYM(serialize);
@@ -862,6 +865,7 @@ static int start(const char *path, const uint8_t *data, size_t size,
 {
    unsigned i;
    struct retro_game_info info;
+   struct retro_system_av_info av;
 
    memset(&hashes, 0, sizeof(hashes));
    memset(&info, 0, sizeof(info));
@@ -895,6 +899,8 @@ static int start(const char *path, const uint8_t *data, size_t size,
       core.deinit();
       return 0;
    }
+   core.get_system_av_info(&av);
+   audio_rate = av.timing.sample_rate;
    for (i = early_port >= 0 ? 5 : 0; i < 5; i++)
       core.set_controller_port_device(i,
             i == 1 ? RETRO_DEVICE_MOUSE : RETRO_DEVICE_JOYPAD);

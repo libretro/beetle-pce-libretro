@@ -30,6 +30,7 @@ int setting_pce_adpcmvolume = 100;
 int setting_pce_cdpsgvolume = 100;
 int setting_pce_adpcmextraprec = 0;
 int setting_pce_resamp_quality = 3;
+int setting_pce_sound_resample = 0;
 int setting_pce_multitap = 1;
 int setting_pce_scaling = 0;
 uint32_t setting_pce_cdspeed = 1;

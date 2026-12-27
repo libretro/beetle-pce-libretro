@@ -9,7 +9,12 @@
 #include "huc6280.h"
 
 #define PCE_MASTER_CLOCK	21477272.727273
-#define PCE_SOUND_RATE		44100
+
+/* The one of the mixer, and the one it can resample to */
+#define PCE_SOUND_RATE_NATIVE	(PCE_MASTER_CLOCK / 12 / 32)
+#define PCE_SOUND_RATE_OTHER	44100.0
+#define PCE_SOUND_RATE \
+   (setting_pce_sound_resample ? PCE_SOUND_RATE_OTHER : PCE_SOUND_RATE_NATIVE)
 
 extern uint8 BaseRAM[32768];
 

@@ -658,6 +658,8 @@ static void check_load_variables(void)
    unsigned i;
    int card = -1;
 
+   setting_pce_sound_resample = get_option_is("pce_sound_rate", "44100",
+         false);
    cdimagecache           = get_option_is("pce_cdimagecache", "enabled", false);
    setting_pce_arcadecard = get_option_is("pce_arcadecard", "enabled",
          setting_pce_arcadecard != 0);
@@ -1392,7 +1394,7 @@ void retro_deinit(void)
       log_cb(RETRO_LOG_DEBUG, "[%s]: Samples / Frame: %.5f\n",
             CORE_NAME, (double)audio_frames / video_frames);
       log_cb(RETRO_LOG_DEBUG, "[%s]: Estimated FPS: %.5f\n",
-            CORE_NAME, (double)video_frames * 44100 / audio_frames);
+            CORE_NAME, video_frames * PCE_SOUND_RATE / audio_frames);
    }
 
    supports_option_categories = false;
