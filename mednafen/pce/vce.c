@@ -384,6 +384,11 @@ static void emit_border(bpp_t *out, int32_t count)
 
    for (; i < count - 7; i += 8)
       _mm_storeu_si128((__m128i*)(out + i), v);
+#elif defined(PIXELS_NEON) && !defined(WANT_32BPP)
+   const uint16x8_t v = vdupq_n_u16(pix);
+
+   for (; i < count - 7; i += 8)
+      vst1q_u16(out + i, v);
 #endif
    for (; i < count; i++)
       out[i] = pix;
