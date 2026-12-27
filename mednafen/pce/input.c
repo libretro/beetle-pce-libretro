@@ -44,6 +44,7 @@ typedef struct
    uint16_t mouse_shifter;
    uint8_t pce_mouse_button;
    uint8_t mouse_index;         /* Only in the states */
+   uint8_t mouse_part[2];       /* Of a step for x and y, in 8ths */
 } mouse_t;
 
 typedef struct
@@ -107,6 +108,16 @@ void PCEINPUT_Power(void)
       power_port(&ports[i]);
 }
 
+/* It comes in 8ths of a step. What is not a whole one is kept for the next. */
+static int32_t add_motion(uint8_t *part, const uint8_t *data)
+{
+   const int32_t sum  = (int16_t)MDFN_de16lsb(data) + *part;
+   const int32_t rest = sum & 7;
+
+   *part = (uint8_t)rest;
+   return (sum - rest) / 8;
+}
+
 void INPUT_Frame(bool start_frame)
 {
    unsigned i;
@@ -125,8 +136,10 @@ void INPUT_Frame(bool start_frame)
          case PCEINPUT_MOUSE:
             if (start_frame)
             {
-               port->u.mouse.mouse_x         += (int16_t)MDFN_de16lsb(data);
-               port->u.mouse.mouse_y         += (int16_t)MDFN_de16lsb(data + 2);
+               port->u.mouse.mouse_x         += add_motion(
+                     &port->u.mouse.mouse_part[0], data);
+               port->u.mouse.mouse_y         += add_motion(
+                     &port->u.mouse.mouse_part[1], data + 2);
                port->u.mouse.pce_mouse_button = data[4];
             }
             break;
@@ -325,6 +338,7 @@ int INPUT_StateAction(StateMem *sm, int32_t timestamp, int load, int data_only)
       SFVARN(cur.u.mouse.mouse_y, "mouse_y"),
       SFVARN(cur.u.mouse.pce_mouse_button, "pce_mouse_button"),
       SFVARN(cur.u.mouse.mouse_index, "mouse_index"),
+      SFARRAYN(cur.u.mouse.mouse_part, 2, "mouse_part"),
       SFVARN(cur.u.mouse.mouse_shifter, "mouse_shifter"),
       SFEND
    };
@@ -358,7 +372,12 @@ int INPUT_StateAction(StateMem *sm, int32_t timestamp, int load, int data_only)
       /* Relative to now, as the clock need not stand where it did when the
        * state is loaded */
       if (cur.type == PCEINPUT_MOUSE)
+      {
          cur.u.mouse.mouse_last_meow -= timestamp;
+         /* Not in older ones */
+         if (load)
+            memset(cur.u.mouse.mouse_part, 0, sizeof(cur.u.mouse.mouse_part));
+      }
 
       ret &= MDFNSS_StateAction(sm, load, data_only, regs[cur.type], name,
             false);
@@ -367,7 +386,11 @@ int INPUT_StateAction(StateMem *sm, int32_t timestamp, int load, int data_only)
          continue;
 
       if (cur.type == PCEINPUT_MOUSE)
+      {
          cur.u.mouse.mouse_last_meow += timestamp;
+         cur.u.mouse.mouse_part[0]   &= 7;
+         cur.u.mouse.mouse_part[1]   &= 7;
+      }
       else if (cur.type == PCEINPUT_TSUSHINKB)
          cur.u.kb.TsuKBIndex %= 18;
 

@@ -1039,6 +1039,71 @@ static int check_port(unsigned device, unsigned moved, unsigned buttons)
    return ok;
 }
 
+/* A slow mouse gets as far as it should, if less than a step at a time, and
+ * also when a state is loaded in between */
+static int check_slow_mouse(void)
+{
+   static const uint8_t code[] = {
+      0xa9, 0xff, 0x53, 0x01,          /* lda #$ff, tam #$01 */
+      0xa9, 0xf8, 0x53, 0x02,          /* lda #$f8, tam #$02 */
+      0x64, 0x10, 0x64, 0x11,          /* stz $10, stz $11 */
+      0xa2, 0x00,                      /* ldx #0 */
+      0xa9, 0x03, 0x8d, 0x00, 0x10,    /* axis: lda #3, sta $1000 */
+      0xa9, 0x01, 0x8d, 0x00, 0x10,    /* lda #1, sta $1000 */
+      0xad, 0x00, 0x10,                /* lda $1000 */
+      0x0a, 0x0a, 0x0a, 0x0a,          /* asl, 4 times */
+      0x85, 0x12,                      /* sta $12 */
+      0xa9, 0x03, 0x8d, 0x00, 0x10,    /* lda #3, sta $1000 */
+      0xa9, 0x01, 0x8d, 0x00, 0x10,    /* lda #1, sta $1000 */
+      0xad, 0x00, 0x10,                /* lda $1000 */
+      0x29, 0x0f, 0x05, 0x12,          /* and #$0f, ora $12 */
+      0x18, 0x75, 0x10, 0x95, 0x10,    /* clc, adc $10,x, sta $10,x */
+      0xe8, 0xe0, 0x02, 0xd0, 0xd2,    /* inx, cpx #2, bne axis */
+      0xa2, 0x00, 0xa0, 0x08,          /* ldx #0, ldy #8 */
+      0xca, 0xd0, 0xfd,                /* wait: dex, bne wait */
+      0x88, 0xd0, 0xfa,                /* dey, bne wait */
+      0x80, 0xc4                       /* bra to the ldx before axis */
+   };
+   const uint8_t *ram;
+   unsigned i;
+   int ok;
+
+   tiny_begin();
+   memcpy(tiny + tiny_pos, code, sizeof(code));
+
+   early_port           = RETRO_DEVICE_MOUSE;
+   steady_mouse         = 1;
+   input_mask           = 0;
+   opt_key[opt_count]   = "pce_mouse_sensitivity";
+   opt_val[opt_count++] = "0.125";
+   ok                   = start("tiny.pce", tiny, BANK, "pce");
+   if (ok)
+   {
+      const size_t size = core.serialize_size();
+      uint8_t *state    = (uint8_t*)malloc(size);
+
+      for (i = 0; i < 80; i++)
+      {
+         core.run();
+         ok  = ok && state && core.serialize(state, size)
+            && core.unserialize(state, size);
+      }
+      free(state);
+
+      /* 5 to the right and 7 up in each frame, an 8th of that here. The port
+       * has it the other way round. The last may not have been read yet. */
+      ram = (const uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+      i   = 256 - ram[0x10];
+      ok  = ok && i >= 48 && i <= 50 && ram[0x11] >= 68 && ram[0x11] <= 70;
+      stop();
+   }
+   opt_count--;
+   early_port           = -1;
+   steady_mouse         = 0;
+   input_mask           = 0xffff;
+   return ok;
+}
+
 /* A state never outgrows what serialize_size() said, whatever is in use */
 static int check_state_size(void)
 {
@@ -2196,6 +2261,7 @@ static int run_checks(void)
    failed += report("bank switch of Street Fighter II", check_bank_switch(0));
    failed += report("mouse, plugged in before the game",
          check_port(RETRO_DEVICE_MOUSE, 0x0f, 0x0e));
+   failed += report("slow mouse", check_slow_mouse());
    failed += report("empty port",
          check_port(RETRO_DEVICE_NONE, 0x0f, 0x0f));
 

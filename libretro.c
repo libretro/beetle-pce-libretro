@@ -111,7 +111,7 @@ static int aspect_ratio;
 static uint8_t input_buf[MAX_PLAYERS][5];
 static unsigned input_type[MAX_PLAYERS];
 
-static float mouse_sensitivity = 1.0f;
+static int mouse_sensitivity = 8;       /* In 8ths, as all of its values are */
 static bool disable_softreset;
 static bool up_down_allowed;
 
@@ -761,7 +761,7 @@ static void check_variables(void)
    }
 
    if ((value = get_option("pce_mouse_sensitivity")))
-      mouse_sensitivity = (float)atof(value);
+      mouse_sensitivity = (int)(atof(value) * 8 + 0.5);
 
    disable_softreset = get_option_is("pce_disable_softreset", "enabled",
          disable_softreset);
@@ -922,11 +922,12 @@ static uint16_t read_pad(unsigned port)
    return ret;
 }
 
+/* In 8ths of a step */
 static int mouse_step(int moved)
 {
-   const float step = moved * mouse_sensitivity;
+   const int step = moved * mouse_sensitivity;
 
-   return (int)(step < 0.0f ? step - 0.5f : step + 0.5f);
+   return (step > 32767) ? 32767 : (step < -32768) ? -32768 : step;
 }
 
 static void read_mouse(unsigned port, uint8_t *out)
