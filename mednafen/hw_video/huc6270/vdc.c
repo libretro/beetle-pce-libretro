@@ -762,32 +762,34 @@ static void draw_sprites(vdc_t *vdc, uint16_t *target, int enabled)
       const uint16_t *pd = spr[i].pattern_data;
       const uint16_t attr = 0x100 | spr[i].palette_index
          | ((spr[i].flags & SPRF_PRIORITY) ? 0x200 : 0);
-      uint64_t rows[2];
-      uint8_t pix[16];
+      uint64_t left, right;
 
       if (pos <= -16 || pos >= end || !(pd[0] | pd[1] | pd[2] | pd[3]))
          continue;
 
       if (spr[i].flags & SPRF_HFLIP)
       {
-         rows[0] = PLANES_TO_ROW(plane_lut_flip,
+         left  = PLANES_TO_ROW(plane_lut_flip,
                pd[0] & 0xFF, pd[1] & 0xFF, pd[2] & 0xFF, pd[3] & 0xFF);
-         rows[1] = PLANES_TO_ROW(plane_lut_flip,
+         right = PLANES_TO_ROW(plane_lut_flip,
                pd[0] >> 8, pd[1] >> 8, pd[2] >> 8, pd[3] >> 8);
       }
       else
       {
-         rows[0] = PLANES_TO_ROW(plane_lut,
+         left  = PLANES_TO_ROW(plane_lut,
                pd[0] >> 8, pd[1] >> 8, pd[2] >> 8, pd[3] >> 8);
-         rows[1] = PLANES_TO_ROW(plane_lut,
+         right = PLANES_TO_ROW(plane_lut,
                pd[0] & 0xFF, pd[1] & 0xFF, pd[2] & 0xFF, pd[3] & 0xFF);
       }
-      memcpy(pix, rows, 16);
 
       if ((spr[i].flags & SPRF_SPRITE0) && (vdc->CR & 0x01))
       {
          const int32_t last = (pos + 16 > end) ? end - pos : 16;
          int32_t x;
+         uint8_t pix[16];
+
+         memcpy(pix, &left, 8);
+         memcpy(pix + 8, &right, 8);
 
          for (x = (pos < 0) ? -pos : 0; x < last; x++)
          {
@@ -799,7 +801,7 @@ static void draw_sprites(vdc_t *vdc, uint16_t *target, int enabled)
          }
       }
 
-      pixels_sprite(&sprites[pos], pix, attr);
+      pixels_sprite(&sprites[pos], left, right, attr);
    }
 
    if (enabled && lo < hi)

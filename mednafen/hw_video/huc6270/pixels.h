@@ -73,33 +73,45 @@ static INLINE void pixels_tile(uint16_t *out, const uint64_t *row,
 #endif
 }
 
-/* The pixels of a sprite that are not transparent, 16 of them */
-static INLINE void pixels_sprite(uint16_t *out, const uint8_t *pix,
+/* The pixels of a sprite that are not transparent. Each half has 8 of them, as
+ * they would be in memory, one byte for each. */
+static INLINE void pixels_sprite(uint16_t *out, uint64_t left, uint64_t right,
       uint16_t attr)
 {
 #if defined(PIXELS_SSE2)
+   /* Not by way of memory, as reading back what was just written in other sizes
+    * takes long. */
+#if defined(__x86_64__) || defined(_M_X64)
+#define PIXELS_HALF(half) _mm_cvtsi64_si128((int64_t)(half))
+#else
+#define PIXELS_HALF(half) \
+   _mm_unpacklo_epi32(_mm_cvtsi32_si128((int)(uint32_t)(half)), \
+         _mm_cvtsi32_si128((int)(uint32_t)((half) >> 32)))
+#endif
    const __m128i zero = _mm_setzero_si128();
    const __m128i set  = _mm_set1_epi16((short)attr);
-   const __m128i p    = PIXELS_LOAD(pix);
-   const __m128i a    = _mm_unpacklo_epi8(p, zero);
-   const __m128i b    = _mm_unpackhi_epi8(p, zero);
+   const __m128i a    = _mm_unpacklo_epi8(PIXELS_HALF(left), zero);
+   const __m128i b    = _mm_unpacklo_epi8(PIXELS_HALF(right), zero);
    const __m128i ma   = _mm_cmpeq_epi16(a, zero);
    const __m128i mb   = _mm_cmpeq_epi16(b, zero);
+#undef PIXELS_HALF
    PIXELS_STORE(out, PIXELS_SELECT(ma, PIXELS_LOAD(out),
             _mm_or_si128(a, set)));
    PIXELS_STORE(out + 8, PIXELS_SELECT(mb, PIXELS_LOAD(out + 8),
             _mm_or_si128(b, set)));
 #elif defined(PIXELS_NEON)
    const uint16x8_t set = vdupq_n_u16(attr);
-   const uint8x16_t p   = vld1q_u8(pix);
-   const uint16x8_t a   = vmovl_u8(vget_low_u8(p));
-   const uint16x8_t b   = vmovl_u8(vget_high_u8(p));
+   const uint16x8_t a   = vmovl_u8(vcreate_u8(left));
+   const uint16x8_t b   = vmovl_u8(vcreate_u8(right));
    vst1q_u16(out, vbslq_u16(vtstq_u16(a, a), vorrq_u16(a, set),
             vld1q_u16(out)));
    vst1q_u16(out + 8, vbslq_u16(vtstq_u16(b, b), vorrq_u16(b, set),
             vld1q_u16(out + 8)));
 #else
    unsigned i;
+   uint8_t pix[16];
+   memcpy(pix, &left, 8);
+   memcpy(pix + 8, &right, 8);
    for (i = 0; i < 16; i++)
       out[i] = pix[i] ? (uint16_t)(pix[i] | attr) : out[i];
 #endif
