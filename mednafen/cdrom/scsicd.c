@@ -655,10 +655,9 @@ static int cdda_next_sector(void)
    return 1;
 }
 
-static INLINE void cdda_oversample(int32_t *out, const int16_t *f, unsigned pos)
+static INLINE void cdda_oversample(int32_t *out, const int16_t *f,
+      const int16_t *l, const int16_t *r)
 {
-   const int16_t *l = cdda.OversampleBuffer[0] + pos;
-   const int16_t *r = cdda.OversampleBuffer[1] + pos;
 #if defined(SCSICD_SSE2)
    const __m128i f0 = _mm_loadu_si128((const __m128i*)f);
    const __m128i f1 = _mm_loadu_si128((const __m128i*)(f + 8));
@@ -706,6 +705,37 @@ static INLINE void cdda_oversample(int32_t *out, const int16_t *f, unsigned pos)
 #endif
 }
 
+/* With both filters, one after the other */
+static INLINE void cdda_oversample_both(int32_t *out, const int16_t *l,
+      const int16_t *r)
+{
+#if defined(SCSICD_SSE2)
+#define FILTER(n)  _mm_loadu_si128((const __m128i*)OversampleFilter[0] + (n))
+#define SUM(a, b, n) _mm_add_epi32(_mm_madd_epi16(a, FILTER(n)), \
+      _mm_madd_epi16(b, FILTER((n) + 1)))
+   const __m128i l0 = _mm_loadu_si128((const __m128i*)l);
+   const __m128i l1 = _mm_loadu_si128((const __m128i*)(l + 8));
+   const __m128i r0 = _mm_loadu_si128((const __m128i*)r);
+   const __m128i r1 = _mm_loadu_si128((const __m128i*)(r + 8));
+   const __m128i a  = SUM(l0, l1, 0);
+   const __m128i b  = SUM(r0, r1, 0);
+   const __m128i c  = SUM(l0, l1, 2);
+   const __m128i d  = SUM(r0, r1, 2);
+   const __m128i ab = _mm_add_epi32(_mm_unpacklo_epi32(a, b),
+         _mm_unpackhi_epi32(a, b));
+   const __m128i cd = _mm_add_epi32(_mm_unpacklo_epi32(c, d),
+         _mm_unpackhi_epi32(c, d));
+
+   _mm_storeu_si128((__m128i*)out, _mm_add_epi32(_mm_unpacklo_epi64(ab, cd),
+            _mm_unpackhi_epi64(ab, cd)));
+#undef SUM
+#undef FILTER
+#else
+   cdda_oversample(out, OversampleFilter[0], l, r);
+   cdda_oversample(out + 2, OversampleFilter[1], l, r);
+#endif
+}
+
 /* Not totally correct, but much better than nothing, and no known disc for the
  * PC Engine uses pre-emphasis. */
 static void cdda_deemphasis(int32_t *sample)
@@ -735,6 +765,88 @@ static void cdda_deemphasis(int32_t *sample)
  * is this much with the 20 bits here. */
 #define TIME_UNIT (12 << 4)
 
+/* Samples of the disc that are done at a time */
+#define CDDA_BLOCK 16
+
+static INLINE int32_t cdda_scale(int32_t sample, int32_t volume)
+{
+   return (int32_t)(((int64_t)sample * volume) >> 16);
+}
+
+/* Subchannels come with every sixth sample. */
+static INLINE void cdda_subchannel(uint32_t read_pos)
+{
+   if (!(read_pos % 6))
+   {
+      const int subindex = (int)(read_pos / 6) - 2;
+
+      StuffSubchannel((subindex >= 0) ? cd.SubPWBuf[subindex] : 0, subindex);
+   }
+}
+
+/* Data is not put out as audio, going by the last valid sub-Q */
+static INLINE bool cdda_audible(void)
+{
+   return !(cd.SubQBuf_Last[0] & 0x40) && cdda.PlayMode != PLAYMODE_SILENT;
+}
+
+/* Puts out both halves of so many samples of the disc, all from one sector, and
+ * without pre-emphasis. The times are those of the halves. */
+static void cdda_run_block(unsigned count, const uint32_t *times)
+{
+   /* What came before, and the new ones */
+   int16_t history[2][0x10 + CDDA_BLOCK];
+   int32_t out[4];
+   unsigned i, ch;
+   const unsigned at     = cdda.OversamplePos >> 1;
+   const int32_t volume  = cdda.volume;
+   const int16_t *from   = cdda.CDDASectorBuffer + cdda.CDDAReadPos * 2;
+
+   for (i = 0; i < count; i++)
+      cdda_subchannel(cdda.CDDAReadPos + i);
+
+   for (ch = 0; ch < 2; ch++)
+   {
+      int16_t *to    = history[ch] + 0xF;
+      int16_t *ring  = cdda.OversampleBuffer[ch];
+
+      memcpy(history[ch], ring + ((at + 1) & 0xF), 0x10 * sizeof(int16_t));
+
+      if (cdda_audible())
+      {
+         for (i = 0; i < count; i++)
+            to[i]    = from[i * 2 + ch];
+         cdda.sr[ch] = to[count - 1];
+      }
+      else
+         for (i = 0; i < count; i++)
+            to[i]    = cdda.sr[ch];
+
+      for (i = 0; i < count; i++)
+      {
+         const unsigned place = (at + i) & 0xF;
+         ring[place]          = to[i];
+         ring[place + 0x10]   = to[i];
+      }
+   }
+
+   for (i = 0; i < count; i++)
+   {
+      int32_t a, b, c, d;
+
+      cdda_oversample_both(out, history[0] + i, history[1] + i);
+      a = cdda_scale(out[0], volume);
+      b = cdda_scale(out[1], volume);
+      c = cdda_scale(out[2], volume);
+      d = cdda_scale(out[3], volume);
+      if (a | b | c | d)
+         mixer_add_cdda_pair(mixer, times + i * 2, a, b, c, d);
+   }
+
+   cdda.CDDAReadPos    += count;
+   cdda.OversamplePos   = (cdda.OversamplePos + count * 2) & 0x1F;
+}
+
 static void RunCDDA(uint32_t system_timestamp, int32_t run_time)
 {
    uint64_t t;
@@ -751,63 +863,91 @@ static void RunCDDA(uint32_t system_timestamp, int32_t run_time)
    time          = div3(t >> 6);
    rest          = (uint32_t)t - time * TIME_UNIT;
 
-   for (; cdda.CDDADiv <= 0; time += step_time, rest += step_rest)
+   while (cdda.CDDADiv <= 0)
    {
+      uint32_t times[CDDA_BLOCK * 2];
       int32_t sample[2];
-      const unsigned pos    = cdda.OversamplePos;
-      const unsigned at     = pos >> 1;
-
-      cdda.CDDADiv         += cdda.CDDADivAcc;
-
-      if (rest >= TIME_UNIT)
-      {
-         rest -= TIME_UNIT;
-         time++;
-      }
+      unsigned count     = 0;
+      unsigned most      = 1;
+      const unsigned pos = cdda.OversamplePos;
 
       if (!(pos & 1))
       {
-         uint32_t read_pos;
-
          if (cdda.CDDAReadPos == 588 && !cdda_next_sector())
+         {
+            cdda.CDDADiv += cdda.CDDADivAcc;
             return;
-
-         read_pos = cdda.CDDAReadPos++;
-
-         if (!(read_pos % 6))
-         {
-            const int subindex = (int)(read_pos / 6) - 2;
-
-            StuffSubchannel((subindex >= 0) ? cd.SubPWBuf[subindex] : 0,
-                  subindex);
          }
 
-         /* Data is not put out as audio, going by the last valid sub-Q */
-         if (     !(cd.SubQBuf_Last[0] & 0x40)
-               && cdda.PlayMode != PLAYMODE_SILENT)
+         if (!(cd.SubQBuf_Last[0] & 0x10))
          {
-            cdda.sr[0] = cdda.CDDASectorBuffer[read_pos * 2];
-            cdda.sr[1] = cdda.CDDASectorBuffer[read_pos * 2 + 1];
+            most    = (588 - cdda.CDDAReadPos) * 2;
+            if (most > CDDA_BLOCK * 2)
+               most = CDDA_BLOCK * 2;
          }
-
-         cdda.OversampleBuffer[0][at]        = cdda.sr[0];
-         cdda.OversampleBuffer[0][at + 0x10] = cdda.sr[0];
-         cdda.OversampleBuffer[1][at]        = cdda.sr[1];
-         cdda.OversampleBuffer[1][at + 0x10] = cdda.sr[1];
       }
 
-      cdda_oversample(sample, OversampleFilter[pos & 1], (at + 1) & 0xF);
+      /* Those that are due by now */
+      do
+      {
+         times[count++] = time;
+         cdda.CDDADiv  += cdda.CDDADivAcc;
+         time          += step_time;
+         rest          += step_rest;
+         if (rest >= TIME_UNIT)
+         {
+            rest       -= TIME_UNIT;
+            time++;
+         }
+      } while (cdda.CDDADiv <= 0 && count < most);
 
-      sample[0] = (int32_t)(((int64_t)sample[0] * cdda.volume) >> 16);
-      sample[1] = (int32_t)(((int64_t)sample[1] * cdda.volume) >> 16);
+      if (count > 1)
+      {
+         cdda_run_block(count / 2, times);
+         if (!(count & 1))
+            continue;
 
-      if (MDFN_UNLIKELY(cd.SubQBuf_Last[0] & 0x10))
-         cdda_deemphasis(sample);
+         /* The first half of one more */
+         times[0] = times[count - 1];
+      }
 
-      if (sample[0] | sample[1])
-         mixer_add_cdda(mixer, time, sample[0], sample[1]);
+      {
+         const unsigned now = cdda.OversamplePos;
+         const unsigned at  = now >> 1;
 
-      cdda.OversamplePos = (pos + 1) & 0x1F;
+         if (!(now & 1))
+         {
+            const uint32_t read_pos = cdda.CDDAReadPos++;
+
+            cdda_subchannel(read_pos);
+
+            if (cdda_audible())
+            {
+               cdda.sr[0] = cdda.CDDASectorBuffer[read_pos * 2];
+               cdda.sr[1] = cdda.CDDASectorBuffer[read_pos * 2 + 1];
+            }
+
+            cdda.OversampleBuffer[0][at]        = cdda.sr[0];
+            cdda.OversampleBuffer[0][at + 0x10] = cdda.sr[0];
+            cdda.OversampleBuffer[1][at]        = cdda.sr[1];
+            cdda.OversampleBuffer[1][at + 0x10] = cdda.sr[1];
+         }
+
+         cdda_oversample(sample, OversampleFilter[now & 1],
+               cdda.OversampleBuffer[0] + ((at + 1) & 0xF),
+               cdda.OversampleBuffer[1] + ((at + 1) & 0xF));
+
+         sample[0] = cdda_scale(sample[0], cdda.volume);
+         sample[1] = cdda_scale(sample[1], cdda.volume);
+
+         if (MDFN_UNLIKELY(cd.SubQBuf_Last[0] & 0x10))
+            cdda_deemphasis(sample);
+
+         if (sample[0] | sample[1])
+            mixer_add_cdda(mixer, times[0], sample[0], sample[1]);
+
+         cdda.OversamplePos = (now + 1) & 0x1F;
+      }
    }
 }
 

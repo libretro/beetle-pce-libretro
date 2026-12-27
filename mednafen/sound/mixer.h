@@ -154,6 +154,115 @@ static INLINE void mixer_add_cdda(mixer_t *mixer, uint32_t time, int32_t left,
    mixer->cdda_live   = 1;
 }
 
+/* The same as that for two samples, at times[0] and then times[1], which are
+ * less than MIXER_DECIMATE samples apart */
+static INLINE void mixer_add_cdda_pair(mixer_t *mixer, const uint32_t *times,
+      int32_t left, int32_t right, int32_t next_left, int32_t next_right)
+{
+#if defined(MIXER_SSE2) || defined(MIXER_NEON64) || defined(MIXER_NEON32)
+   enum { LOW = (1 << MIXER_CDDA_SHIFT) - 1 };
+   const uint32_t at0   = (times[0] >> 16) + mixer->from;
+   const uint32_t at1   = (times[1] >> 16) + mixer->from;
+   const uint32_t part0 = (at0 % MIXER_DECIMATE) << 16 | (times[0] & 0xFFFF);
+   const uint32_t part1 = (at1 % MIXER_DECIMATE) << 16 | (times[1] & 0xFFFF);
+   const float *row0    = mixer->cdda_rows[part0 >> MIXER_CDDA_SHIFT];
+   const float *row1    = mixer->cdda_rows[part1 >> MIXER_CDDA_SHIFT];
+   float *out           = mixer->cdda + at0 / MIXER_DECIMATE * 2;
+   const int later      = at1 / MIXER_DECIMATE != at0 / MIXER_DECIMATE;
+   unsigned i;
+
+   /* The second one can start a sample later at the lower rate. The rows end
+    * with enough zeros for that. */
+#if defined(MIXER_SSE2)
+   {
+      const __m128 n0      = _mm_set1_ps((float)(part0 & LOW)
+            * (1.0f / (1 << MIXER_CDDA_SHIFT)));
+      const __m128 n1      = _mm_set1_ps((float)(part1 & LOW)
+            * (1.0f / (1 << MIXER_CDDA_SHIFT)));
+      const __m128 both    = _mm_cvtepi32_ps(_mm_set_epi32(next_right,
+               next_left, right, left));
+      const __m128 sample0 = _mm_movelh_ps(both, both);
+      const __m128 sample1 = _mm_movehl_ps(both, both);
+      __m128 a1            = _mm_loadu_ps(row1);
+      __m128 b1            = _mm_loadu_ps(row1 + MIXER_SAMPLE_ROW);
+
+      if (later)
+      {
+         a1 = _mm_castsi128_ps(_mm_slli_si128(_mm_castps_si128(a1), 4));
+         b1 = _mm_castsi128_ps(_mm_slli_si128(_mm_castps_si128(b1), 4));
+         row1--;
+      }
+
+      for (i = 0; ; )
+      {
+         const __m128 a0 = _mm_loadu_ps(row0 + i);
+         const __m128 b0 = _mm_loadu_ps(row0 + MIXER_SAMPLE_ROW + i);
+         const __m128 c0 = _mm_add_ps(a0, _mm_mul_ps(_mm_sub_ps(b0, a0), n0));
+         const __m128 c1 = _mm_add_ps(a1, _mm_mul_ps(_mm_sub_ps(b1, a1), n1));
+
+         _mm_storeu_ps(out, _mm_add_ps(_mm_add_ps(_mm_loadu_ps(out),
+                     _mm_mul_ps(_mm_unpacklo_ps(c0, c0), sample0)),
+                  _mm_mul_ps(_mm_unpacklo_ps(c1, c1), sample1)));
+         _mm_storeu_ps(out + 4, _mm_add_ps(_mm_add_ps(_mm_loadu_ps(out + 4),
+                     _mm_mul_ps(_mm_unpackhi_ps(c0, c0), sample0)),
+                  _mm_mul_ps(_mm_unpackhi_ps(c1, c1), sample1)));
+         out += 8;
+         i   += 4;
+         if (i == MIXER_SAMPLE_ROW)
+            break;
+         a1   = _mm_loadu_ps(row1 + i);
+         b1   = _mm_loadu_ps(row1 + MIXER_SAMPLE_ROW + i);
+      }
+   }
+#else
+   {
+      const float n0       = (float)(part0 & LOW)
+         * (1.0f / (1 << MIXER_CDDA_SHIFT));
+      const float n1       = (float)(part1 & LOW)
+         * (1.0f / (1 << MIXER_CDDA_SHIFT));
+      const float32x2_t sample0 = vcvt_f32_s32(vset_lane_s32(right,
+               vdup_n_s32(left), 1));
+      const float32x2_t sample1 = vcvt_f32_s32(vset_lane_s32(next_right,
+               vdup_n_s32(next_left), 1));
+      float32x4_t a1       = vld1q_f32(row1);
+      float32x4_t b1       = vld1q_f32(row1 + MIXER_SAMPLE_ROW);
+
+      if (later)
+      {
+         a1 = vextq_f32(vdupq_n_f32(0), a1, 3);
+         b1 = vextq_f32(vdupq_n_f32(0), b1, 3);
+         row1--;
+      }
+
+      for (i = 0; ; )
+      {
+         const float32x4_t a0 = vld1q_f32(row0 + i);
+         const float32x4_t b0 = vld1q_f32(row0 + MIXER_SAMPLE_ROW + i);
+         const float32x4_t c0 = vmlaq_n_f32(a0, vsubq_f32(b0, a0), n0);
+         const float32x4_t c1 = vmlaq_n_f32(a1, vsubq_f32(b1, a1), n1);
+         float32x4x2_t o      = vld2q_f32(out);
+
+         o.val[0]             = vmlaq_lane_f32(o.val[0], c0, sample0, 0);
+         o.val[1]             = vmlaq_lane_f32(o.val[1], c0, sample0, 1);
+         o.val[0]             = vmlaq_lane_f32(o.val[0], c1, sample1, 0);
+         o.val[1]             = vmlaq_lane_f32(o.val[1], c1, sample1, 1);
+         vst2q_f32(out, o);
+         out += 8;
+         i   += 4;
+         if (i == MIXER_SAMPLE_ROW)
+            break;
+         a1   = vld1q_f32(row1 + i);
+         b1   = vld1q_f32(row1 + MIXER_SAMPLE_ROW + i);
+      }
+   }
+#endif
+   mixer->cdda_live   = 1;
+#else
+   mixer_add_cdda(mixer, times[0], left, right);
+   mixer_add_cdda(mixer, times[1], next_left, next_right);
+#endif
+}
+
 mixer_t *mixer_new(int with_cd);
 
 void mixer_free(mixer_t *mixer);
