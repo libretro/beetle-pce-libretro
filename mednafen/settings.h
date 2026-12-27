@@ -10,6 +10,7 @@ extern int setting_pce_nospritelimit;
 extern int setting_pce_overclocked;
 extern int setting_pce_h_overscan;
 extern int setting_pce_crop_h_overscan;
+extern int setting_pce_max_width_352;     /* Or 0 */
 extern int setting_pce_psgrevision;
 extern int setting_pce_cddavolume;
 extern int setting_pce_adpcmvolume;

@@ -1178,6 +1178,95 @@ static int check_port_time(void)
    return 1;
 }
 
+/* How often a button that is held is pressed with turbo */
+static int check_turbo(const char *speed, unsigned frames)
+{
+   static const uint8_t code[] = {
+      0xa9, 0xff, 0x53, 0x01,          /* lda #$ff, tam #$01 */
+      0x64, 0x10,                      /* stz $10 */
+      0xa9, 0x01, 0x85, 0x11,          /* lda #1, sta $11 */
+      0x9c, 0x00, 0x10,                /* loop: stz $1000 */
+      0xea, 0xea,                      /* nop, nop */
+      0xad, 0x00, 0x10, 0x29, 0x01,    /* lda $1000, and #1 */
+      0xc5, 0x11, 0xf0, 0xf2,          /* cmp $11, beq loop */
+      0x85, 0x11, 0xaa, 0xd0, 0xed,    /* sta $11, tax, bne loop */
+      0xe6, 0x10, 0x80, 0xe9           /* inc $10, bra loop */
+   };
+   unsigned i;
+   int ok;
+
+   tiny_begin();
+   memcpy(tiny + tiny_pos, code, sizeof(code));
+
+   input_mask           = 0;
+   opt_key[opt_count]   = "pce_Turbo_Delay";
+   opt_val[opt_count++] = speed;
+   opt_key[opt_count]   = "pce_p0_turbo_I_enable";
+   opt_val[opt_count++] = "enabled";
+   opt_key[opt_count]   = "pce_multitap";
+   opt_val[opt_count++] = "disabled";
+   opt_key[opt_count]   = "pce_Turbo_Toggling";
+   opt_val[opt_count++] = "disabled";
+   ok                   = start("tiny.pce", tiny, BANK, "pce");
+   if (ok)
+   {
+      for (i = 0; i < 10; i++)
+         core.run();
+      input_held = 1u << RETRO_DEVICE_ID_JOYPAD_A;
+      for (i = 0; i < 10 * frames + 2; i++)
+         core.run();
+      i  = ((const uint8_t*)core.get_memory_data(
+               RETRO_MEMORY_SYSTEM_RAM))[0x10];
+      ok = i == 10 || i == 11;
+      stop();
+
+      /* The core keeps what it is not told anything else about. */
+      opt_val[opt_count - 4] = "Fast";
+      opt_val[opt_count - 3] = "disabled";
+      opt_val[opt_count - 2] = "enabled";
+      if (start("tiny.pce", tiny, BANK, "pce"))
+         stop();
+   }
+   opt_count -= 4;
+   input_held = 0;
+   input_mask = 0xffff;
+   return ok;
+}
+
+/* How wide a picture of 352 pixels gets */
+static unsigned width_of_352(const char *overscan, const char *most)
+{
+   static const uint8_t code[] = {
+      0xa9, 0xff, 0x53, 0x01,                   /* lda #$ff, tam #$01 */
+      0xa9, 0x01, 0x8d, 0x00, 0x04,             /* lda #1, sta $0400 */
+      0x03, 0x0a, 0x13, 0x03, 0x23, 0x03,       /* HSR */
+      0x03, 0x0b, 0x13, 0x2b, 0x23, 0x06,       /* HDR */
+      0x03, 0x0c, 0x13, 0x02, 0x23, 0x0f,       /* VSR */
+      0x03, 0x0d, 0x13, 0xef, 0x23, 0x00,       /* VDR */
+      0x03, 0x0e, 0x13, 0x03, 0x23, 0x00,       /* VCR */
+      0x03, 0x05, 0x13, 0x80, 0x23, 0x00,       /* CR */
+      0x80, 0xfe                                /* bra to itself */
+   };
+   int ok;
+
+   tiny_begin();
+   memcpy(tiny + tiny_pos, code, sizeof(code));
+
+   opt_key[opt_count]   = "pce_h_overscan";
+   opt_val[opt_count++] = overscan;
+   opt_key[opt_count]   = "pce_max_width_352";
+   opt_val[opt_count++] = most;
+   ok                   = start("tiny.pce", tiny, BANK, "pce");
+   opt_count           -= 2;
+   if (!ok)
+      return 0;
+   run_frames(4);
+   width_max = 0;
+   run_frames(2);
+   stop();
+   return width_max;
+}
+
 /* A slow mouse gets as far as it should, if less than a step at a time, and
  * also when a state is loaded in between */
 static int check_slow_mouse(void)
@@ -2405,6 +2494,14 @@ static int run_checks(void)
    failed += report("time of accesses to the video chips",
          check_port_time());
    failed += report("slow mouse", check_slow_mouse());
+   failed += report("speed of turbo", check_turbo("Fast", 4)
+         && check_turbo("1", 2) && check_turbo("5", 6)
+         && check_turbo("Slow", 16));
+   failed += report("width in the 352 pixel mode",
+         width_of_352("enabled", "disabled") == 375
+         && width_of_352("enabled", "300") == 300
+         && width_of_352("auto", "320") == 320
+         && width_of_352("auto", "disabled") == 352);
    failed += report("empty port",
          check_port(RETRO_DEVICE_NONE, 0x0f, 0x0f));
 

@@ -22,6 +22,7 @@ int setting_pce_initial_scanline = 0;
 int setting_pce_last_scanline = 242;
 int setting_pce_h_overscan = 0;
 int setting_pce_crop_h_overscan = 0;
+int setting_pce_max_width_352 = 0;
 int setting_pce_nospritelimit = 0;
 int setting_pce_overclocked = 1;
 int setting_pce_psgrevision = 2;

@@ -808,6 +808,9 @@ static void check_variables(void)
       setting_pce_crop_h_overscan = string_is_equal(value, "auto");
    }
 
+   if ((value = get_option("pce_max_width_352")))
+      setting_pce_max_width_352   = atoi(value);        /* 0 if disabled */
+
    /* It is the number of passes, or disabled. */
    get_option_int("pce_hires_blend", &blur_passes);
 
@@ -825,6 +828,8 @@ static void check_variables(void)
          turbo_delay = 8;
       else if (string_is_equal(value, "Slow"))
          turbo_delay = 15;
+      else
+         turbo_delay = atoi(value);
    }
 
    turbo_toggle_alt  = get_option_is("pce_turbo_toggle_hotkey", "enabled",

@@ -1475,6 +1475,20 @@ void VCE_EndFrame(MDFN_Rect *DisplayRect)
          DisplayRect->w = widths[rate] + ((rate == 1) ? 2 : 0);
    }
 
+   /* Not if there are lines at the lower dot clock, as wide as these */
+   if (     setting_pce_max_width_352 && rate == 1
+         && !(scale_hires && resolution.seen[0]))
+   {
+      const int max = setting_pce_max_width_352
+         * (scale_hires ? vce_ratios[1] : 1);
+
+      if (DisplayRect->w > max)
+      {
+         DisplayRect->x += (DisplayRect->w - max) / 2;
+         DisplayRect->w  = max;
+      }
+   }
+
    vce_resolution.max_rate = scale_hires ? 4 : rate;
    vce_resolution.res_256  = resolution.seen[0];
    vce_resolution.res_352  = resolution.seen[1];
