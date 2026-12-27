@@ -204,7 +204,7 @@ static void cdda_clear_filters(void)
    memset(cdda.DeemphState, 0, sizeof(cdda.DeemphState));
 }
 
-static void VirtualReset(void)
+static NO_INLINE void VirtualReset(void)
 {
    din_flush();
 
@@ -557,7 +557,7 @@ static const command_t commands[] =
    { 0xFF, 0, NULL }
 };
 
-static void RunCommand(const uint8_t *cdb)
+static NO_INLINE void RunCommand(const uint8_t *cdb)
 {
    const command_t *command = commands;
    const int was_playing    = (cdda.CDDAStatus == CDDASTATUS_PLAYING);
@@ -847,7 +847,9 @@ static void cdda_run_block(unsigned count, const uint32_t *times)
    cdda.OversamplePos   = (cdda.OversamplePos + count * 2) & 0x1F;
 }
 
-static void RunCDDA(uint32_t system_timestamp, int32_t run_time)
+/* Not inline, and neither are the next ones that take long: SCSICD_Run() is
+ * called for each byte, and would save registers for them every time. */
+static NO_INLINE void RunCDDA(uint32_t system_timestamp, int32_t run_time)
 {
    uint64_t t;
    uint32_t time, rest;
@@ -951,7 +953,7 @@ static void RunCDDA(uint32_t system_timestamp, int32_t run_time)
    }
 }
 
-static void ReadSector(void)
+static NO_INLINE void ReadSector(void)
 {
    int mode;
    const uint8_t *data;
@@ -1110,6 +1112,11 @@ static void RunPhase(void)
          }
          break;
    }
+}
+
+uint32_t SCSICD_DataLeft(void)
+{
+   return (CurrentPhase == PHASE_DATA_IN) ? din_fifo.in_count : 0;
 }
 
 /* When the drive next reads something, with nothing else going on */

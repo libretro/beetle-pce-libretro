@@ -32,6 +32,7 @@
 #include "pce.h"
 #include "huc6280.h"
 #include "../cdrom/CDUtility.h"
+#include "../cdrom/scsicd.h"
 #include "syscard.h"
 #include "syscard_font.h"
 #include "syscard_gfx.h"
@@ -592,8 +593,9 @@ static int run_command(job_t *job)
       job->phase = CD_IDLE;
       return 0;
    }
+   /* The CPU does not stop for the next byte, when one was just taken. */
    if (!(bus & BUS_REQ))
-      return until_event(40);
+      return SCSICD_DataLeft() ? 40 : until_event(40);
 
    switch (bus & BUS_PHASE)
    {

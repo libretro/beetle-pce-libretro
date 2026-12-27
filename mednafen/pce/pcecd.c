@@ -90,6 +90,9 @@
 
 #define SUBCHANNEL_FIFO_SIZE 16
 
+/* How long the ACK lasts that comes with a read of $1808 */
+#define ACK_TIME (15 * 3)
+
 /* Far away, with room to add to it */
 #define NO_EVENT 0x3FFFFFFF
 
@@ -254,26 +257,11 @@ static int32_t ADPCM_TimeToChange(void)
    return (time < NO_EVENT) ? (int32_t)time : NO_EVENT;
 }
 
-/* As CalcNextEvent(), but only for what shows in the registers, and there only
- * for those bits of $1803. With none of them, it is what has to go in order
- * when it catches up. */
-static int32_t CalcNextChange(int32_t next_event, unsigned irqs)
+/* When the drive or the playing ADPCM change those bits of $1803 */
+static int32_t CalcNextFlag(int32_t next_event, unsigned irqs)
 {
-   int32_t scsicd;
+   const int32_t scsicd = (irqs & 0x10) ? scsicd_ne : SCSICD_NextSector();
 
-   if (!quiet)
-      return CalcNextEvent(next_event);
-
-   if (ADPCM.WritePending > 0 && next_event > ADPCM.WritePending)
-      next_event = ADPCM.WritePending;
-
-   if (ADPCM.ReadPending > 0 && next_event > ADPCM.ReadPending)
-      next_event = ADPCM.ReadPending;
-
-   if (ClearACKDelay > 0 && next_event > ClearACKDelay)
-      next_event = ClearACKDelay;
-
-   scsicd = (irqs & 0x10) ? scsicd_ne : SCSICD_NextSector();
    if (next_event > scsicd)
       next_event = scsicd;
 
@@ -288,11 +276,46 @@ static int32_t CalcNextChange(int32_t next_event, unsigned irqs)
    return next_event;
 }
 
-/* What the CPU has to stop for. All else waits until a register is looked at,
- * or for the end of the frame. */
-static INLINE int32_t CalcNextIRQ(void)
+/* As CalcNextEvent(), but only for what shows in the registers, and there only
+ * for those bits of $1803. With none of them, it is what has to go in order
+ * when it catches up. */
+static int32_t CalcNextChange(int32_t next_event, unsigned irqs)
 {
-   return CalcNextChange(NO_EVENT, _Port[0x2]);
+   if (!quiet)
+      return CalcNextEvent(next_event);
+
+   if (ADPCM.WritePending > 0 && next_event > ADPCM.WritePending)
+      next_event = ADPCM.WritePending;
+
+   if (ADPCM.ReadPending > 0 && next_event > ADPCM.ReadPending)
+      next_event = ADPCM.ReadPending;
+
+   if (ClearACKDelay > 0 && next_event > ClearACKDelay)
+      next_event = ClearACKDelay;
+
+   return CalcNextFlag(next_event, irqs);
+}
+
+/* What the CPU has to stop for. All else waits until a register is looked at,
+ * or for the end of the frame. In the middle of a sector, that also goes for
+ * the end of an ACK, as it only brings the next byte. */
+static int32_t CalcNextIRQ(void)
+{
+   const unsigned irqs = _Port[0x2];
+   const uint32_t left = SCSICD_DataLeft();
+   int32_t next_event  = NO_EVENT;
+
+   /* Any access to the ADPCM RAM can set its flags. */
+   if (     !left
+         || ((irqs & 0x0C) && ((_Port[0xb] & 0x3)
+               || (ADPCM.WritePending | ADPCM.ReadPending) > 0)))
+      return CalcNextChange(next_event, irqs);
+
+   /* The DMA takes the bytes by itself, and not faster than this. */
+   if (_Port[0xb] & 0x3)
+      next_event       = left * ACK_TIME;
+
+   return CalcNextFlag(next_event, irqs);
 }
 
 static void update_irq_state(void)
@@ -376,7 +399,7 @@ static uint8_t read_1808(int32_t timestamp)
       SCSICD_SetACK(1);
       ACKStatus     = true;
       scsicd_ne     = SCSICD_Run(timestamp);
-      ClearACKDelay = 15 * 3;
+      ClearACKDelay = ACK_TIME;
    }
 
    return ret;
@@ -535,7 +558,7 @@ uint8_t MDFN_FASTCALL PCECD_Read(uint32_t timestamp, uint32_t A,
       case 0x8:
          ret         = read_1808(timestamp);
          quiet       = false;
-         *next_event = CalcNextEvent(NO_EVENT);
+         *next_event = CalcNextIRQ();
          break;
 
       case 0xa:

@@ -59,6 +59,10 @@ int32_t SCSICD_NextEvent(bool settled);
  * it only puts out audio and subchannels. */
 int32_t SCSICD_NextSector(void);
 
+/* While it transfers data, how much there is after the byte on the bus. As long
+ * as there is some, taking a byte only brings the next one. */
+uint32_t SCSICD_DataLeft(void);
+
 /* As SCSICD_Run() for a drive that is settled, if nothing is due by then.
  * Otherwise it returns false, and does nothing. */
 bool SCSICD_Skip(int32_t clocks);
