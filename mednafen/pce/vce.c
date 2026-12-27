@@ -383,17 +383,27 @@ static void emit_border(bpp_t *out, int32_t count)
    const bpp_t pix = vce.color_table_cache[VDC_BORDER];
    int32_t i       = 0;
 
-#ifdef EMIT_EIGHT
-   const __m128i v = _mm_set1_epi16((short)pix);
-
-   for (; i < count - 7; i += 8)
-      _mm_storeu_si128((__m128i*)(out + i), v);
-#elif defined(PIXELS_NEON) && !defined(WANT_32BPP)
-   const uint16x8_t v = vdupq_n_u16(pix);
-
-   for (; i < count - 7; i += 8)
-      vst1q_u16(out + i, v);
+#ifndef WANT_32BPP
+#if defined(PIXELS_SSE2)
+#define EMIT_BORDER(at) _mm_storeu_si128((__m128i*)(at), \
+      _mm_set1_epi16((short)pix))
+#elif defined(PIXELS_NEON)
+#define EMIT_BORDER(at) vst1q_u16(at, vdupq_n_u16(pix))
 #endif
+#endif
+
+#ifdef EMIT_BORDER
+   if (count >= 8)
+   {
+      /* The last ones may overlap those before. */
+      for (; i < count - 8; i += 8)
+         EMIT_BORDER(out + i);
+      EMIT_BORDER(out + count - 8);
+      return;
+   }
+#undef EMIT_BORDER
+#endif
+
    for (; i < count; i++)
       out[i] = pix;
 }
