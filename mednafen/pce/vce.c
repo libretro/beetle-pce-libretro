@@ -1148,42 +1148,88 @@ int VCE_StateAction(StateMem *sm, int load, int data_only)
    return ret;
 }
 
-/* Makes a line of a frame with more than one dot clock as wide as the widest */
+#if defined(PIXELS_SSE2) && !defined(WANT_32BPP)
+#define WIDEN_EIGHT
+static void widen_eight(bpp_t *out, const bpp_t *in, int scale)
+{
+   const __m128i v = PIXELS_LOAD(in);
+
+   if (scale == 3)
+   {
+      const __m128i a = _mm_shufflelo_epi16(v, _MM_SHUFFLE(1, 0, 0, 0));
+      const __m128i b = _mm_shufflelo_epi16(v, _MM_SHUFFLE(2, 2, 1, 1));
+      const __m128i c = _mm_shufflelo_epi16(v, _MM_SHUFFLE(3, 3, 3, 2));
+      const __m128i d = _mm_shufflehi_epi16(v, _MM_SHUFFLE(1, 0, 0, 0));
+      const __m128i e = _mm_shufflehi_epi16(v, _MM_SHUFFLE(2, 2, 1, 1));
+      const __m128i f = _mm_shufflehi_epi16(v, _MM_SHUFFLE(3, 3, 3, 2));
+
+      PIXELS_STORE(out, _mm_unpacklo_epi64(a, b));
+      PIXELS_STORE(out + 8, _mm_unpacklo_epi64(c, _mm_srli_si128(d, 8)));
+      PIXELS_STORE(out + 16, _mm_unpackhi_epi64(e, f));
+   }
+   else
+   {
+      const __m128i a = _mm_unpacklo_epi16(v, v);
+      const __m128i b = _mm_unpackhi_epi16(v, v);
+
+      if (scale == 2)
+      {
+         PIXELS_STORE(out, a);
+         PIXELS_STORE(out + 8, b);
+      }
+      else
+      {
+         PIXELS_STORE(out, _mm_unpacklo_epi32(a, a));
+         PIXELS_STORE(out + 8, _mm_unpackhi_epi32(a, a));
+         PIXELS_STORE(out + 16, _mm_unpacklo_epi32(b, b));
+         PIXELS_STORE(out + 24, _mm_unpackhi_epi32(b, b));
+      }
+   }
+}
+#elif defined(PIXELS_NEON) && !defined(WANT_32BPP)
+#define WIDEN_EIGHT
+static void widen_eight(bpp_t *out, const bpp_t *in, int scale)
+{
+   uint16x8x4_t v;
+
+   v.val[0] = v.val[1] = v.val[2] = v.val[3] = vld1q_u16(in);
+
+   if (scale == 4)
+      vst4q_u16(out, v);
+   else if (scale == 3)
+   {
+      uint16x8x3_t w;
+      w.val[0] = w.val[1] = w.val[2] = v.val[0];
+      vst3q_u16(out, w);
+   }
+   else
+   {
+      uint16x8x2_t w;
+      w.val[0] = w.val[1] = v.val[0];
+      vst2q_u16(out, w);
+   }
+}
+#endif
+
+/* Makes a line of a frame with more than one dot clock as wide as the widest.
+ * That is in place, so from right to left. "scale" is 2 to 4. */
 static void widen_line(bpp_t *line, int width, int scale)
 {
-   int i;
+   int i = width;
 
-   switch (scale)
+#ifdef WIDEN_EIGHT
+   for (; i >= 8; i -= 8)
+      widen_eight(line + (i - 8) * scale, line + i - 8, scale);
+#endif
+
+   while (i-- > 0)
    {
-      case 4:
-         for (i = width - 1; i >= 0; i--)
-         {
-            const bpp_t pix = line[i];
-            line[i * 4 + 0] = pix;
-            line[i * 4 + 1] = pix;
-            line[i * 4 + 2] = pix;
-            line[i * 4 + 3] = pix;
-         }
-         break;
-
-      case 3:
-         for (i = width - 1; i >= 0; i--)
-         {
-            const bpp_t pix = line[i];
-            line[i * 3 + 0] = pix;
-            line[i * 3 + 1] = pix;
-            line[i * 3 + 2] = pix;
-         }
-         break;
-
-      case 2:
-         for (i = width - 1; i >= 0; i--)
-         {
-            const bpp_t pix = line[i];
-            line[i * 2 + 0] = pix;
-            line[i * 2 + 1] = pix;
-         }
-         break;
+      const bpp_t pix  = line[i];
+      bpp_t *out       = line + i * scale;
+      out[0]           = pix;
+      out[1]           = pix;
+      out[scale - 1]   = pix;
+      out[scale >> 1]  = pix;
    }
 }
 
@@ -1210,8 +1256,8 @@ void VCE_EndFrame(MDFN_Rect *DisplayRect)
       {
          int line;
          int scale      = 0;
-         const int from = scanline_info[i].line;
-         const int to   = scanline_info[i + 1].line;
+         int from       = scanline_info[i].line;
+         int to         = scanline_info[i + 1].line;
 
          rate           = scanline_info[i].rate;
 
@@ -1237,6 +1283,12 @@ void VCE_EndFrame(MDFN_Rect *DisplayRect)
 
          if (vce.skipframe)
             continue;
+
+         /* Only those in the picture have been drawn. */
+         if (from < 14 + vce.scanline_start)
+            from        = 14 + vce.scanline_start;
+         if (to > 15 + vce.scanline_end)
+            to          = 15 + vce.scanline_end;
 
          for (line = from; line < to; line++)
          {
