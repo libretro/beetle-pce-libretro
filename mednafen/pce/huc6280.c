@@ -281,21 +281,18 @@ static NO_INLINE int32_t due_cycles(HuC6280_t *cpu, int32_t left,
    return count_left(cpu);
 }
 
-/* What it read is in "latch" */
-static NO_INLINE int32_t read_slow(HuC6280_t *cpu, int32_t left,
-      uint32_t address)
+/* Most accesses to the video chips. They take a cycle more, which is all there
+ * is to it for the CPU, unless an event is due by then. */
+static INLINE bool read_video(HuC6280_t *cpu, int32_t left, uint32_t A)
 {
-   const unsigned bank = cpu->MPR[address >> 13];
+   if (left <= 1)
+      return false;
 
-   time_from_left(cpu, left);
+   time_from_left(cpu, left - 1);
    time_from_cpu(cpu);
-   cpu->latch = cpu->ReadMap[bank]((bank << 13) | (address & 0x1FFF));
-   time_to_cpu(cpu);
-   return count_left(cpu);
+   return VCE_ReadNow(A, &cpu->latch);
 }
 
-/* Most writes to the video chips. They take a cycle more, which is all there is
- * to it for the CPU, unless an event is due by then. */
 static INLINE bool write_video(HuC6280_t *cpu, int32_t left, uint32_t A,
       uint8_t V)
 {
@@ -305,6 +302,23 @@ static INLINE bool write_video(HuC6280_t *cpu, int32_t left, uint32_t A,
    time_from_left(cpu, left - 1);
    time_from_cpu(cpu);
    return VCE_WriteNow(A, V);
+}
+
+/* What it read is in "latch" */
+static NO_INLINE int32_t read_slow(HuC6280_t *cpu, int32_t left,
+      uint32_t address)
+{
+   const unsigned bank = cpu->MPR[address >> 13];
+
+   if (     bank == 0xFF && !(address & 0x1800)
+         && read_video(cpu, left, address & 0x1FFF))
+      return left - 1;
+
+   time_from_left(cpu, left);
+   time_from_cpu(cpu);
+   cpu->latch = cpu->ReadMap[bank]((bank << 13) | (address & 0x1FFF));
+   time_to_cpu(cpu);
+   return count_left(cpu);
 }
 
 static NO_INLINE int32_t write_slow(HuC6280_t *cpu, int32_t left,

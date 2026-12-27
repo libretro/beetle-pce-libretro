@@ -923,6 +923,31 @@ static void after_access(unsigned chip)
    HuC6280_SetEvent(calc_next_irq() - (int32_t)(HuCPU.timestamp - vce.last_ts));
 }
 
+bool VCE_ReadNow(uint32_t A, uint8_t *value)
+{
+   unsigned chip = 0;
+
+   if (A & 0x400)
+   {
+      *value = VCE_Read(A);
+      return true;
+   }
+
+   if (vce.sgfx)
+   {
+      if (A & 0x8)
+         return false;
+
+      chip = (A >> 4) & 1;
+   }
+
+   if (VDC_ReadNeedsSync(&VDC[chip], A, vram_free(chip)))
+      return false;
+
+   *value = VDC_Read(&VDC[chip], A);
+   return true;
+}
+
 uint8_t VCE_ReadVDC(uint32_t A)
 {
    uint8_t ret;

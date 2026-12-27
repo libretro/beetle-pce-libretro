@@ -1098,6 +1098,86 @@ static int check_port(unsigned device, unsigned moved, unsigned buttons)
    return ok;
 }
 
+/* Where a timer interrupts a loop that keeps on accessing a port. "seen" gets
+ * how many rounds there were at each of its interrupts. */
+static int run_interrupted(uint8_t opcode, unsigned port, uint8_t *seen,
+      unsigned frames)
+{
+   static const uint8_t code[] = {
+      0xa9, 0xff, 0x53, 0x01,          /* lda #$ff, tam #$01 */
+      0xa2, 0xff, 0x9a, 0xd4,          /* ldx #$ff, txs, csh */
+      0x64, 0x10,                      /* stz $10 */
+      0xa9, 0x03, 0x8d, 0x02, 0x14,    /* lda #3, sta $1402 */
+      0xa9, 0x00, 0x8d, 0x00, 0x0c,    /* lda #0, sta $0c00 */
+      0xa9, 0x01, 0x8d, 0x01, 0x0c,    /* lda #1, sta $0c01 */
+      0xa2, 0x00, 0xa9, 0x00, 0x58     /* ldx #0, lda #0, cli */
+   };
+   static const uint8_t handler[] = {
+      0xe8, 0x80, 0xfa,                /* inx, bra to the access */
+      0x48, 0x8a, 0x5a,                /* pha, txa, phy */
+      0xa4, 0x10, 0x99, 0x00, 0x22,    /* ldy $10, sta $2200,y */
+      0xe6, 0x10, 0x7a,                /* inc $10, ply */
+      0x8d, 0x03, 0x14, 0x68, 0x40     /* sta $1403, pla, rti */
+   };
+   unsigned at, i;
+
+   tiny_begin();
+   memcpy(tiny + tiny_pos, code, sizeof(code));
+   at           = tiny_pos + sizeof(code);
+   tiny[at]     = opcode;
+   tiny[at + 1] = (uint8_t)port;
+   tiny[at + 2] = (uint8_t)(port >> 8);
+   memcpy(tiny + at + 3, handler, sizeof(handler));
+   tiny[0x1ffa] = (uint8_t)(at + 6);
+   tiny[0x1ffb] = (uint8_t)(0xe0 + ((at + 6) >> 8));
+
+   if (!start("tiny.pce", tiny, BANK, "pce"))
+      return 0;
+
+   for (i = 0; i < frames; i++)
+   {
+      core.run();
+      memcpy(seen + i * 256, (const uint8_t*)
+            core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM) + 0x200, 256);
+   }
+   stop();
+   return 1;
+}
+
+/* All ports of the video chips take a cycle more, and interrupts come at the
+ * same time for all. */
+static int check_port_time(void)
+{
+   enum { FRAMES = 20 };
+   static const struct
+   {
+      uint8_t opcode;
+      uint16_t port;
+   } access[] = {
+      { 0x8d, 0x0000 }, { 0x8d, 0x0002 }, { 0x8d, 0x0003 },
+      { 0x8d, 0x0402 }, { 0x8d, 0x0404 },       /* sta */
+      { 0xad, 0x0000 }, { 0xad, 0x0002 }, { 0xad, 0x0404 } /* lda */
+   };
+   static uint8_t first[FRAMES * 256], other[FRAMES * 256];
+   unsigned i;
+
+   /* This one goes for when the next interrupt is, each time. */
+   if (!run_interrupted(0x8d, 0x0400, first, FRAMES))
+      return 0;
+
+   /* It has to have been interrupted in different places. */
+   if (!memcmp(first + 256, first + 512, 256))
+      return 0;
+
+   for (i = 0; i < sizeof(access) / sizeof(access[0]); i++)
+      if (     !run_interrupted(access[i].opcode, access[i].port, other,
+               FRAMES)
+            || memcmp(first, other, sizeof(first)))
+         return 0;
+
+   return 1;
+}
+
 /* A slow mouse gets as far as it should, if less than a step at a time, and
  * also when a state is loaded in between */
 static int check_slow_mouse(void)
@@ -2322,6 +2402,8 @@ static int run_checks(void)
    failed += report("bank switch of Street Fighter II", check_bank_switch(0));
    failed += report("mouse, plugged in before the game",
          check_port(RETRO_DEVICE_MOUSE, 0x0f, 0x0e));
+   failed += report("time of accesses to the video chips",
+         check_port_time());
    failed += report("slow mouse", check_slow_mouse());
    failed += report("empty port",
          check_port(RETRO_DEVICE_NONE, 0x0f, 0x0f));
