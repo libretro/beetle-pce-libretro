@@ -182,8 +182,37 @@ size_t cd_file_read(cd_file_t *file, void *buf, size_t len, int64_t pos)
    return got > 0 ? (size_t)got : 0;
 }
 
-const uint8_t *cd_file_lend(cd_file_t *file, uint8_t *buf, size_t len,
-      int64_t pos, int64_t end)
+/* NULL if it is not in the window, and is not to be */
+static const uint8_t *window_lend(cd_file_t *file, cd_window_t *window,
+      size_t len, int64_t pos)
+{
+   const int going_on = window->file == file && pos == window->next;
+
+   if (     window->file != file || pos < window->pos
+         || pos + (int64_t)len > window->pos + (int64_t)window->len)
+   {
+      window->file    = file;
+      window->next    = pos + (int64_t)len;
+      window->len     = 0;
+      /* After a jump, the next one may be somewhere else as well. */
+      if (!going_on || len > sizeof(window->data))
+         return NULL;
+      window->pos     = pos;
+      window->len     = cd_file_read(file, window->data,
+            sizeof(window->data), pos);
+      if (window->len < len)
+      {
+         window->len  = 0;
+         return NULL;
+      }
+   }
+
+   window->next       = pos + (int64_t)len;
+   return window->data + (size_t)(pos - window->pos);
+}
+
+const uint8_t *cd_file_lend(cd_file_t *file, cd_window_t *window,
+      uint8_t *buf, size_t len, int64_t pos, int64_t end)
 {
    size_t got  = 0;
    size_t want = len;
@@ -192,8 +221,15 @@ const uint8_t *cd_file_lend(cd_file_t *file, uint8_t *buf, size_t len,
    {
       if ((int64_t)want > end - pos)
          want = (size_t)(end - pos);
-      if (file->mem && want == len && end <= file->size)
-         return file->mem + pos;
+      if (want == len && end <= file->size)
+      {
+         const uint8_t *lent;
+
+         if (file->mem)
+            return file->mem + pos;
+         if (window && (lent = window_lend(file, window, len, pos)))
+            return lent;
+      }
       got     = cd_file_read(file, buf, want, pos);
    }
    memset(buf + got, 0, len - got);

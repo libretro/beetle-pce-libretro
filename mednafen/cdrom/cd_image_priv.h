@@ -19,6 +19,19 @@ typedef struct
    int64_t size;
 } cd_file_t;
 
+/* Sectors are read one after the other, and with one call for some of them. */
+#define CD_WINDOW_SIZE (8 * (2352 + 96))
+
+/* A part of a file, for all of those that an image has */
+typedef struct
+{
+   const cd_file_t *file;  /* NULL if there is nothing in it */
+   int64_t pos;
+   int64_t next;           /* Where a read would go on */
+   size_t len;
+   uint8_t data[CD_WINDOW_SIZE];
+} cd_window_t;
+
 struct cd_image
 {
    void (*close)(cd_image_t *cd);
@@ -109,9 +122,10 @@ void cd_file_close(cd_file_t *file);
 size_t cd_file_read(cd_file_t *file, void *buf, size_t len, int64_t pos);
 
 /* What the file has up to end, and zero after that. In buf, if it cannot be
- * lent. */
-const uint8_t *cd_file_lend(cd_file_t *file, uint8_t *buf, size_t len,
-      int64_t pos, int64_t end);
+ * lent. Comes from the window if there is one, and is lent until the next call
+ * for it then. */
+const uint8_t *cd_file_lend(cd_file_t *file, cd_window_t *window,
+      uint8_t *buf, size_t len, int64_t pos, int64_t end);
 
 /* A path in a file, that is relative to where the file is. To be freed. */
 char *cd_path_beside(const char *file, const char *path);

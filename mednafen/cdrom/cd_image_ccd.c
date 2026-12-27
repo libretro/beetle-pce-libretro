@@ -58,6 +58,7 @@ typedef struct
    int32_t sub_first;
    int32_t sub_count;
    uint8_t sub_window[SUB_SECTORS * 96];
+   cd_window_t window;     /* For the sectors */
 } ccd_image_t;
 
 /* The control sheet */
@@ -269,8 +270,9 @@ static const uint8_t *lend_sub(ccd_image_t *ccd, int32_t sector)
       ccd->sub_count    = SUB_SECTORS;
       if (ccd->sub_count > ccd->num_sectors - sector)
          ccd->sub_count = ccd->num_sectors - sector;
-      cd_file_lend(&ccd->sub, ccd->sub_window, (size_t)ccd->sub_count * 96,
-            (int64_t)sector * 96, ccd->sub.size);
+      cd_file_lend(&ccd->sub, NULL, ccd->sub_window,
+            (size_t)ccd->sub_count * 96, (int64_t)sector * 96,
+            ccd->sub.size);
    }
    return ccd->sub_window + (sector - ccd->sub_first) * 96;
 }
@@ -331,8 +333,8 @@ static void ccd_read_raw(cd_image_t *cd, uint8_t *buf, int32_t lba)
       synth_leadout_sector_lba(0xff, &cd->toc, lba, buf);
    else
    {
-      sector = cd_file_lend(&ccd->img, buf, 2352, (int64_t)lba * 2352,
-            ccd->img.size);
+      sector = cd_file_lend(&ccd->img, &ccd->window, buf, 2352,
+            (int64_t)lba * 2352, ccd->img.size);
       if (sector != buf)
          memcpy(buf, sector, 2352);
       subpw_interleave(lend_sub(ccd, lba), buf + 2352);
@@ -348,8 +350,8 @@ static const uint8_t *ccd_lend_data(cd_image_t *cd, uint8_t *buf,
    if (lba < 0 || lba >= ccd->num_sectors)
       return NULL;
    subpw_interleave(lend_sub(ccd, lba), buf + 2352);
-   return cd_file_lend(&ccd->img, buf, 2352, (int64_t)lba * 2352,
-         ccd->img.size);
+   return cd_file_lend(&ccd->img, &ccd->window, buf, 2352,
+         (int64_t)lba * 2352, ccd->img.size);
 }
 
 static void ccd_close(cd_image_t *cd)

@@ -38,11 +38,24 @@ typedef struct
     * memory if it was cached */
    cd_file_t file;
    rchd_t *chd;
+   uint32_t hunks;
    uint32_t frames_per_hunk;
-   int64_t hunk;           /* The one that chd holds decoded, -1 if none */
+
+   /* One hunk is lent, and meanwhile the next one is decoded a part at a time,
+    * so that not all of the work is in the frame where it starts. Until then,
+    * the other one is that from before: a frontend that runs ahead goes back
+    * to it. One of them is in chd, and one is here. */
+   uint8_t *buffer;
+   int own;                /* The one that is lent is in buffer */
+   int64_t hunk;           /* That one, -1 if none */
+   int64_t other;          /* -1 if none */
+   int64_t last;           /* The last frame that was read */
+   uint32_t other_done;    /* About how much of it there is */
+   int other_ready;
 } chd_image_t;
 
-/* Does what a pending open or read asks for, until it is done */
+/* Does what a pending open or read asks for, until it is done. Returns 0 if
+ * that fails, and -1 if there is more of a hunk. */
 static int pump(chd_image_t *c, int opening)
 {
    for (;;)
@@ -55,6 +68,8 @@ static int pump(chd_image_t *c, int opening)
 
       if (err == RCHD_OK)
          return 1;
+      if (err == RCHD_SLICED)
+         return -1;
       if (err != RCHD_PENDING)
          return 0;
 
@@ -78,31 +93,94 @@ static int pump(chd_image_t *c, int opening)
    }
 }
 
+/* Starts to read a hunk to where the one that is lent is not */
+static int start_hunk(chd_image_t *c, int64_t hunk)
+{
+   return rchd_read_hunk_begin(c->chd, (uint32_t)hunk,
+         c->own ? NULL : c->buffer) == RCHD_OK;
+}
+
+static int load_hunk(chd_image_t *c, int64_t hunk)
+{
+   int ok         = 1;
+
+   rchd_set_slice(c->chd, 0);
+   if (c->other != hunk)
+      ok          = start_hunk(c, hunk) && pump(c, 0) > 0;
+   else if (!c->other_ready)
+      ok          = pump(c, 0) > 0;
+
+   c->other       = -1;
+   if (ok)
+   {
+      c->other       = c->hunk;
+      c->other_ready = 1;
+      c->hunk        = hunk;
+      c->own         = !c->own;
+   }
+   return ok;
+}
+
+/* The share of the next hunk for this frame. All of it is there after the last
+ * one. */
+static void decode_ahead(chd_image_t *c, uint32_t frame)
+{
+   const uint32_t size = c->frames_per_hunk * 2352;
+   uint32_t slice;
+   int ret;
+
+   if (c->other != c->hunk + 1)
+   {
+      /* For as long as a frontend is likely to go back */
+      if (frame < 2 && c->frames_per_hunk > 4)
+         return;
+
+      c->other       = -1;
+      if (c->hunk + 1 >= c->hunks || !start_hunk(c, c->hunk + 1))
+         return;
+      c->other       = c->hunk + 1;
+      c->other_done  = 0;
+      c->other_ready = 0;
+   }
+   if (c->other_ready)
+      return;
+
+   slice          = (size - c->other_done) / (c->frames_per_hunk - frame);
+   c->other_done += slice;
+   rchd_set_slice(c->chd, slice);
+   ret            = pump(c, 0);
+   /* If it cannot be read, that shows once it is needed. */
+   if (!ret)
+      c->other    = -1;
+   c->other_ready = ret > 0;
+}
+
 /* In the decoded hunk, until the next call */
 static const uint8_t *chd_lend(cd_tracks_t *t, const cd_track_t *track,
       int32_t sector, uint8_t *dest, uint8_t *sub)
 {
-   chd_image_t *c     = (chd_image_t*)t;
-   const int64_t at   = track->offset + sector;
-   const int64_t hunk = at / c->frames_per_hunk;
+   chd_image_t *c       = (chd_image_t*)t;
+   const int64_t at     = track->offset + sector;
+   const int64_t hunk   = at / c->frames_per_hunk;
+   const uint32_t frame = (uint32_t)(at % c->frames_per_hunk);
+   const int going_on   = at == c->last + 1;
 
    (void)dest;
    (void)sub;
 
-   if (hunk != c->hunk)
+   c->last              = at;
+   if (at < 0 || hunk >= c->hunks || (hunk != c->hunk && !load_hunk(c, hunk)))
    {
-      c->hunk = -1;
-      if (     at < 0
-            || rchd_read_hunk_begin(c->chd, (uint32_t)hunk, NULL) != RCHD_OK
-            || !pump(c, 0))
-      {
-         log_cb(RETRO_LOG_ERROR, "Cannot read sector %d of the CHD image\n",
-               (int)(track->lba + sector));
-         return NULL;
-      }
-      c->hunk = hunk;
+      log_cb(RETRO_LOG_ERROR, "Cannot read sector %d of the CHD image\n",
+            (int)(track->lba + sector));
+      return NULL;
    }
-   return rchd_hunk_cache(c->chd) + (at % c->frames_per_hunk) * FRAME_SIZE;
+
+   /* Not after a jump: the next one may be somewhere else as well. */
+   if (going_on)
+      decode_ahead(c, frame);
+
+   return (c->own ? c->buffer : rchd_hunk_cache(c->chd)) + frame * FRAME_SIZE;
 }
 
 static void chd_close(cd_image_t *cd)
@@ -111,6 +189,7 @@ static void chd_close(cd_image_t *cd)
    /* Before what it may have borrowed from */
    rchd_free(c->chd);
    cd_file_close(&c->file);
+   free(c->buffer);
    free(c);
 }
 
@@ -213,9 +292,11 @@ cd_image_t *cd_chd_open(const char *path, int cache)
    c->tracks.lend        = chd_lend;
    c->tracks.image.close = chd_close;
    c->hunk               = -1;
+   c->other              = -1;
+   c->last               = -2;
 
    if (     !cd_file_open(&c->file, path, cache)
-         || !(c->chd = rchd_new()) || !pump(c, 1))
+         || !(c->chd = rchd_new()) || pump(c, 1) <= 0)
    {
       log_cb(RETRO_LOG_ERROR, "Failed to load CHD image: %s\n", path);
       goto error;
@@ -228,7 +309,13 @@ cd_image_t *cd_chd_open(const char *path, int cache)
       log_cb(RETRO_LOG_ERROR, "Not a standalone CD image: %s\n", path);
       goto error;
    }
+   c->hunks           = info->hunk_count;
    c->frames_per_hunk = info->hunk_bytes / FRAME_SIZE;
+   if (!(c->buffer = (uint8_t*)malloc(info->hunk_bytes)))
+      goto error;
+   /* What is made from the data cannot tell anything about it, and the images
+    * have no subchannels. */
+   rchd_set_cd_skip(c->chd, RCHD_CD_NO_PARITY | RCHD_CD_NO_SUBCODE);
 
    for (n = 1; n <= 99; n++)
       if ((found = read_track(c, n, &lba, &offset)) <= 0)

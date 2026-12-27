@@ -55,6 +55,7 @@ typedef struct
    struct retro_array_size subq_size;
    int32_t num_files;
    cue_file_t files[MAX_FILES];
+   cd_window_t window;
 } cue_image_t;
 
 typedef struct
@@ -190,11 +191,11 @@ static int32_t count_sectors(const cd_track_t *track)
 static const uint8_t *cue_lend(cd_tracks_t *t, const cd_track_t *track,
       int32_t sector, uint8_t *dest, uint8_t *sub)
 {
-   cue_file_t *file   = (cue_file_t*)track->file;
-   const unsigned len = cd_format_size[track->format];
+   cue_file_t *file    = (cue_file_t*)track->file;
+   const unsigned len  = cd_format_size[track->format];
+   const unsigned size = len + (track->subchannels ? 96 : 0);
+   const uint8_t *data;
    int64_t pos;
-
-   (void)t;
 
    if (file->vorbis)
    {
@@ -216,16 +217,18 @@ static const uint8_t *cue_lend(cd_tracks_t *t, const cd_track_t *track,
       return dest;
    }
 
-   pos = track->offset + (int64_t)sector
-      * (len + (track->subchannels ? 96 : 0));
-   if (track->subchannels && sub)
+   /* With its subchannels, which dest has room for as well */
+   pos  = track->offset + (int64_t)sector * size;
+   data = cd_file_lend(&file->file, &((cue_image_t*)t)->window, dest, size,
+         pos, file->end);
+   if (size > len)
    {
-      const uint8_t *from = cd_file_lend(&file->file, sub, 96, pos + len,
-            file->end);
-      if (from != sub)
-         memcpy(sub, from, 96);
+      if (sub && data + len != sub)
+         memcpy(sub, data + len, 96);
+      if (data == dest && dest + len != sub)
+         memset(dest + len, 0, 96);
    }
-   return cd_file_lend(&file->file, dest, len, pos, file->end);
+   return data;
 }
 
 static void cue_close(cd_image_t *cd)
