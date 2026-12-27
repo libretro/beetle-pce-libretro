@@ -348,14 +348,18 @@ static void emit_pixels(bpp_t *out, const uint16_t *pixels, int32_t count,
 #endif
       for (; i < count - 3; i += 4)
       {
+         /* Volatile, or some compilers put them together in a vector register
+          * first, one by one. That can take several times as long. */
+         volatile bpp_t *to = out + i;
          const bpp_t a = clut[pixels[i]];
          const bpp_t b = clut[pixels[i + 1]];
          const bpp_t c = clut[pixels[i + 2]];
          const bpp_t d = clut[pixels[i + 3]];
-         out[i]        = a;
-         out[i + 1]    = b;
-         out[i + 2]    = c;
-         out[i + 3]    = d;
+
+         to[0] = a;
+         to[1] = b;
+         to[2] = c;
+         to[3] = d;
       }
       for (; i < count; i++)
          out[i] = clut[pixels[i]];
