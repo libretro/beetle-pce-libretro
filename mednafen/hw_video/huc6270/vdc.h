@@ -167,19 +167,17 @@ int32_t VDC_QuietLines(vdc_t *vdc, int32_t line_dots);
 /* As above, until it uses VRAM; 0 if that is in use */
 int32_t VDC_VRAMTime(const vdc_t *vdc);
 
-/* Whether it has to be brought up to date for an access. vram_free is for when
- * the time above is not over yet. */
+/* Whether it has to be brought up to date for a read. vram_free is for when the
+ * time above is not over yet. */
 bool VDC_ReadNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free);
-bool VDC_WriteNeedsSync(const vdc_t *vdc, uint32_t A, uint8_t V,
-      bool vram_free);
 
 /* How many dots there are until anything changes that an access can wait for */
 int32_t VDC_NextEvent(const vdc_t *vdc);
 
 void VDC_Write(vdc_t *vdc, uint32_t A, uint8_t V);
-/* The short way for data that goes to VRAM, while that is free. Returns false
- * for any other write, or if an access waits. */
-bool VDC_WriteVRAM(vdc_t *vdc, uint32_t A, uint8_t V);
+/* The same, unless the chip has to be brought up to date for it. Then it does
+ * nothing and returns false. */
+bool VDC_WriteNow(vdc_t *vdc, uint32_t A, uint8_t V, bool vram_free);
 
 uint8_t VDC_Read(vdc_t *vdc, uint32_t A);
 

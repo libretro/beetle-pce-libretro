@@ -834,6 +834,23 @@ uint8_t VCE_Read(uint32_t A)
    return ret;
 }
 
+/* What a write to one of its halves makes of the color at the address */
+static INLINE uint16_t new_color(uint32_t A, uint8_t V)
+{
+   const uint16_t color = vce.color_table[vce.ctaddress];
+
+   return (A & 1) ? (color & 0x0FF) | ((V & 1) << 8) : (color & 0x100) | V;
+}
+
+/* Whether that needs the picture brought up to date, as its pixels up to here
+ * have the old one */
+static INLINE bool color_needs_sync(uint16_t color)
+{
+   return color != vce.color_table[vce.ctaddress]
+      && (HuCPU.timestamp - vce.last_ts >= (uint32_t)vce.hblank_counter
+            || (!vce.skipframe && in_picture()));
+}
+
 static void write_color(uint16_t color)
 {
    uint16_t *entry = &vce.color_table[vce.ctaddress];
@@ -841,9 +858,7 @@ static void write_color(uint16_t color)
    if (*entry == color)
       return;
 
-   /* The pixels up to here have the old one. */
-   if (     HuCPU.timestamp - vce.last_ts >= (uint32_t)vce.hblank_counter
-         || (!vce.skipframe && in_picture()))
+   if (color_needs_sync(color))
       sync_to(HuCPU.timestamp);
 
    *entry = color;
@@ -876,11 +891,11 @@ void VCE_Write(uint32_t A, uint8_t V)
          break;
 
       case 4:
-         write_color((vce.color_table[vce.ctaddress] & 0x100) | V);
+         write_color(new_color(A, V));
          break;
 
       case 5:
-         write_color((vce.color_table[vce.ctaddress] & 0x0FF) | ((V & 1) << 8));
+         write_color(new_color(A, V));
          vce.ctaddress = (vce.ctaddress + 1) & 0x1FF;
          break;
    }
@@ -973,9 +988,48 @@ static void write_vpc(uint32_t A, uint8_t V)
    }
 }
 
+bool VCE_WriteNow(uint32_t A, uint8_t V)
+{
+   unsigned chip = 0;
+
+   if (A & 0x400)
+   {
+      switch (A & 0x7)
+      {
+         case 0:
+            return false;
+
+         case 4:
+         case 5:
+            if (color_needs_sync(new_color(A, V)))
+               return false;
+            break;
+      }
+
+      VCE_Write(A, V);
+      return true;
+   }
+
+   if (vce.sgfx)
+   {
+      if (A >> 31)
+         A |= vce.st_mode << 4;
+
+      if (A & 0x8)
+         return false;
+
+      chip = (A >> 4) & 1;
+   }
+
+   return VDC_WriteNow(&VDC[chip], A, V, vram_free(chip));
+}
+
 void VCE_WriteVDC(uint32_t A, uint8_t V)
 {
    unsigned chip = 0;
+
+   if (VCE_WriteNow(A, V))
+      return;
 
    if (vce.sgfx)
    {
@@ -991,17 +1045,9 @@ void VCE_WriteVDC(uint32_t A, uint8_t V)
       chip = (A >> 4) & 1;
    }
 
-   if (vram_free(chip) && VDC_WriteVRAM(&VDC[chip], A, V))
-      return;
-
-   if (!VDC_WriteNeedsSync(&VDC[chip], A, V, vram_free(chip)))
-      VDC_Write(&VDC[chip], A, V);
-   else
-   {
-      sync_to(HuCPU.timestamp);
-      VDC_Write(&VDC[chip], A, V);
-      after_access(chip);
-   }
+   sync_to(HuCPU.timestamp);
+   VDC_Write(&VDC[chip], A, V);
+   after_access(chip);
 }
 
 void VCE_SetVDCUnlimitedSprites(bool nospritelimit)

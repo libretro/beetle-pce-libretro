@@ -22,6 +22,7 @@
 
 #include "../mednafen.h"
 #include "huc6280.h"
+#include "vce.h"
 
 #define N_FLAG 0x80
 #define V_FLAG 0x40
@@ -293,10 +294,27 @@ static NO_INLINE int32_t read_slow(HuC6280_t *cpu, int32_t left,
    return count_left(cpu);
 }
 
+/* Most writes to the video chips. They take a cycle more, which is all there is
+ * to it for the CPU, unless an event is due by then. */
+static INLINE bool write_video(HuC6280_t *cpu, int32_t left, uint32_t A,
+      uint8_t V)
+{
+   if (left <= 1)
+      return false;
+
+   time_from_left(cpu, left - 1);
+   time_from_cpu(cpu);
+   return VCE_WriteNow(A, V);
+}
+
 static NO_INLINE int32_t write_slow(HuC6280_t *cpu, int32_t left,
       uint32_t address, uint8_t V)
 {
    const unsigned bank = cpu->MPR[address >> 13];
+
+   if (     bank == 0xFF && !(address & 0x1800)
+         && write_video(cpu, left, address & 0x1FFF, V))
+      return left - 1;
 
    time_from_left(cpu, left);
    time_from_cpu(cpu);
@@ -328,6 +346,9 @@ static NO_INLINE int32_t last_write(HuC6280_t *cpu, int32_t left,
 static NO_INLINE int32_t write_vdc(HuC6280_t *cpu, int32_t left, uint32_t port,
       uint8_t V)
 {
+   if (write_video(cpu, left, 0x80000000U | port, V))
+      return left - 1;
+
    note_irqs(cpu);
    time_from_left(cpu, left);
    time_from_cpu(cpu);

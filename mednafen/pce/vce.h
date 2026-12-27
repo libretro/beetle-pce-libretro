@@ -43,6 +43,11 @@ uint8_t VCE_Read(uint32_t A);
 /* Of a VDC or, in a SuperGrafx, the VPC. Bit 31 of an address is for writes by
  * ST0, ST1 and ST2. */
 void VCE_WriteVDC(uint32_t A, uint8_t V);
+
+/* A write to $0000 to $07FF of the I/O page, if that changes nothing about when
+ * the next event is. Otherwise it does nothing and returns false. */
+bool VCE_WriteNow(uint32_t A, uint8_t V);
+
 uint8_t VCE_ReadVDC(uint32_t A);
 
 int VCE_StateAction(StateMem *sm, int load, int data_only);

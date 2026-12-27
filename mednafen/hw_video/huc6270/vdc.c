@@ -1241,64 +1241,6 @@ bool VDC_ReadNeedsSync(const vdc_t *vdc, uint32_t A, bool vram_free)
    return (A & 0x3) == 0x3 && vdc->select == 0x02 && !vram_free;
 }
 
-bool VDC_WriteNeedsSync(const vdc_t *vdc, uint32_t A, uint8_t V,
-      bool vram_free)
-{
-   uint16_t now;
-
-   if (!(A & 0x2))
-      return false;
-
-   switch (vdc->select)
-   {
-      case 0x00:
-         return false;
-
-      case 0x01:
-      case 0x02:
-         /* The lower half waits for the upper one. */
-         return (A & 0x1)
-            && (!vram_free || vdc->pending_read || vdc->pending_write);
-
-      /* These do nothing if they stay the same, and that is what often goes to
-       * the upper half. */
-      case 0x05: now = vdc->CR;  break;
-      case 0x06: now = vdc->RCR; break;
-      case 0x07: now = vdc->BXR; break;
-      case 0x09: now = vdc->MWR; break;
-      case 0x0a: now = vdc->HSR; break;
-      case 0x0b: now = vdc->HDR; break;
-      case 0x0c: now = vdc->VSR; break;
-      case 0x0d: now = vdc->VDR; break;
-      case 0x0e: now = vdc->VCR; break;
-      case 0x0f: now = vdc->DCR; break;
-
-      default:
-         return true;
-   }
-
-   return ((A & 0x1) ? now >> 8 : now & 0xFF) != V;
-}
-
-/* As VDC_Write() would do it */
-bool VDC_WriteVRAM(vdc_t *vdc, uint32_t A, uint8_t V)
-{
-   if (vdc->select != 0x02 || !(A & 0x2)
-         || vdc->pending_read || vdc->pending_write)
-      return false;
-
-   if (!(A & 0x1))
-      vdc->write_latch = V;
-   else
-   {
-      vdc->pending_write_addr  = vdc->MAWR;
-      vdc->pending_write_latch = vdc->write_latch | (V << 8);
-      vdc->MAWR               += vram_inc_tab[(vdc->CR >> 11) & 0x3];
-      write_vram(vdc, vdc->pending_write_addr, vdc->pending_write_latch);
-   }
-
-   return true;
-}
 
 uint8_t VDC_Read(vdc_t *vdc, uint32_t A)
 {
@@ -1421,6 +1363,68 @@ void VDC_Write(vdc_t *vdc, uint32_t A, uint8_t V)
    }
 
 #undef SET_HALF
+}
+
+bool VDC_WriteNow(vdc_t *vdc, uint32_t A, uint8_t V, bool vram_free)
+{
+   const unsigned msb = A & 1;
+   uint16_t now;
+
+   if (!(A & 0x2))
+   {
+      if (!msb)
+         vdc->select = V & 0x1F;
+      return true;
+   }
+
+   vram_free = vram_free && !vdc->pending_read && !vdc->pending_write;
+
+   switch (vdc->select)
+   {
+      /* What goes to VRAM, with its address. The lower half waits for the upper
+       * one. */
+      case 0x02:
+         if (!msb)
+            vdc->write_latch = V;
+         else
+         {
+            if (!vram_free)
+               return false;
+
+            vdc->pending_write_addr  = vdc->MAWR;
+            vdc->pending_write_latch = vdc->write_latch | (V << 8);
+            vdc->MAWR               += vram_inc_tab[(vdc->CR >> 11) & 0x3];
+            write_vram(vdc, vdc->pending_write_addr,
+                  vdc->pending_write_latch);
+         }
+         return true;
+
+      case 0x01:
+         if (msb && !vram_free)
+            return false;
+         /* Fall through */
+      case 0x00:
+         VDC_Write(vdc, A, V);
+         return true;
+
+      /* These do nothing if they stay the same, and that is what often goes to
+       * the upper half. */
+      case 0x05: now = vdc->CR;  break;
+      case 0x06: now = vdc->RCR; break;
+      case 0x07: now = vdc->BXR; break;
+      case 0x09: now = vdc->MWR; break;
+      case 0x0a: now = vdc->HSR; break;
+      case 0x0b: now = vdc->HDR; break;
+      case 0x0c: now = vdc->VSR; break;
+      case 0x0d: now = vdc->VDR; break;
+      case 0x0e: now = vdc->VCR; break;
+      case 0x0f: now = vdc->DCR; break;
+
+      default:
+         return false;
+   }
+
+   return (msb ? now >> 8 : now & 0xFF) == V;
 }
 
 void VDC_Init(vdc_t *vdc)
