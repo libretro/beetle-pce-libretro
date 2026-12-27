@@ -15,6 +15,8 @@ extern int setting_pce_cddavolume;
 extern int setting_pce_adpcmvolume;
 extern int setting_pce_cdpsgvolume;
 extern int setting_pce_adpcmextraprec;
+extern int setting_pce_cdignoreerrors;
+extern int setting_pce_channel_volume[6];
 extern int setting_pce_resamp_quality;
 extern int setting_pce_sound_resample;
 extern int setting_pce_multitap;

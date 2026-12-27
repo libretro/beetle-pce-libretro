@@ -39,6 +39,9 @@
  * and push each other out of the smaller ones before the frontend reads them */
 #define FB_PITCH  2112
 
+/* In a row */
+#define FRAMESKIP_MAX 30
+
 #define MAX_PLAYERS 5
 #define MAX_BUTTONS 15
 
@@ -100,6 +103,16 @@ static unsigned video_height;
 static uint64_t video_frames;
 static uint64_t audio_frames;
 static size_t state_size;
+
+static int frameskip;                   /* One of these */
+enum { FRAMESKIP_OFF = 0, FRAMESKIP_AUTO, FRAMESKIP_MANUAL };
+static int frameskip_threshold = 33;    /* How full the buffer is, in percent */
+static unsigned frames_skipped;         /* In a row */
+static unsigned audio_latency;          /* In milliseconds, for the frontend */
+static bool audio_latency_changed;
+static bool audio_buffer_active;
+static bool audio_buffer_underrun;      /* Soon */
+static unsigned audio_buffer_occupancy;
 
 static bool palette_valid;              /* current_palette is what the core uses */
 static const uint8_t *current_palette;
@@ -690,8 +703,60 @@ static void check_load_variables(void)
    }
 }
 
+static void RETRO_CALLCONV audio_buffer_status(bool active,
+      unsigned occupancy, bool underrun_likely)
+{
+   audio_buffer_active    = active;
+   audio_buffer_occupancy = occupancy;
+   audio_buffer_underrun  = underrun_likely;
+}
+
+/* Skipping needs to know of an underrun before it is there, and so some more
+ * latency. */
+static void set_frameskip(int mode)
+{
+   struct retro_audio_buffer_status_callback status;
+
+   if (mode == frameskip)
+      return;
+
+   frameskip              = mode;
+   frames_skipped         = 0;
+   audio_latency          = 0;
+   audio_latency_changed  = true;
+   audio_buffer_active    = false;
+   status.callback        = audio_buffer_status;
+
+   if (mode == FRAMESKIP_OFF)
+      environ_cb(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, NULL);
+   else if (environ_cb(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK,
+            &status))
+      audio_latency       = 128;        /* 6 frames, in steps of 32 */
+   else if (log_cb)
+      log_cb(RETRO_LOG_WARN, "The frontend does not tell how full its audio"
+            " buffer is. No frames are skipped.\n");
+}
+
+static bool skip_this_frame(void)
+{
+   /* There has to be a picture to repeat. */
+   if (     audio_buffer_active && video_frames
+         && frames_skipped < FRAMESKIP_MAX
+         && ((frameskip == FRAMESKIP_AUTO) ? audio_buffer_underrun
+            : (frameskip == FRAMESKIP_MANUAL)
+            && audio_buffer_occupancy < (unsigned)frameskip_threshold))
+   {
+      frames_skipped++;
+      return true;
+   }
+
+   frames_skipped = 0;
+   return false;
+}
+
 static void check_variables(void)
 {
+   static const char *const skips[]    = { "disabled", "auto", "manual", NULL };
    static const char *const aspects[]  = { "auto", "6:5", "4:3", "uncorrected", NULL };
    static const char *const scalings[] = { "auto", "lores", "hires", NULL };
    static const char *const turbos[]   = { "disabled", "toggle", "always", NULL };
@@ -699,6 +764,7 @@ static void check_variables(void)
    unsigned i;
    const char *value;
    int cdspeed = (int)setting_pce_cdspeed;
+   int skip    = frameskip;
 
    get_option_int("pce_ocmultiplier", &setting_pce_overclocked);
    get_option_int("pce_initial_scanline", &setting_pce_initial_scanline);
@@ -714,6 +780,8 @@ static void check_variables(void)
          setting_pce_nospritelimit != 0);
    setting_pce_adpcmextraprec = get_option_is("pce_adpcmextraprec", "12-bit",
          setting_pce_adpcmextraprec != 0);
+   setting_pce_cdignoreerrors = get_option_is("pce_cdignoreerrors", "enabled",
+         setting_pce_cdignoreerrors != 0);
    setting_pce_multitap       = get_option_is("pce_multitap", "enabled",
          setting_pce_multitap != 0);
    use_palette                = get_option_is("pce_palette", "Composite",
@@ -721,6 +789,18 @@ static void check_variables(void)
 
    get_option_index("pce_aspect_ratio", aspects, &aspect_ratio);
    get_option_index("pce_scaling", scalings, &setting_pce_scaling);
+
+   get_option_index("pce_frameskip", skips, &skip);
+   get_option_int("pce_frameskip_threshold", &frameskip_threshold);
+   set_frameskip(skip);
+
+   for (i = 0; i < ARRAY_SIZE(setting_pce_channel_volume); i++)
+   {
+      char key[] = "pce_sound_channel_0_volume";
+
+      key[18]    = (char)('0' + i);
+      get_option_int(key, &setting_pce_channel_volume[i]);
+   }
 
    if ((value = get_option("pce_h_overscan")))
    {
@@ -1075,6 +1155,7 @@ void retro_run(void)
    bpp_t *fb;
    bool updated           = false;
    bool resized           = false;
+   bool repeat            = false;
    int av_enable          = 0;
    const uint8_t *palette = use_palette ? composite_palette : NULL;
 
@@ -1094,7 +1175,16 @@ void retro_run(void)
    if (!environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable))
       av_enable                 = RETRO_AV_ENABLE_VIDEO | RETRO_AV_ENABLE_AUDIO;
 
+   if (audio_latency_changed)
+   {
+      environ_cb(RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY, &audio_latency);
+      audio_latency_changed     = false;
+   }
+
    spec.skip                    = !(av_enable & RETRO_AV_ENABLE_VIDEO);
+   if (frameskip && !spec.skip)
+      repeat                    = skip_this_frame();
+   spec.skip                    = spec.skip || repeat;
    spec.SoundBuf                = (av_enable & RETRO_AV_ENABLE_AUDIO)
       ? sound_buf : NULL;
    spec.SoundBufMaxSize         = sizeof(sound_buf) / sizeof(sound_buf[0]) / 2;
@@ -1122,7 +1212,8 @@ void retro_run(void)
             blur_line(fb + y * FB_PITCH, video_width, i & 1);
    }
 
-   video_cb(fb, video_width, video_height, FB_PITCH * sizeof(bpp_t));
+   video_cb(repeat ? NULL : fb, video_width, video_height,
+         FB_PITCH * sizeof(bpp_t));
    if (spec.SoundBufSize)
       audio_batch_cb(spec.SoundBuf, spec.SoundBufSize);
 
@@ -1300,6 +1391,10 @@ bool retro_load_game(const struct retro_game_info *info)
    }
 
    set_input_descriptors();
+
+   /* The frontend has to be told for each game. */
+   frameskip             = FRAMESKIP_OFF;
+   audio_latency_changed = false;
 
    check_load_variables();
    check_variables();

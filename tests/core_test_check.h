@@ -475,8 +475,9 @@ static int check_across_pages(void)
 }
 
 /* A square wave of 32 samples of 254 clocks on the left, and once it is off,
- * silence: whatever went up has come down again. */
-static int check_tone(void)
+ * silence: whatever went up has come down again. "volume" is that of the
+ * channel, and "tone" gets how loud it is. */
+static int check_tone(const char *volume, int *tone)
 {
    enum { FRAMES = 60 };
    static const uint8_t regs[][2] = {
@@ -509,7 +510,11 @@ static int check_tone(void)
    tiny_op(0x8d, 0x0804);
    tiny_loop(loop);
 
-   if (!start("tiny.pce", tiny, BANK, "pce"))
+   opt_key[opt_count]   = "pce_sound_channel_0_volume";
+   opt_val[opt_count++] = volume;
+   ok                   = start("tiny.pce", tiny, BANK, "pce");
+   opt_count--;
+   if (!ok)
       return 0;
    record = (int16_t*)calloc(3 * FRAMES, 1100 * 4);
    for (j = 0; j < FRAMES; j++)
@@ -538,6 +543,60 @@ static int check_tone(void)
    free(record);
    record = NULL;
    stop();
+   *tone  = peak;
+   return ok;
+}
+
+static int check_channel_volume(void)
+{
+   int full, half;
+
+   return check_tone("100", &full) && check_tone("50", &half)
+      && abs(full - 2 * half) <= 3;
+}
+
+/* A frame that is skipped has its sound, and leaves the same state. There is a
+ * picture again after 30 of them at the latest. */
+static int check_frameskip(void)
+{
+   uint64_t state = 0;
+   unsigned pass, i;
+   int ok         = 1;
+
+   for (pass = 0; ok && pass < 3; pass++)
+   {
+      /* Not at all, by the frontend's word, and by how full its buffer is */
+      static const char *const modes[]  = { "disabled", "auto", "manual" };
+      static const unsigned expected[3] = { 0, 97, 97 };
+
+      buffer_status        = NULL;
+      min_latency          = 0;
+      opt_key[opt_count]   = "pce_frameskip";
+      opt_val[opt_count++] = modes[pass];
+      ok                   = start("rom.pce", rom, ROM_SIZE, "pce");
+      opt_count--;
+      if (!ok)
+         return 0;
+
+      ok      = !buffer_status == !pass;
+      repeats = 0;
+      for (i = 0; i < 160; i++)
+      {
+         const int low = i >= 20 && i < 120;
+         if (buffer_status)
+            buffer_status(true, low ? 32 : 33, low && pass == 1);
+         core.run();
+         ok = ok && video_calls == i + 1;
+      }
+      ok      = ok && repeats == expected[pass]
+         && (min_latency >= 100) == (pass != 0);
+
+      hashing = 1;
+      run_frames(0);
+      ok      = ok && (!pass || hashes.state == state);
+      state   = hashes.state;
+      stop();
+   }
    return ok;
 }
 
@@ -2186,6 +2245,7 @@ static int run_checks(void)
    build_rom(1, 0);
    failed += report("one video frame and steady audio per run",
          check_pacing());
+   failed += report("frameskip", check_frameskip());
    failed += report("state replay", check_replay("rom.pce", "pce"));
 
    dirty_heap(0x00);
@@ -2238,7 +2298,8 @@ static int run_checks(void)
    failed += report("SuperGrafx by extension", check_supergrafx());
    failed += report("interrupts while the program waits", check_waiting());
    failed += report("instruction across two pages", check_across_pages());
-   failed += report("tone of the PSG", check_tone());
+   failed += report("tone of the PSG, and the volume of a channel",
+         check_channel_volume());
    failed += report("writes to the PSG", check_tone_writes());
    failed += report("cheats", check_cheats());
    failed += report("scroll writes", check_scroll_writes());
@@ -2313,6 +2374,21 @@ static int run_checks(void)
    ok      = session(&b, disc_raw_cue, "cue", 400);
    failed += report("damaged raw sectors are corrected",
          ok && a.video == b.video && a.audio == b.audio);
+
+   opt_key[opt_count]   = "pce_cdignoreerrors";
+   opt_val[opt_count++] = "enabled";
+   ok      = session(&b, disc_cue, "cue", 400);
+   failed += report("read errors are ignored: none",
+         ok && a.video == b.video && a.audio == b.audio);
+   ok      = session(&b, disc_raw_cue, "cue", 400);
+   failed += report("read errors are ignored: raw sectors",
+         ok && a.video != b.video);
+   opt_val[opt_count - 1] = "disabled";
+   ok      = session(&b, disc_raw_cue, "cue", 400);
+   failed += report("damaged raw sectors are corrected again",
+         ok && a.video == b.video && a.audio == b.audio);
+   opt_count--;
+
    ok      = session(&b, disc_ccd, "ccd", 400);
    failed += report("ccd/img/sub",
          ok && a.video == b.video && a.audio == b.audio);

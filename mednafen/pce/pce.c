@@ -198,7 +198,12 @@ static void SetCDSettings(void)
    settings.CD_Speed             = setting_pce_cdspeed;
 
    PCECD_SetSettings(&settings);
-   PSG_SetVolume(0.678 * ((double)setting_pce_cdpsgvolume / 100));
+}
+
+static void SetPSGVolume(void)
+{
+   PSG_SetVolume(PCE_IsCD ? 0.678 * setting_pce_cdpsgvolume / 100 : 1.0,
+         setting_pce_channel_volume);
 }
 
 static void SetResampler(void)
@@ -259,6 +264,7 @@ static int LoadCommon(void)
    VCE_SetShowHorizOS(setting_pce_h_overscan != 0);
 
    PSG_Init(mixer, psgrevision);
+   SetPSGVolume();
 
    SetResampler();
 
@@ -681,6 +687,7 @@ void SettingsChanged(void)
 
    if (PCE_IsCD)
       SetCDSettings();
+   SetPSGVolume();
 
    HuC6280_SetOverclock(setting_pce_overclocked);
 

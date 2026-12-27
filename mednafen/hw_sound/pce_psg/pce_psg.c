@@ -39,8 +39,17 @@ enum
    OUT_ACCUM            /* The average of the waveform */
 };
 
+/* By the reduction of the volume */
 typedef struct
 {
+   int32_t level[32];
+   int32_t wave[32][32];        /* For each sample */
+} volume_t;
+
+typedef struct
+{
+   const volume_t *volume;
+
    int32_t counter;
    uint32_t freq_cache;
    int32_t noisecount;
@@ -83,11 +92,12 @@ static struct
    int32_t accum_bias;          /* What counts as 0 in samp_accum */
    mixer_t *mixer;
 
-   int32_t dbtable_volonly[32];
-   int32_t dbtable[32][32];
+
+   volume_t common;             /* For all channels at 100% */
+   volume_t own[CHANNELS];
 } psg;
 
-void PSG_SetVolume(double volume)
+static void make_volume(volume_t *out, double volume)
 {
    int vl, samp;
 
@@ -101,15 +111,34 @@ void PSG_SetVolume(double volume)
       if (vl == 0x1F)
          scale = 0;
 
-      psg.dbtable_volonly[vl] = (int32_t)(scale * 65536 + 0.5);
+      out->level[vl] = (int32_t)(scale * 65536 + 0.5);
 
       for (samp = 0; samp < 32; samp++)
       {
          const int eff_samp = samp * 2
             - ((psg.revision == PSG_HUC6280) ? 0 : 0x1F);
 
-         psg.dbtable[vl][samp] = (int32_t)floor(scale * eff_samp * 128
+         out->wave[vl][samp] = (int32_t)floor(scale * eff_samp * 128
                + 0.5);
+      }
+   }
+}
+
+void PSG_SetVolume(double volume, const int *channels)
+{
+   unsigned i;
+
+   make_volume(&psg.common, volume);
+
+   for (i = 0; i < CHANNELS; i++)
+   {
+      channel_t *ch = &psg.channel[i];
+
+      ch->volume    = &psg.common;
+      if (channels && channels[i] != 100)
+      {
+         make_volume(&psg.own[i], volume * channels[i] / 100);
+         ch->volume = &psg.own[i];
       }
    }
 }
@@ -129,8 +158,8 @@ static INLINE void put(int32_t timestamp, channel_t *ch, int32_t l, int32_t r)
 
 static void put_sample(int32_t timestamp, channel_t *ch, unsigned sample)
 {
-   put(timestamp, ch, psg.dbtable[ch->vl[0]][sample],
-         psg.dbtable[ch->vl[1]][sample]);
+   put(timestamp, ch, ch->volume->wave[ch->vl[0]][sample],
+         ch->volume->wave[ch->vl[1]][sample]);
 }
 
 static void put_output(int32_t timestamp, channel_t *ch)
@@ -149,8 +178,8 @@ static void put_output(int32_t timestamp, channel_t *ch)
          {
             const int32_t accum = ch->samp_accum - psg.accum_bias;
             put(timestamp, ch,
-                  (psg.dbtable_volonly[ch->vl[0]] * accum + (1 << 12)) >> 13,
-                  (psg.dbtable_volonly[ch->vl[1]] * accum + (1 << 12)) >> 13);
+                  (ch->volume->level[ch->vl[0]] * accum + (1 << 12)) >> 13,
+                  (ch->volume->level[ch->vl[1]] * accum + (1 << 12)) >> 13);
          }
          break;
 
@@ -303,8 +332,8 @@ static void run_channel(unsigned chnum, int32_t timestamp)
       return;
    }
 
-   left    = psg.dbtable[ch->vl[0]];
-   right   = psg.dbtable[ch->vl[1]];
+   left    = ch->volume->wave[ch->vl[0]];
+   right   = ch->volume->wave[ch->vl[1]];
    index   = ch->waveform_index;
    counter = ch->counter;
 
@@ -580,9 +609,11 @@ void PSG_Power(int32_t timestamp)
       const int32_t ts    = ch->lastts;
       const int32_t l     = ch->prev[0];
       const int32_t r     = ch->prev[1];
+      const volume_t *vol = ch->volume;
 
       /* These values are mostly guesses. */
       memset(ch, 0, sizeof(*ch));
+      ch->volume          = vol;
       ch->lastts          = ts;
       ch->prev[0]         = l;
       ch->prev[1]         = r;
@@ -607,7 +638,7 @@ void PSG_Init(mixer_t *mixer, int revision)
    /* Half of 32 samples with 5 bits each */
    psg.accum_bias = (revision == PSG_HUC6280) ? 0 : 496;
 
-   PSG_SetVolume(1.0);
+   PSG_SetVolume(1.0, NULL);
    PSG_Power(0);
 }
 

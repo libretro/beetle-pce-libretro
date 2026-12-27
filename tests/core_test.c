@@ -100,6 +100,9 @@ static unsigned messages;
 static unsigned width_max;
 static int count_mixed;               /* Look for lines that start with */
 static unsigned mixed_lines;          /* more than one color */
+static unsigned repeats;              /* Frames without a new picture */
+static retro_audio_buffer_status_callback_t buffer_status;
+static unsigned min_latency;
 static int look_down;                 /* Take a pixel of each line */
 static uint16_t column[256];
 static size_t audio_frames;
@@ -243,6 +246,13 @@ static bool RETRO_CALLCONV environment(unsigned cmd, void *data)
          if (data)
             *(int*)data = state_context;
          return true;
+      case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
+         buffer_status = data ? ((const struct
+                  retro_audio_buffer_status_callback*)data)->callback : NULL;
+         return true;
+      case RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY:
+         min_latency = *(const unsigned*)data;
+         return true;
       case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
          if (av_flags >= 0)
          {
@@ -319,6 +329,8 @@ static void RETRO_CALLCONV video_refresh(const void *data, unsigned width,
    unsigned y;
    unsigned dim[2];
    video_calls++;
+   if (!data)
+      repeats++;
    if (width > width_max)
       width_max = width;
    if (count_mixed && data && width <= 2048 && bpp == 2)

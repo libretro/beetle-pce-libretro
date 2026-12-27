@@ -22,6 +22,7 @@
 #include <file/file_path.h>
 #include <string/stdstring.h>
 
+#include "../settings.h"
 #include "cd_image_priv.h"
 
 #define LBA_MIN (-150)
@@ -91,7 +92,8 @@ int cd_image_read_data(cd_image_t *cd, uint8_t *buf, int32_t lba,
       }
 
       mode = sector[15];
-      if ((mode == 1 || mode == 2) && sector_lec_check(sector, mode == 2))
+      if ((mode == 1 || mode == 2) && (setting_pce_cdignoreerrors
+               || sector_lec_check(sector, mode == 2)))
       {
          *data = sector + (mode == 2 ? 24 : 16);
          return mode;
@@ -105,7 +107,12 @@ int cd_image_read_data(cd_image_t *cd, uint8_t *buf, int32_t lba,
       cd->read_raw(cd, buf, lba);
 
    mode = buf[15];
-   if ((mode != 1 && mode != 2) || !sector_lec_validate(buf, mode == 2))
+   if (mode != 1 && mode != 2)
+      return 0;
+
+   /* If they are to be ignored, nothing is corrected either: the codes may be
+    * those from before the data was changed. */
+   if (!setting_pce_cdignoreerrors && !sector_lec_validate(buf, mode == 2))
       return 0;
 
    *data = buf + (mode == 2 ? 24 : 16);
