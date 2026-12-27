@@ -90,6 +90,9 @@ typedef struct
 /* Returns 0 if the section is damaged, or missing without being optional */
 int MDFNSS_StateAction(StateMem *st, int load, int data_only, SFORMAT *sf, const char *name, bool optional);
 
+/* If the state that is being loaded has this section */
+bool MDFNSS_HasSection(const StateMem *st, const char *name);
+
 /* What a field takes up in a state */
 size_t MDFNSS_FieldSize(const char *name, size_t size);
 

@@ -16,4 +16,7 @@ int SysCardPSG_Run(void);
 
 int SysCardPSG_StateAction(StateMem *sm, int load, int data_only);
 
+/* The other card only leaves its settings. What it played stops. */
+void SysCardPSG_ChangeCard(int to_ours);
+
 #endif

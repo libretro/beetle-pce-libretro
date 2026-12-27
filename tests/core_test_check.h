@@ -1900,6 +1900,99 @@ static int check_built_in_card(void)
    return ok;
 }
 
+/* Where a section of a state starts, 0 without it */
+static size_t find_section(const uint8_t *state, size_t size, const char *name)
+{
+   size_t at = 32;
+
+   while (at + 36 <= size && state[at])
+   {
+      const uint8_t *len = state + at + 32;
+
+      if (!strncmp((const char*)state + at, name, 32))
+         return at;
+      at += 36 + (len[0] | (len[1] << 8) | ((size_t)len[2] << 16)
+            | ((size_t)len[3] << 24));
+   }
+   return 0;
+}
+
+/* A state from the other kind of system card, a real one or the built-in one.
+ * It is taken while the program waits for a picture. Otherwise, nothing
+ * changes. */
+static int check_other_card(void)
+{
+   unsigned i;
+   size_t at, size, other_size;
+   uint8_t *state, *other, *now;
+   uint8_t *bin       = write_boot_disc();
+   const uint8_t *ram = NULL;
+   int ok             = 0;
+
+   remove(disc_bios);
+   if (start(disc_two_cue, NULL, 0, "cue"))
+   {
+      size   = core.serialize_size();
+      state  = (uint8_t*)calloc(1, size);
+      now    = (uint8_t*)calloc(1, size);
+      ram    = (const uint8_t*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+
+      for (i = 0; i < 420; i++)
+         core.run();
+      ok     = core.serialize(state, size) && boot_results(bin);
+      at     = find_section(state, size, "SYSCARD");
+      stop();
+
+      /* One that does not have the same calls. That it goes on as before shows
+       * by its state. */
+      build_bios(1);
+      write_bios();
+      if (ok && at && start(disc_two_cue, NULL, 0, "cue"))
+      {
+         for (i = 0; i < 30; i++)
+            core.run();
+         other_size = core.serialize_size();
+         other      = (uint8_t*)calloc(2, other_size);
+         ok         = core.serialize(other, other_size)
+            && !core.unserialize(state, size)
+            && core.serialize(other + other_size, other_size)
+            && !memcmp(other, other + other_size, other_size);
+         stop();
+
+         remove(disc_bios);
+         ok         = ok && start(disc_two_cue, NULL, 0, "cue");
+         if (ok)
+         {
+            unsigned count;
+
+            ram     = (const uint8_t*)core.get_memory_data(
+                  RETRO_MEMORY_SYSTEM_RAM);
+            for (i = 0; i < 3; i++)
+               core.run();
+            ok      = core.serialize(now, size)
+               && !core.unserialize(other, other_size);
+
+            /* As a real card would have it, with nothing of the built-in one */
+            put_32(state + 20, (uint32_t)at);
+            ok      = ok && core.unserialize(state, at);
+            count   = ram[0x50];
+            for (i = 0; i < 20; i++)
+               core.run();
+            ok      = ok && ((ram[0x50] - count) & 0xff) >= 19
+               && core.unserialize(now, size);
+            stop();
+         }
+         free(other);
+      }
+      else
+         ok = 0;
+      free(state);
+      free(now);
+   }
+   free(bin);
+   return ok;
+}
+
 static int run_checks(void)
 {
    hashes_t a, b;
@@ -1992,6 +2085,7 @@ static int run_checks(void)
    failed += report("disc without a file for the system card",
          !check_missing(disc_cue, "cue"));
    failed += report("built-in system card", check_built_in_card());
+   failed += report("state from the other system card", check_other_card());
    build_bios(1);
    write_bios();
    failed += report("CD state replay", check_replay(disc_cue, "cue"));

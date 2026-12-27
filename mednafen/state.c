@@ -223,6 +223,23 @@ static int read_fields(StateMem *st, const SFORMAT *list, uint32_t size)
    return st->loc == end;
 }
 
+bool MDFNSS_HasSection(const StateMem *st, const char *name)
+{
+   char header[32];
+   uint32_t size;
+   StateMem at = *st;
+
+   while (smem_read(&at, header, sizeof(header)) && smem_read32le(&at, &size))
+   {
+      if (!strncmp(header, name, sizeof(header)))
+         return true;
+      if (!smem_skip(&at, size))
+         break;
+   }
+
+   return false;
+}
+
 int MDFNSS_StateAction(StateMem *st, int load, int data_only, SFORMAT *sf,
       const char *name, bool optional)
 {

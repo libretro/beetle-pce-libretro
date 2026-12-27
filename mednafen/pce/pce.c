@@ -576,7 +576,7 @@ void Emulate(EmulateSpecStruct *espec)
    VCE_EndFrame(&espec->DisplayRect);
 }
 
-int StateAction(StateMem *sm, int load, int data_only)
+static int machine_state(StateMem *sm, int load, int data_only)
 {
    static uint32_t clock_base;
 
@@ -601,13 +601,58 @@ int StateAction(StateMem *sm, int load, int data_only)
    ret &= PSG_StateAction(sm, load, data_only);
    ret &= INPUT_StateAction(sm, HuCPU.timestamp, load, data_only);
    ret &= HuC_StateAction(sm, load, data_only);
-   if (HuCPU.Trap)
+   if (HuCPU.Trap && (!load || MDFNSS_HasSection(sm, "SYSCARD")))
       ret &= SysCard_StateAction(sm, load, data_only);
 
    if (load)
       SetClockBase(clock_base % 12);
 
    return ret;
+}
+
+/* One that was saved with a real system card while this is the built-in one, or
+ * the other way around. What each does in the middle of a call is its own, so
+ * that this is not always possible. Then the game goes on as it was. */
+static int load_from_other_card(StateMem *sm, int data_only)
+{
+   StateMem kept;
+   int ret           = 0;
+   const bool ours   = HuCPU.Trap != NULL;
+
+   memset(&kept, 0, sizeof(kept));
+   if (!MDFNSS_SaveSM(&kept) || !(kept.data = (uint8_t*)malloc(kept.len)))
+      return 0;
+   kept.capacity     = kept.len;
+   kept.loc          = 0;
+   kept.len          = 0;
+
+   if (MDFNSS_SaveSM(&kept))
+   {
+      if (ours)
+         SysCard_Power();
+      ret            = machine_state(sm, 1, data_only)
+         && (ours || SysCard_StateAction(sm, 1, data_only))
+         && SysCard_ChangeCard(ours);
+
+      if (!ret)
+      {
+         MDFN_DispMessage("This state needs the system card it was saved with");
+         kept.loc    = 0;
+         MDFNSS_LoadSM(&kept);
+      }
+   }
+
+   free(kept.data);
+   return ret;
+}
+
+int StateAction(StateMem *sm, int load, int data_only)
+{
+   if (     load && PCE_IsCD
+         && MDFNSS_HasSection(sm, "SYSCARD") != (HuCPU.Trap != NULL))
+      return load_from_other_card(sm, data_only);
+
+   return machine_state(sm, load, data_only);
 }
 
 void PCE_Power(void)

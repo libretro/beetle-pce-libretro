@@ -2759,6 +2759,59 @@ void SysCard_Power(void)
    SysCardPSG_Power();
 }
 
+/* A game can only be in one of its calls for long that all start over just as
+ * well: the wait for the next picture. */
+int SysCard_ChangeCard(int to_ours)
+{
+   enum { VSYNC = 0xE000 + 41 * 3, JSR = 0x20, JMP = 0x4C, STACK = 0x2100 };
+   unsigned at     = HuCPU.S + 1;
+   const job_t *job = to_ours ? NULL : top_job();
+
+   if (HuCPU.MPR[7])
+      return 0;
+
+   /* That it is one with the same calls */
+   if (!to_ours && (!HuCPU.FastMap[0] || HuCPU.FastMap[0][41 * 3] != JMP))
+      return 0;
+
+   /* ADPCM that is played while the disc is read goes on by interrupts. */
+   if (to_ours ? (in(0x1802) & CD_IRQ_HALF) : cplay.active)
+      return 0;
+
+   if (HuCPU.PC >= 0xE000)
+   {
+      uint32_t from, to;
+
+      if (at > 0xFE)
+         return 0;
+
+      /* By the call that it goes back to, or by the jump that this went to.
+       * There is only I/O before $2000. */
+      from  = rd16(STACK + at) - 2;
+      if (from < 0x2000 || from >= 0xE000 - 2 || rd(from) != JSR)
+         return 0;
+      to    = rd16(from + 1);
+      if (to >= 0x2000 && to < 0xE000 - 2 && rd(to) == JMP)
+         to = rd16(to + 1);
+      if (to != VSYNC)
+         return 0;
+
+      HuCPU.PC = VSYNC;
+      if (job)
+         HuCPU.P |= job->carry & I_FLAG;
+      at += 2;
+   }
+
+   /* Nothing may go back into the other one. This can also be data. */
+   for (; at < 0xFF; at++)
+      if (rd16(STACK + at) >= 0xE000)
+         return 0;
+
+   job_count = 0;
+   SysCardPSG_ChangeCard(to_ours);
+   return 1;
+}
+
 /* Up to "address", all of it is bytes. */
 #define JOB_BYTES offsetof(job_t, address)
 #define JOB_SIZE  (JOB_BYTES + 5 * 4)

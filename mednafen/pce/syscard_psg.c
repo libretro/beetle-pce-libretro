@@ -36,6 +36,20 @@
 /* $20E7: how it is called */
 #define MAIN_SYNC   0x20E7
 #define BY_VSYNC    0x01
+#define IDLE        0x80
+
+/* Where a card keeps the settings */
+#define INDEX_ADR      0x22D0
+#define WAVE_ADR       0x22D2
+#define ENVELOPE_ADR   0x22D5
+#define FM_ADR         0x22D7
+#define PE_ADR         0x22D9
+#define PERCUSSION_ADR 0x22DB
+#define CALLS          0x22DD   /* Of the timer that are left out */
+#define STATUS         0x22DE
+#define TIMER_MODE     0x22DF
+#define TRACK_BANKS    0x22EB
+#define ALL_STOPPED    0xC0
 
 enum { BY_OFF = 1, BY_ASTOP };
 
@@ -1026,9 +1040,21 @@ static void stop(unsigned group, uint8_t which)
       driver.paused[group] = 1;
 }
 
+static void wr16(uint32_t address, uint32_t value)
+{
+   SysCard_Write(address, (uint8_t)value);
+   SysCard_Write(address + 1, (uint8_t)(value >> 8));
+}
+
 static void init(uint8_t mode)
 {
-   static const uint8_t reloads[6] = { 115, 115, 115, 57, 28, 22 };
+   static const uint8_t reloads[6]   = { 115, 115, 115, 57, 28, 22 };
+   /* What a card has there then, so that it can go on from here */
+   static const uint8_t others[6][2] =
+   {
+      { 0xE1, 0x80 }, { 0xE3, 0xD3 }, { 0xE6, 0x06 },
+      { 0xE7, 0x08 }, { 0xE8, 0x20 }, { 0xEA, 0x60 }
+   };
    int i;
 
    if (!waves_ready)
@@ -1041,6 +1067,12 @@ static void init(uint8_t mode)
    driver.stopped   = 0;
 
    driver.reload    = reloads[driver.mode];
+
+   SysCard_Write(CALLS, (uint8_t)(main_calls() - 1));
+   SysCard_Write(STATUS, ALL_STOPPED);
+   SysCard_Write(TIMER_MODE, (uint8_t)driver.mode);
+   for (i = 0; i < (int)(sizeof(others) / sizeof(others[0])); i++)
+      SysCard_Write(others[i][0] + 0x2200, others[i][1]);
 
    for (i = CHANNELS - 1; i >= 0; i--)
    {
@@ -1062,7 +1094,7 @@ uint8_t SysCardPSG_Call(uint8_t function, uint8_t al, uint8_t ah)
    {
       case 0: /* PSG_ON */
          driver.running    = 1;
-         SysCard_Write(MAIN_SYNC, 0x80 | (al & BY_VSYNC));
+         SysCard_Write(MAIN_SYNC, IDLE | (al & BY_VSYNC));
          if (!(al & BY_VSYNC))
             SysCard_Out(0x0C01, 1);
          break;
@@ -1081,30 +1113,37 @@ uint8_t SysCardPSG_Call(uint8_t function, uint8_t al, uint8_t ah)
       case 3: /* PSG_BANK */
          driver.banks[0]   = al;
          driver.banks[1]   = ah;
+         wr16(TRACK_BANKS, ax);
          break;
 
       case 4: /* PSG_TRACK */
          driver.index      = ax;
+         wr16(INDEX_ADR, ax);
          break;
 
       case 5: /* PSG_WAVE */
          driver.waves      = ax;
+         wr16(WAVE_ADR, ax);
          break;
 
       case 6: /* PSG_ENV */
          driver.envelopes  = ax;
+         wr16(ENVELOPE_ADR, ax);
          break;
 
       case 7: /* PSG_FM */
          driver.fms        = ax;
+         wr16(FM_ADR, ax);
          break;
 
       case 8: /* PSG_PE */
          driver.pes        = ax;
+         wr16(PE_ADR, ax);
          break;
 
       case 9: /* PSG_PC */
          driver.percussion = ax;
+         wr16(PERCUSSION_ADR, ax);
          break;
 
       case 10: /* PSG_TEMPO */
@@ -1187,6 +1226,37 @@ void SysCardPSG_Power(void)
 
    if (!waves_ready)
       make_waves();
+}
+
+void SysCardPSG_ChangeCard(int to_ours)
+{
+   const int32_t index = rd16(INDEX_ADR);
+
+   SysCardPSG_Power();
+
+   /* The program does not use it. */
+   if (!index)
+      return;
+
+   silence();
+   SysCard_Write(STATUS, ALL_STOPPED);
+   SysCard_Write(MAIN_SYNC, SysCard_Read(MAIN_SYNC) | IDLE);
+
+   if (to_ours)
+   {
+      const uint8_t mode = SysCard_Read(TIMER_MODE);
+
+      driver.running     = 1;
+      driver.mode        = (mode < 6) ? mode : 2;
+      driver.index       = index;
+      driver.waves       = rd16(WAVE_ADR);
+      driver.envelopes   = rd16(ENVELOPE_ADR);
+      driver.fms         = rd16(FM_ADR);
+      driver.pes         = rd16(PE_ADR);
+      driver.percussion  = rd16(PERCUSSION_ADR);
+      driver.banks[0]    = SysCard_Read(TRACK_BANKS);
+      driver.banks[1]    = SysCard_Read(TRACK_BANKS + 1);
+   }
 }
 
 int SysCardPSG_StateAction(StateMem *sm, int load, int data_only)
