@@ -35,6 +35,10 @@
 #define FB_WIDTH  2048
 #define FB_HEIGHT 264
 
+/* Not a power of 2: the lines would all land in the same part of the caches,
+ * and push each other out of the smaller ones before the frontend reads them */
+#define FB_PITCH  2112
+
 #define MAX_PLAYERS 5
 #define MAX_BUTTONS 15
 
@@ -1026,8 +1030,9 @@ static void update_geometry(void)
 }
 
 /* Every pixel but the first takes in its left neighbour. Right to left, that
- * needs no copy of the line, and so does taking several at a time. */
-static void blur_line(bpp_t *line, int width)
+ * needs no copy of the line, and so does taking several at a time. Averages are
+ * rounded up or down, in turns, as always down would darken the picture. */
+static void blur_line(bpp_t *line, int width, int up)
 {
    /* The lowest bit of each channel is dropped before the shift, so that it does
     * not reach the channel below. */
@@ -1042,7 +1047,9 @@ static void blur_line(bpp_t *line, int width)
    const uint64_t mask = ((uint64_t)keep << 32) | keep;
    int x               = (width & ~1) - 1;      /* One past the last */
 
-#define AVERAGE(a, b, mask) (((a) & (b)) + ((((a) ^ (b)) & (mask)) >> 1))
+#define AVERAGE(a, b, mask) (up \
+      ? ((a) | (b)) - ((((a) ^ (b)) & (mask)) >> 1) \
+      : ((a) & (b)) + ((((a) ^ (b)) & (mask)) >> 1))
 
    for (; x > STEP; x -= STEP)
    {
@@ -1112,10 +1119,10 @@ void retro_run(void)
 
       for (y = 0; y < video_height; y++)
          for (i = 0; i < blur_passes; i++)
-            blur_line(fb + y * FB_WIDTH, video_width);
+            blur_line(fb + y * FB_PITCH, video_width, i & 1);
    }
 
-   video_cb(fb, video_width, video_height, FB_WIDTH * sizeof(bpp_t));
+   video_cb(fb, video_width, video_height, FB_PITCH * sizeof(bpp_t));
    if (spec.SoundBufSize)
       audio_batch_cb(spec.SoundBuf, spec.SoundBufSize);
 
@@ -1142,7 +1149,7 @@ static bool init_surface(void)
    if (!(surf = (MDFN_Surface*)calloc(1, sizeof(*surf))))
       return false;
 
-   if (!(surf->pixels = (bpp_t*)calloc(FB_WIDTH * FB_HEIGHT, sizeof(bpp_t))))
+   if (!(surf->pixels = (bpp_t*)calloc(FB_PITCH * FB_HEIGHT, sizeof(bpp_t))))
    {
       free(surf);
       surf = NULL;
@@ -1151,7 +1158,7 @@ static bool init_surface(void)
 
    surf->width  = FB_WIDTH;
    surf->height = FB_HEIGHT;
-   surf->pitch  = FB_WIDTH;
+   surf->pitch  = FB_PITCH;
    return true;
 }
 

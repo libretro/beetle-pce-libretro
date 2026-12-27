@@ -777,9 +777,10 @@ void VCE_SetPixelFormat(const uint8_t *CustomColorMap, uint32_t CustomColorMapLe
       }
       else
       {
-         b = 36 * (x & 0x007);
-         r = 36 * ((x & 0x038) >> 3);
-         g = 36 * ((x & 0x1c0) >> 6);
+         /* 7 is all of it. */
+         b = ((x & 0x007) * 255 + 3) / 7;
+         r = (((x & 0x038) >> 3) * 255 + 3) / 7;
+         g = (((x & 0x1c0) >> 6) * 255 + 3) / 7;
       }
 
       if (CustomColorMap && CustomColorMapLen == 1024)
@@ -789,7 +790,14 @@ void VCE_SetPixelFormat(const uint8_t *CustomColorMap, uint32_t CustomColorMapLe
          bw_b = CustomColorMap[(512 + x) * 3 + 2];
       }
       else
-         bw_r = bw_g = bw_b = (int)floor(0.5 + 0.300 * r + 0.589 * g + 0.111 * b);
+      {
+         int gray = (int)floor(0.5 + 0.300 * r + 0.589 * g + 0.111 * b);
+#ifndef WANT_32BPP
+         /* In steps of green, so that all three are rounded the same way */
+         gray     = ((gray * 63 + 127) / 255 * 255 + 31) / 63;
+#endif
+         bw_r = bw_g = bw_b = gray;
+      }
 
       vce.surf_clut[0][x] = MAKECOLOR(r, g, b, 0);
       vce.surf_clut[1][x] = MAKECOLOR(bw_r, bw_g, bw_b, 0);

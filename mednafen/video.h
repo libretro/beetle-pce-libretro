@@ -8,7 +8,8 @@
 #define GREEN_SHIFT 8
 #define BLUE_SHIFT 0
 #define ALPHA_SHIFT 24
-#define MAKECOLOR(r, g, b, a) ((r << RED_SHIFT) | (g << GREEN_SHIFT) | (b << BLUE_SHIFT) | (a << ALPHA_SHIFT))
+#define MAKECOLOR(r, g, b, a) (((r) << RED_SHIFT) | ((g) << GREEN_SHIFT) \
+      | ((b) << BLUE_SHIFT) | ((a) << ALPHA_SHIFT))
 typedef uint32_t bpp_t;
 #elif defined(FRONTEND_SUPPORTS_RGB565)
 /* 16bit color - RGB565 */
@@ -21,7 +22,11 @@ typedef uint32_t bpp_t;
 #define RED_SHIFT 11
 #define GREEN_SHIFT 5
 #define BLUE_SHIFT 0
-#define MAKECOLOR(r, g, b, a) (((r >> RED_EXPAND) << RED_SHIFT) | ((g >> GREEN_EXPAND) << GREEN_SHIFT) | ((b >> BLUE_EXPAND) << BLUE_SHIFT))
+/* The nearest there is for 8 bits */
+#define MAKECOLOR(r, g, b, a) ( \
+        (((r) * (255 >> RED_EXPAND) + 127) / 255 << RED_SHIFT) \
+      | (((g) * (255 >> GREEN_EXPAND) + 127) / 255 << GREEN_SHIFT) \
+      | (((b) * (255 >> BLUE_EXPAND) + 127) / 255 << BLUE_SHIFT))
 typedef uint16_t bpp_t;
 #else
 /* 16bit color - RGB555 */
@@ -34,7 +39,11 @@ typedef uint16_t bpp_t;
 #define RED_SHIFT 10
 #define GREEN_SHIFT 5
 #define BLUE_SHIFT 0
-#define MAKECOLOR(r, g, b, a) (((r >> RED_EXPAND) << RED_SHIFT) | ((g >> GREEN_EXPAND) << GREEN_SHIFT) | ((b >> BLUE_EXPAND) << BLUE_SHIFT))
+/* The nearest there is for 8 bits */
+#define MAKECOLOR(r, g, b, a) ( \
+        (((r) * (255 >> RED_EXPAND) + 127) / 255 << RED_SHIFT) \
+      | (((g) * (255 >> GREEN_EXPAND) + 127) / 255 << GREEN_SHIFT) \
+      | (((b) * (255 >> BLUE_EXPAND) + 127) / 255 << BLUE_SHIFT))
 typedef uint16_t bpp_t;
 #endif
 

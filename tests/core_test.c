@@ -326,10 +326,10 @@ static void RETRO_CALLCONV video_refresh(const void *data, unsigned width,
          if (memcmp((const uint8_t*)data + y * pitch,
                   (const uint8_t*)data + y * pitch + 8 * bpp, 8 * bpp))
             mixed_lines++;
-   if (look_down && data && bpp == 2)
+   if (look_down && data)
       for (y = 0; y < height && y < 256; y++)
-         column[y] = ((const uint16_t*)((const uint8_t*)data
-                  + y * pitch))[width / 2];
+         memcpy(&column[y], (const uint8_t*)data + y * pitch
+               + width / 2 * bpp, 2);
    if (!hashing || !data)
       return;
    dim[0]       = width;
