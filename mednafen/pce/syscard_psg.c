@@ -312,9 +312,19 @@ static void silence(void)
       mute_channel(i);
 }
 
+/* With what a state can have, which is not 0 for all of it */
+static void clear_tracks(void)
+{
+   unsigned i;
+
+   memset(tracks, 0, sizeof(tracks));
+   for (i = 0; i < TRACKS; i++)
+      tracks[i].octave = tracks[i].ratio = 1;
+}
+
 static void stop_all(void)
 {
-   memset(tracks, 0, sizeof(tracks));
+   clear_tracks();
    driver.fade       = 0;
    driver.fade_speed = 0;
    driver.muted      = 0;
@@ -1219,7 +1229,7 @@ uint8_t SysCardPSG_Call(uint8_t function, uint8_t al, uint8_t ah)
 void SysCardPSG_Power(void)
 {
    memset(&driver, 0, sizeof(driver));
-   memset(tracks, 0, sizeof(tracks));
+   clear_tracks();
    driver.mode  = 2;
    driver.sound  = -1;
    driver.reload = -1;

@@ -1823,7 +1823,10 @@ static int boot_results(const uint8_t *bin)
       sum += save[i];
    sum += save[0x12] | (save[0x13] << 8);
 
-   return ram[0x40] == 3                         /* The version */
+   return !memcmp(ram + 0xb00, data + 7 * 2048, 64)
+      && !memcmp(ram + 0xb40, data + 6 * 2048 + 0x3e0 * 2, 64)
+      && ram[0xb80] && !memcmp(ram + 0xb80, data + 11 * 2048, 64)
+      && ram[0x40] == 3                          /* The version */
       && ram[0x54] == 0x80
       && drawn_right(ram + 0xa80)
       && !ram[0x41] && !memcmp(ram + 0x1000, data + 3 * 2048, 4096)
@@ -1900,6 +1903,104 @@ static int check_built_in_card(void)
 
    free(bin);
    return ok;
+}
+
+/* How loud each side is in a frame */
+static int heard(void)
+{
+   size_t i;
+   const size_t from = audio_frames;
+   int left = 0, right = 0;
+
+   core.run();
+   for (i = from; i < audio_frames; i++)
+   {
+      if (abs(record[i * 2]) > left)
+         left  = abs(record[i * 2]);
+      if (abs(record[i * 2 + 1]) > right)
+         right = abs(record[i * 2 + 1]);
+   }
+   return (left > 100) | ((right > 100) << 1);
+}
+
+/* A disc without data: the built-in system card plays it. The first track has
+ * something on the left, the second on the right, and the third on both. */
+static int check_cd_player(void)
+{
+   enum { TRACK = 150, FRAMES = 1200 };
+   static const char cue[] =
+      "FILE \"two.bin\" BINARY\n"
+      "  TRACK 01 AUDIO\n"
+      "    INDEX 01 00:00:00\n"
+      "  TRACK 02 AUDIO\n"
+      "    INDEX 01 00:02:00\n"
+      "  TRACK 03 AUDIO\n"
+      "    INDEX 01 00:04:00\n";
+   /* What is pressed at which frame, and what is heard 40 frames later */
+   static const struct
+   {
+      uint16_t frame;
+      uint8_t button;
+      uint8_t sides;
+   } presses[] =
+   {
+      { 200, RETRO_DEVICE_ID_JOYPAD_START, 1 },
+      { 250, RETRO_DEVICE_ID_JOYPAD_RIGHT, 2 },
+      { 300, RETRO_DEVICE_ID_JOYPAD_A,     0 },
+      { 345, RETRO_DEVICE_ID_JOYPAD_A,     2 },
+      { 388, RETRO_DEVICE_ID_JOYPAD_LEFT,  1 },
+      { 430, RETRO_DEVICE_ID_JOYPAD_B,     0 },
+      { 480, RETRO_DEVICE_ID_JOYPAD_RIGHT, 0 },
+      { 530, RETRO_DEVICE_ID_JOYPAD_RIGHT, 0 },
+      { 580, RETRO_DEVICE_ID_JOYPAD_START, 3 },
+      { 900, RETRO_DEVICE_ID_JOYPAD_START, 1 }    /* After the end */
+   };
+   size_t i, size;
+   uint8_t *buf;
+   unsigned next   = 0;
+   int ok          = 1;
+   int sides       = 0;
+   const size_t bytes = (size_t)TRACK * 3 * 2352;
+   uint8_t *bin       = (uint8_t*)calloc(1, bytes);
+
+   for (i = 0; i < bytes; i += 2)
+      if ((i / (TRACK * 2352UL) + 1) & (1 << ((i >> 1) & 1)))
+         bin[i + 1]   = ((i / 200) & 1) ? 0x20 : 0xe0;
+   write_file(disc_two_bin, bin, bytes);
+   write_file(disc_two_cue, cue, sizeof(cue) - 1);
+   free(bin);
+
+   input_mask = 0;
+   if (!start(disc_two_cue, NULL, 0, "cue"))
+      return 0;
+   size       = core.serialize_size();
+   buf        = (uint8_t*)malloc(size);
+   record     = (int16_t*)calloc(FRAMES, 900 * 4);
+   for (i = 0; i < FRAMES; i++)
+   {
+      const unsigned frame = presses[next].frame;
+
+      input_held  = (i >= frame && i < frame + 4)
+         ? 1u << presses[next].button : 0;
+      sides       = heard();
+      ok          = ok && core.serialize(buf, size)
+         && core.unserialize(buf, size);
+      if (i < presses[0].frame || i == 850)
+         ok       = ok && !sides;
+      if (i == frame + 40)
+      {
+         ok       = ok && sides == presses[next].sides;
+         if (++next == sizeof(presses) / sizeof(presses[0]))
+            break;
+      }
+   }
+   input_held = 0;
+   input_mask = 0xffff;
+   free(record);
+   free(buf);
+   record     = NULL;
+   stop();
+   return ok && next == sizeof(presses) / sizeof(presses[0]);
 }
 
 /* Where a section of a state starts, 0 without it */
@@ -2088,6 +2189,8 @@ static int run_checks(void)
          !check_missing(disc_cue, "cue"));
    failed += report("built-in system card", check_built_in_card());
    failed += report("state from the other system card", check_other_card());
+   remove(disc_bios);
+   failed += report("built-in CD player", check_cd_player());
    build_bios(1);
    write_bios();
    failed += report("CD state replay", check_replay(disc_cue, "cue"));

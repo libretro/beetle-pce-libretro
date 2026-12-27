@@ -30,7 +30,6 @@
 
 #define SIZE       256
 #define ROW_BYTES  (SIZE / 8)
-#define AREA_WORDS 0x4000
 
 /* Its variables. A program that does not call it can use them for its own. */
 #define STACK_ADR  0x20E4       /* For fills, which need none here */
@@ -437,6 +436,11 @@ static uint32_t show_window(void)
    return rows * (100 + columns * 60);
 }
 
+uint32_t SysCardGfx_Area(void)
+{
+   return rd16(AREA_ADR);
+}
+
 uint32_t SysCardGfx_Call(unsigned function, int *carry)
 {
    uint32_t time;
@@ -476,12 +480,8 @@ uint32_t SysCardGfx_Call(unsigned function, int *carry)
          return 179;
 
       case 0x04: /* VI_CLS */
-         {
-            uint32_t i;
-            for (i = 0; i < AREA_WORDS; i++)
-               write_word(area + i, 0);
-         }
-         return AREA_WORDS * 36;
+         /* Too much for one step, so this is left to the caller. */
+         return SYSCARDGFX_CLEAR;
 
       case 0x05: /* VI_PSET */
          set_dot(x, y, color);

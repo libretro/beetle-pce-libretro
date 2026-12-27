@@ -90,6 +90,7 @@ static unsigned vfs_opens;
 static int frontend_persistent;
 static int use_bitmasks   = 1;
 static unsigned input_mask = 0xffff;
+static unsigned input_held;         /* These as well, on the first port */
 static unsigned bpp       = 2;
 static unsigned video_calls;
 static unsigned poll_seed;
@@ -364,6 +365,8 @@ static int16_t RETRO_CALLCONV input_state(unsigned port, unsigned device,
    unsigned bits = ((poll_seed >> 12) ^ (port * 0x1357)) & input_mask;
    (void)index;
    input_calls++;
+   if (!port)
+      bits      |= input_held;
    if (device == RETRO_DEVICE_MOUSE && steady_mouse)
       return id == RETRO_DEVICE_ID_MOUSE_X ? 5
          : id == RETRO_DEVICE_ID_MOUSE_Y ? -7

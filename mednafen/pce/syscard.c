@@ -154,7 +154,8 @@ enum
    JOB_SUBQ,
    JOB_DINFO,
    JOB_CONTENTS,
-   JOB_BOOT
+   JOB_BOOT,
+   JOB_CLEAR            /* The area to draw on. It does not use the drive. */
 };
 
 /* Where a command to the drive is */
@@ -314,7 +315,14 @@ static int until_event(int least)
    const int32_t cycles = clocks * (int32_t)HuCPU.overclock_rate
       / (int32_t)HuCPU.cycle_cost;
 
-   return (cycles < least) ? least : (cycles > 500) ? 500 : (int)cycles;
+   /* Always as many as some waits of "least" have, so that events that change
+    * nothing do not change when it sees one that does. There are more of them
+    * after a state was loaded. */
+   if (cycles < least)
+      return least;
+   if (cycles >= 480)
+      return 480 / least * least;
+   return ((int)cycles / least + 1) * least;
 }
 
 static void vdc(uint8_t reg, uint32_t value)
@@ -1355,6 +1363,8 @@ static void go_on_with_load(void)
    ret_a(0);
 }
 
+static int start_boot(void);
+
 /* All of a program that the first record of the disc tells about */
 
 static uint32_t boot_field(unsigned at)
@@ -1362,17 +1372,340 @@ static uint32_t boot_field(unsigned at)
    return rd(0x2800 + at);
 }
 
+enum
+{
+   BOOT_READY, BOOT_TRACKS, BOOT_TRACK, BOOT_BLOCK, BOOT_LOAD, BOOT_SLEEP,
+   BOOT_COLORS, BOOT_MAP, BOOT_TILES, BOOT_SOUND,
+   BOOT_END, BOOT_SCREEN, BOOT_PLAYER, BOOT_SEARCH, BOOT_POSITION
+};
+
+/* What it can ask for to see and hear until the program is loaded */
+#define OPEN_PICTURE 0x01
+#define OPEN_SOUND   0x02
+#define OPEN_DARK    0x20       /* The picture does not show yet, */
+#define OPEN_SILENT  0x40       /* and the sound does not play. */
+#define OPEN_AGAIN   0x80
+#define OPEN_COLORS  0x3000     /* They get there first */
+
+/* Where they are is in 3 bytes at "at". */
+static void boot_read(job_t *job, unsigned at, unsigned skip, uint8_t count,
+      uint8_t to)
+{
+   command_read(job, job->record + ((boot_field(at) << 16)
+            | (boot_field(at + 1) << 8) | boot_field(at + 2)) + skip, count);
+   job->to   = to;
+   job->left = count * SECTOR;
+}
+
+static void boot_to_vram(job_t *job, uint32_t address)
+{
+   job->address = 0;
+   vdc(0x00, address);
+   vdc_select(0x02);
+}
+
+static void boot_program(job_t *job)
+{
+   job->jump    = boot_field(6) | (boot_field(7) << 8);
+   job->address = boot_field(4) | (boot_field(5) << 8);
+   job->step    = BOOT_LOAD;
+   boot_read(job, 0, 0, (uint8_t)boot_field(3), TO_MEMORY);
+}
+
+static void boot_sound(job_t *job)
+{
+   if ((boot_field(13) & OPEN_SOUND) && boot_field(23))
+   {
+      job->step = BOOT_SOUND;
+      adpcm_set_write(0);
+      boot_read(job, 20, 0, (uint8_t)boot_field(23), TO_ADPCM);
+   }
+   else
+      boot_program(job);
+}
+
+/* For a disc without a program: it plays the tracks. Its variables are in RAM,
+ * where they are part of the state. */
+
+#define PLAYER_STATE  0x3000
+#define PLAYER_TRACK  0x3001    /* As a number, and so are the next two */
+#define PLAYER_FIRST  0x3002
+#define PLAYER_LAST   0x3003
+#define PLAYER_END    0x3004    /* The last frame, as BCD */
+#define PLAYER_PADS   0x3007
+#define PLAYER_ASKED  0x3008    /* When it asked for the position */
+#define PLAYER_MIN    0x3009
+#define PLAYER_SEC    0x300A
+#define PLAYER_SHOWN  0x3010    /* What the digits and the word show */
+
+#define PLAYER_TILES  0x100
+#define PLAYER_EVERY  8         /* Frames from one position to the next */
+
+#define PAD_I         0x01
+#define PAD_II        0x02
+#define PAD_RUN       0x08
+#define PAD_RIGHT     0x20
+#define PAD_LEFT      0x80
+
+enum
+{
+   PLAYER_STOPPED,
+   PLAYER_PLAYING,
+   PLAYER_PAUSED
+};
+
+/* Each character has the 4 tiles of its place for itself. */
+static void player_text(unsigned column, unsigned row, const char *text)
+{
+   for (; *text; text++, column++)
+   {
+      unsigned i, half;
+      uint16_t lines[16];
+      const uint32_t tile = PLAYER_TILES + (row * 16 + column) * 4;
+      const char c        = *text;
+      const uint32_t code = (c >= '0' && c <= '9') ? 0x824FU + (c - '0')
+         : (c >= 'A' && c <= 'Z') ? 0x8260U + (c - 'A')
+         : (c == ':') ? 0x8146U : (c == '/') ? 0x815EU
+         : (c == '>') ? 0x81A8U : (c == '<') ? 0x81A9U : 0x8140U;
+
+      SysCard_Glyph(code, 0, lines);
+      vdc(0x00, tile * 16);
+      vdc_select(0x02);
+      for (i = 0; i < 64; i++)
+      {
+         /* The left half and the right one of the upper lines, and then of the
+          * others. Only the first bit of a pixel is set. */
+         const unsigned line = lines[(i >> 5) * 8 + (i & 7)];
+
+         half = (i >> 4) & 1;
+         out(0x0002, (i & 8) ? 0 : (uint8_t)(half ? line : line >> 8));
+         out(0x0003, 0);
+      }
+   }
+}
+
+static void player_show(void)
+{
+   static const char words[3][6]   = { "STOP ", "PLAY ", "PAUSE" };
+   static const uint8_t columns[6] = { 8, 9, 8, 9, 11, 12 };
+   unsigned i;
+   const uint8_t state             = rd(PLAYER_STATE);
+   uint8_t values[3];
+
+   values[0] = to_bcd(rd(PLAYER_TRACK));
+   values[1] = rd(PLAYER_MIN);
+   values[2] = rd(PLAYER_SEC);
+
+   for (i = 0; i < 6; i++)
+   {
+      char text[2];
+
+      text[0] = '0' + ((i & 1) ? values[i / 2] & 0xF : values[i / 2] >> 4);
+      text[1] = 0;
+      if (rd(PLAYER_SHOWN + i) != (uint8_t)text[0])
+      {
+         wr(PLAYER_SHOWN + i, (uint8_t)text[0]);
+         player_text(columns[i], (i < 2) ? 3 : 5, text);
+      }
+   }
+
+   if (rd(PLAYER_SHOWN + 6) != state + 1)
+   {
+      wr(PLAYER_SHOWN + 6, state + 1);
+      player_text(8, 7, words[(state < 3) ? state : 0]);
+   }
+}
+
+/* A row of the map with each, and then a text. Returns 0 after the last. */
+static int player_screen(unsigned part)
+{
+   static const struct
+   {
+      uint8_t column, row;
+      char text[15];
+   } texts[] =
+   {
+      { 3,  1, "CD PLAYER" },
+      { 2,  3, "TRACK" },
+      { 2,  5, "TIME" },
+      { 10, 5, ":" },
+      { 1,  9, "RUN PLAY/PAUSE" },
+      { 1, 11, "II  STOP" },
+      { 1, 13, "<>  TRACK" }
+   };
+   enum { ROWS = 30, TEXTS = sizeof(texts) / sizeof(texts[0]) };
+
+   if (part < ROWS)
+   {
+      unsigned x;
+
+      vdc(0x00, part * 32);
+      vdc_select(0x02);
+      for (x = 0; x < 32; x++)
+      {
+         const uint32_t tile = PLAYER_TILES + ((part / 2) * 16 + x / 2) * 4
+            + (part & 1) * 2 + (x & 1);
+         out(0x0002, (uint8_t)tile);
+         out(0x0003, (uint8_t)(tile >> 8));
+      }
+   }
+   else if (part < ROWS + TEXTS)
+   {
+      part -= ROWS;
+      player_text(texts[part].column, texts[part].row, texts[part].text);
+   }
+   else if (part == ROWS + TEXTS)
+   {
+      char last[4];
+      const uint8_t tracks = to_bcd(rd(PLAYER_LAST));
+
+      last[0] = '/';
+      last[1] = '0' + (tracks >> 4);
+      last[2] = '0' + (tracks & 0xF);
+      last[3] = 0;
+      player_text(10, 3, last);
+      player_show();
+   }
+   else
+   {
+      out(0x0402, 0);
+      out(0x0403, 0);
+      out(0x0404, 0x02);
+      out(0x0405, 0x00);
+      out(0x0404, 0xFF);
+      out(0x0405, 0x01);
+      return 0;
+   }
+
+   return 1;
+}
+
+static void player_track(job_t *job, uint8_t track)
+{
+   wr(PLAYER_STATE, PLAYER_PLAYING);
+   wr(PLAYER_TRACK, track);
+   wr(PLAYER_MIN, 0);
+   wr(PLAYER_SEC, 0);
+   command(job, 0xD8, 10);
+   job->command[2] = to_bcd(track);
+   job->command[9] = 0x80;
+   job->step       = BOOT_SEARCH;
+}
+
+/* Up to the end of the disc, from where it is */
+static void player_go_on(job_t *job)
+{
+   unsigned i;
+
+   wr(PLAYER_STATE, PLAYER_PLAYING);
+   command(job, 0xD9, 10);
+   job->command[1]     = 3;
+   job->command[9]     = 0x40;
+   for (i = 0; i < 3; i++)
+      job->command[2 + i] = rd(PLAYER_END + i);
+   job->step           = BOOT_PLAYER;
+}
+
+static void player_wait(job_t *job, uint8_t state)
+{
+   wr(PLAYER_STATE, state);
+   command(job, 0xDA, 10);
+   job->step = BOOT_PLAYER;
+}
+
+static void player_start(job_t *job)
+{
+   uint8_t m, s, f;
+
+   LBA_to_AMSF(msf_record(job->buffer) - 1, &m, &s, &f);
+   wr(PLAYER_END, to_bcd(m));
+   wr(PLAYER_END + 1, to_bcd(s));
+   wr(PLAYER_END + 2, to_bcd(f));
+   wr(PLAYER_STATE, PLAYER_STOPPED);
+   wr(PLAYER_TRACK, rd(PLAYER_FIRST));
+   wr(PLAYER_MIN, 0);
+   wr(PLAYER_SEC, 0);
+   wr(PLAYER_PADS, 0xFF);
+   job->kept[2] = 0;
+   job->step    = BOOT_SCREEN;
+}
+
+/* Returns 0 if there is nothing to do. */
+static int player_pads(job_t *job)
+{
+   const uint8_t pads  = rd(JOY);
+   const uint8_t hit   = pads & ~rd(PLAYER_PADS);
+   const uint8_t state = rd(PLAYER_STATE);
+   uint8_t track       = rd(PLAYER_TRACK);
+
+   wr(PLAYER_PADS, pads);
+
+   /* With SELECT, RUN is a reset. */
+   if ((hit & (PAD_RUN | PAD_I)) && !(pads & 0x04))
+   {
+      if (state == PLAYER_PLAYING)
+         player_wait(job, PLAYER_PAUSED);
+      else if (state == PLAYER_PAUSED)
+         player_go_on(job);
+      else
+         player_track(job, track);
+   }
+   else if ((hit & PAD_II) && state != PLAYER_STOPPED)
+   {
+      wr(PLAYER_MIN, 0);
+      wr(PLAYER_SEC, 0);
+      player_wait(job, PLAYER_STOPPED);
+   }
+   else if (hit & (PAD_LEFT | PAD_RIGHT))
+   {
+      /* Back to the start of this one first, if it is not there */
+      if (hit & PAD_RIGHT)
+         track += (track < rd(PLAYER_LAST));
+      else if (!rd(PLAYER_MIN) && rd(PLAYER_SEC) < 2)
+         track -= (track > rd(PLAYER_FIRST));
+
+      if (state != PLAYER_STOPPED)
+         player_track(job, track);
+      else
+         wr(PLAYER_TRACK, track);
+   }
+   else
+      return 0;
+
+   player_show();
+   return 1;
+}
+
+static void player_position(job_t *job)
+{
+   if (rd(PLAYER_STATE) == PLAYER_PLAYING)
+   {
+      if (job->buffer[0] == 3)
+      {
+         wr(PLAYER_STATE, PLAYER_STOPPED);
+         wr(PLAYER_TRACK, rd(PLAYER_FIRST));
+         wr(PLAYER_MIN, 0);
+         wr(PLAYER_SEC, 0);
+      }
+      else
+      {
+         wr(PLAYER_TRACK, (uint8_t)from_bcd(job->buffer[2]));
+         wr(PLAYER_MIN, job->buffer[4]);
+         wr(PLAYER_SEC, job->buffer[5]);
+      }
+      player_show();
+   }
+   job->step = BOOT_PLAYER;
+}
+
 static int boot_step(job_t *job)
 {
    unsigned i;
    static const char id[] = "PC Engine CD-ROM SYSTEM";
 
-   enum
-   {
-      BOOT_READY, BOOT_TRACKS, BOOT_TRACK, BOOT_BLOCK, BOOT_LOAD, BOOT_SLEEP
-   };
-
    /* Without a disc for it, or with one that was just put in, it waits. */
+   if (job->status && job->step >= BOOT_PLAYER)
+      return start_boot();
    if (job->status && job->step != BOOT_SLEEP)
    {
       job->step    = BOOT_SLEEP;
@@ -1390,6 +1723,8 @@ static int boot_step(job_t *job)
          job->step    = BOOT_TRACK;
          job->kept[0] = (uint8_t)from_bcd(job->buffer[0]);
          job->kept[1] = (uint8_t)from_bcd(job->buffer[1]);
+         wr(PLAYER_FIRST, job->kept[0]);
+         wr(PLAYER_LAST, job->kept[1]);
          command_dinfo(job, 2, job->buffer[0]);
          break;
 
@@ -1409,8 +1744,8 @@ static int boot_step(job_t *job)
             command_dinfo(job, 2, to_bcd(++job->kept[0]));
          else
          {
-            job->step    = BOOT_SLEEP;
-            job->cycles  = 1000000;
+            job->step    = BOOT_END;
+            command_dinfo(job, 1, 0);
          }
          break;
 
@@ -1419,9 +1754,9 @@ static int boot_step(job_t *job)
          {
             if (boot_field(0x20 + i) != (uint8_t)id[i])
             {
-               job->step    = BOOT_SLEEP;
-               job->cycles  = 1000000;
-               return 40;
+               job->step    = BOOT_END;
+               command_dinfo(job, 1, 0);
+               return 60;
             }
          }
 
@@ -1429,14 +1764,61 @@ static int boot_step(job_t *job)
             HuCPU.MPR[2 + i] = (uint8_t)(rom[0x1FF5] + boot_field(8 + i));
          HuC6280_FlushMPRCache();
 
-         job->jump    = boot_field(6) | (boot_field(7) << 8);
-         job->address = boot_field(4) | (boot_field(5) << 8);
-         job->left    = boot_field(3) * SECTOR;
-         command_read(job, job->record + ((boot_field(0) << 16)
-                  | (boot_field(1) << 8) | boot_field(2)),
-               (uint8_t)boot_field(3));
-         job->to      = TO_MEMORY;
-         job->step    = BOOT_LOAD;
+         if (boot_field(13) & OPEN_PICTURE)
+         {
+            job->step    = BOOT_COLORS;
+            job->address = OPEN_COLORS;
+            wr(CR_LOW, 0x08);
+            boot_read(job, 14, 0, 1, TO_MEMORY);
+            job->left    = 512;
+         }
+         else
+            boot_sound(job);
+         break;
+
+      case BOOT_COLORS:
+         out(0x0402, 0);
+         out(0x0403, 0);
+         for (i = 0; i < 512; i++)
+            out(0x0404 | (i & 1), rd(OPEN_COLORS + i));
+         /* Those for sprites start with the second half of the others, and the
+          * rest is black. */
+         for (i = 256; i < 768; i++)
+            out(0x0404 | (i & 1), (i < 512) ? rd(OPEN_COLORS + i) : 0);
+         for (i = 0; i < 512; i++)
+            wr(OPEN_COLORS + i, 0);
+         job->step    = BOOT_MAP;
+         boot_to_vram(job, 0);
+         boot_read(job, 14, 1, 1, TO_VRAM);
+         break;
+
+      case BOOT_MAP:
+         job->step    = BOOT_TILES;
+         if (boot_field(17))
+         {
+            boot_to_vram(job, boot_field(18) | (boot_field(19) << 8));
+            boot_read(job, 14, 2, (uint8_t)boot_field(17), TO_VRAM);
+         }
+         break;
+
+      case BOOT_TILES:
+         if (!(boot_field(13) & OPEN_DARK))
+            wr(CR_LOW, 0x88);
+         boot_sound(job);
+         break;
+
+      case BOOT_SOUND:
+         if (!(boot_field(13) & OPEN_SILENT))
+         {
+            wr(PLAY_AGAIN, boot_field(13) & OPEN_AGAIN);
+            wr16(PLAY_LENGTH, boot_field(23) * SECTOR);
+            wr16(PLAY_START, 0);
+            wr(PLAY_RATE, boot_field(24) & 0xF);
+            adpcm_play();
+            out(0x1802, CD_IRQ_END);
+            out(0x180D, 0x60);
+         }
+         boot_program(job);
          break;
 
       case BOOT_LOAD:
@@ -1454,6 +1836,34 @@ static int boot_step(job_t *job)
          HuCPU.Y      = 0xFF;
          HuCPU.P      = 0;
          ret_a(0);
+         break;
+
+      case BOOT_END:
+         player_start(job);
+         break;
+
+      case BOOT_SCREEN:
+         if (!player_screen(job->kept[2]++))
+            job->step = BOOT_PLAYER;
+         break;
+
+      case BOOT_PLAYER:
+         if (player_pads(job))
+            break;
+         if ((uint8_t)(rd(IRQ_COUNT) - rd(PLAYER_ASKED)) < PLAYER_EVERY)
+            return until_event(40);
+         wr(PLAYER_ASKED, rd(IRQ_COUNT));
+         job->step    = BOOT_POSITION;
+         command(job, 0xDD, 10);
+         break;
+
+      case BOOT_SEARCH:
+         wr(PLAYER_ASKED, rd(IRQ_COUNT));
+         player_go_on(job);
+         break;
+
+      case BOOT_POSITION:
+         player_position(job);
          break;
 
       case BOOT_SLEEP:
@@ -1693,6 +2103,35 @@ static int run_job(void)
                   | (job->carry & (N_FLAG | Z_FLAG | C_FLAG));
             }
             return cycles ? cycles : 1;
+         }
+
+      case JOB_CLEAR:
+         {
+            /* As long as the original takes, with what the writes do */
+            enum { WORDS = 4, CYCLES = WORDS * 36 };
+            const uint32_t from = HuCPU.timestamp;
+            int32_t cycles;
+            unsigned i;
+
+            vdc(0x00, job->address);
+            vdc_select(0x02);
+            for (i = 0; i < WORDS && job->left; i++, job->left--)
+            {
+               out(0x0002, 0);
+               out(0x0003, 0);
+               job->address++;
+            }
+            vdc_select(rd(VDC_REG));
+
+            if (!job->left)
+            {
+               finish_job(job, 0);
+               ret_a(HuCPU.MPR[6]);
+               set_carry(0);
+            }
+            cycles = CYCLES - (int32_t)((HuCPU.timestamp - from)
+                  * HuCPU.overclock_rate / HuCPU.cycle_cost);
+            return (cycles > 0) ? (int)cycles : 1;
          }
 
       case JOB_VSYNC:
@@ -2730,6 +3169,15 @@ static int call(unsigned fn)
          {
             int carry;
             const uint32_t cycles = SysCardGfx_Call(rd(DH), &carry);
+
+            if (cycles == SYSCARDGFX_CLEAR)
+            {
+               job_t *job   = start_job(JOB_CLEAR);
+
+               job->address = SysCardGfx_Area();
+               job->left    = SYSCARDGFX_WORDS;
+               return 20;
+            }
 
             vdc_select(rd(VDC_REG));
             /* What it ends with is to put this bank back. */

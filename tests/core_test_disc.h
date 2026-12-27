@@ -792,6 +792,17 @@ static uint8_t *write_boot_disc(void)
 
    memset(rom, 0, 2048);
    pc = 0;
+   op2(0x03, 0x01);                                /* Of the opening */
+   op2(0x13, 0x00);
+   op2(0x23, 0x70);
+   op2(0x03, 0x02);
+   block(0xf3, 0x0002, 0x2b00, 0x40);
+   op2(0x03, 0x01);
+   op2(0x13, 0xe0);
+   op2(0x23, 0x03);
+   op2(0x03, 0x02);
+   block(0xf3, 0x0002, 0x2b40, 0x40);
+   boot_call(0xe036, 0x2b800040UL, 0x00000800UL, 0x59);   /* AD_READ */
    op3(0xad, 0xfff5);                              /* The first CD RAM bank */
    op2(0x85, 0x54);
    op3(0x20, 0xe05a);                              /* EX_GETVER */
@@ -858,6 +869,12 @@ static uint8_t *write_boot_disc(void)
    data[7]   = BOOT_CODE >> 8;
    for (i = 0; i < 5; i++)
       data[8 + i] = (uint8_t)i;
+   data[0x0d] = 0x43;                              /* Picture and ADPCM */
+   data[0x10] = 5;
+   data[0x11] = 2;
+   data[0x13] = 0x70;
+   data[0x16] = 10;
+   data[0x17] = 2;
    strcpy((char*)data + 0x20, "PC Engine CD-ROM SYSTEM");
 
    write_file(disc_two_bin, bin, size);
