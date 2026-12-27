@@ -707,6 +707,65 @@ static void boot_play(void)
    memcpy(rom + 0x700, tune, sizeof(tune));
 }
 
+/* What the graphics driver does, each as the 8 bytes from $20F8 on */
+#define BOOT_FONT 0x47f0
+static const uint8_t boot_drawing[][8] =
+{
+   { 0x00, 0x10, 0x00, 0x2c, 0, 0, 0, 0x00 },      /* The area is at $1000 */
+   { 0, 0, 0, 0, 0, 0, 0, 0x04 },
+   { 10, 10, 17, 40, 0, 0, 5, 0x07 },              /* A line */
+   { 11, 13, 0, 0, 0, 0, 0, 0x06 },
+   { 10, 13, 0, 0, 0, 0, 0, 0x06 },
+   { 10, 50, 20, 50, 0, 0, 7, 0x07 },              /* Without the last dot */
+   { 19, 50, 0, 0, 0, 0, 0, 0x06 },
+   { 20, 50, 0, 0, 0, 0, 0, 0x06 },
+   { 60, 60, 25, 20, 0, 0, 9, 0x08 },              /* A box, and fills in it */
+   { 30, 30, 0, 0, 0, 0, 12, 0x0a },
+   { 59, 59, 0, 0, 0, 0, 0, 0x06 },
+   { 61, 61, 0, 0, 0, 0, 0, 0x06 },
+   { 30, 30, 0x00, 0x02, 0, 0, 3, 0x0b },
+   { 26, 21, 0, 0, 0, 0, 0, 0x06 },
+   { 4, 0, 0, 0, 0, 0, 0, 0x0d },                  /* A character of its own */
+   { 100, 100, BOOT_FONT & 0xff, BOOT_FONT >> 8, 0x42, 0, 6, 0x0e },
+   { 100, 115, 0, 0, 0, 0, 0, 0x06 },
+   { 100, 101, 0, 0, 0, 0, 0, 0x06 },
+   { 130, 100, BOOT_FONT & 0xff, BOOT_FONT >> 8, 0x02, 0x11, 6, 0x0f },
+   { 131, 131, 0, 0, 0, 0, 0, 0x06 },
+   { 131, 102, 0, 0, 0, 0, 0, 0x06 }
+};
+#define BOOT_DRAWN (sizeof(boot_drawing) / sizeof(boot_drawing[0]))
+
+static void boot_draw(void)
+{
+   unsigned loop, copy;
+
+   memcpy(rom + 0x720, boot_drawing, sizeof(boot_drawing));
+   memset(rom + (BOOT_FONT & 0x7ff), 0, 16);
+   rom[BOOT_FONT & 0x7ff]       = 0x80;
+   rom[(BOOT_FONT & 0x7ff) + 1] = 0x01;
+
+   boot_set(0x55, 0);
+   op2(0xa2, 0);
+   loop = pc;
+   op2(0xa0, 0);
+   copy = pc;
+   op3(0xbd, BOOT_CODE + 0x720);
+   op3(0x99, 0x20f8);
+   op1(0xe8);
+   op1(0xc8);
+   op2(0xc0, 8);
+   branch_back(0xd0, copy);
+   op1(0xda);
+   op3(0x20, 0xe0db);                              /* GRP_BIOS */
+   op1(0xfa);
+   op2(0xa4, 0x55);
+   op2(0xa5, 0xed);                                /* What a dot was */
+   op3(0x99, 0x2a80);
+   op2(0xe6, 0x55);
+   op2(0xe0, (unsigned)sizeof(boot_drawing));
+   branch_back(0xd0, loop);
+}
+
 /* The caller frees what it returns, which is all of the disc. */
 static uint8_t *write_boot_disc(void)
 {
@@ -771,6 +830,7 @@ static uint8_t *write_boot_disc(void)
    boot_call(0xe060, 0x2a0088eaUL, 0, 0x51);       /* EX_GETFNT */
    boot_call(0xe060, 0x2a2088eaUL, 0x01000000UL, 0x52);
    boot_call(0xe060, 0x2a40849fUL, 0, 0x53);
+   boot_draw();
    boot_play();
    boot_set(0x4f, 0x5a);
    loop = pc;

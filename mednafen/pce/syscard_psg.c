@@ -23,6 +23,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "syscard.h"
 #include "syscard_psg.h"
 
 #define CHANNELS    6

@@ -1792,6 +1792,19 @@ static unsigned one_stroke(const uint8_t *lines)
 }
 
 /* What the program in write_boot_disc() leaves behind */
+/* What the dots were that the graphics driver was asked for */
+static int drawn_right(const uint8_t *seen)
+{
+   static const uint8_t dots[] = { 5, 0, 7, 0, 12, 0, 3, 6, 0, 6, 2 };
+   unsigned i;
+   unsigned at = 0;
+
+   for (i = 0; i < BOOT_DRAWN; i++)
+      if (boot_drawing[i][7] == 0x06 && seen[i] != dots[at++])
+         return 0;
+   return at == sizeof(dots);
+}
+
 static int boot_results(const uint8_t *bin)
 {
    unsigned i;
@@ -1812,6 +1825,7 @@ static int boot_results(const uint8_t *bin)
 
    return ram[0x40] == 3                         /* The version */
       && ram[0x54] == 0x80
+      && drawn_right(ram + 0xa80)
       && !ram[0x41] && !memcmp(ram + 0x1000, data + 3 * 2048, 4096)
       && !ram[0x42] && !memcmp(cd + 0x4000, data + 5 * 2048, 5 * 2048)
       && !ram[0x43] && !ram[0x44]

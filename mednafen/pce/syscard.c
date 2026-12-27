@@ -34,6 +34,7 @@
 #include "../cdrom/CDUtility.h"
 #include "syscard.h"
 #include "syscard_font.h"
+#include "syscard_gfx.h"
 #include "syscard_psg.h"
 
 #define N_FLAG 0x80
@@ -282,6 +283,11 @@ uint8_t SysCard_ReadBank(unsigned bank, uint32_t address)
 void SysCard_Write(uint32_t address, uint8_t value)
 {
    wr(address, value);
+}
+
+uint8_t SysCard_In(uint32_t port)
+{
+   return in(port);
 }
 
 void SysCard_Out(uint32_t port, uint8_t value)
@@ -2389,22 +2395,16 @@ static int start_boot(void)
 
 /* EX_GETFNT: a character by its code in Shift JIS, as lines of 16 pixels. There
  * are always 32 bytes. */
-static int get_character(void)
+int SysCard_Glyph(uint32_t code, int small, uint16_t *lines)
 {
    unsigned i, row, index;
-   const uint32_t code = rd16(AL);
-   const uint32_t to   = rd16(BL);
-   const int small     = rd(DH) & 1;
    const unsigned high = code >> 8;
    unsigned low        = code & 0xFF;
 
    if (     low < 0x40 || low == 0x7F || low > 0xFC
          || !(    (code >= 0x8140 && code <= 0x849E)
                || (code >= 0x889F && code <= 0x989E)))
-   {
-      ret_error(1);
-      return 38;
-   }
+      return 0;
 
    /* Each value of the high byte has two rows. 8 to 15 are not there. */
    row    = (high - 0x81) * 2 - ((high >= 0x88) ? 8 : 0);
@@ -2427,9 +2427,29 @@ static int get_character(void)
             line |= words[1] >> (16 - at);
          line &= 0xFFF0;
       }
+      lines[i] = (uint16_t)line;
+   }
 
-      wr((to + i * 2) & 0xFFFF, (uint8_t)(line >> 8));
-      wr((to + i * 2 + 1) & 0xFFFF, (uint8_t)line);
+   return 1;
+}
+
+static int get_character(void)
+{
+   unsigned i;
+   uint16_t lines[16];
+   const uint32_t to = rd16(BL);
+   const int small   = rd(DH) & 1;
+
+   if (!SysCard_Glyph(rd16(AL), small, lines))
+   {
+      ret_error(1);
+      return 38;
+   }
+
+   for (i = 0; i < 16; i++)
+   {
+      wr((to + i * 2) & 0xFFFF, (uint8_t)(lines[i] >> 8));
+      wr((to + i * 2 + 1) & 0xFFFF, (uint8_t)lines[i]);
    }
 
    HuCPU.X = 0;
@@ -2588,8 +2608,16 @@ static int call(unsigned fn)
          return SysCardPSG_Run();
 
       case 73: /* GRP_BIOS */
-         ret_error(0);
-         return 60;
+         {
+            int carry;
+            const uint32_t cycles = SysCardGfx_Call(rd(DH), &carry);
+
+            vdc_select(rd(VDC_REG));
+            /* What it ends with is to put this bank back. */
+            ret_a(HuCPU.MPR[6]);
+            set_carry(carry);
+            return (int)cycles;
+         }
 
       case 74: /* EX_MEMOPEN */
          HuCPU.X = 0x83;

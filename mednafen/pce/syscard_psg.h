@@ -16,11 +16,4 @@ int SysCardPSG_Run(void);
 
 int SysCardPSG_StateAction(StateMem *sm, int load, int data_only);
 
-/* In syscard.c: memory as the program sees it, that of a bank, and the I/O
- * page */
-uint8_t SysCard_Read(uint32_t address);
-uint8_t SysCard_ReadBank(unsigned bank, uint32_t address);
-void SysCard_Write(uint32_t address, uint8_t value);
-void SysCard_Out(uint32_t port, uint8_t value);
-
 #endif
